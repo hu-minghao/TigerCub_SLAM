@@ -61,6 +61,42 @@ LoopGeometryResult Loop(const AsyncLoopGraph& graph) {
   return geometry;
 }
 
+void TestMonocularLoopKeepsTheActiveWindowInOneChart() {
+  AsyncLoopGraph graph;
+  graph.SetMonocular(true, 3);
+  std::vector<CameraPose> live;
+  for (int i = 0; i < 6; ++i) {
+    live.push_back(Pose({-.3 * i, .04 * i, .02 * i}, {0, 1, 0}, .025 * i));
+    auto task = Keyframe(10 * i, live.back());
+    if (i > 0) {
+      task.has_previous = true;
+      task.previous_from_current =
+          keyframe::Compose(live[i - 1], keyframe::Inverse(live[i]));
+    }
+    graph.Remember(task);
+  }
+  auto geometry = Loop(graph);
+  geometry.constraint.scale = .95;
+  const auto prepared = graph.PrepareLoop(geometry, .73, {}, {}, &live);
+  Check(prepared.usable(), "A small loop discrepancy must be solvable");
+  const auto& proposal = prepared.proposal();
+  Check(proposal.mono_active_start_frame == 30 &&
+            proposal.after_sim3.size() == live.size(),
+        "Graph must restore the full list of keyframes after optimization");
+  const Vector3 point(.3, 1.2, 2.0);
+  const auto correction = [&](size_t i) {
+    return keyframe::Sim3::Compose(proposal.after_sim3[i],
+                                   proposal.before_sim3[i].inverse());
+  };
+  const auto active = correction(3);
+  Check(std::abs(active.scale - 1.) > 1e-3 &&
+            (active * point - correction(4) * point).norm() < 1e-10 &&
+            (active * point - correction(5) * point).norm() < 1e-10,
+        "All active keyframes must receive the same nontrivial Sim3");
+  Check((correction(0) * point - point).norm() < 1e-10,
+        "The fixed first keyframe must keep its original scale and pose");
+}
+
 void TestRelativeGraphProposalAndAckCommit() {
   AsyncLoopGraph graph;
   const CameraPose root = Pose({.2, -.4, .1}, {1, 2, .5}, .17);
@@ -249,6 +285,7 @@ void TestPoseGraphBudgetRejectsAnUnstartedSolve() {
 
 int main() {
   try {
+    TestMonocularLoopKeepsTheActiveWindowInOneChart();
     TestRelativeGraphProposalAndAckCommit();
     TestIndependentLoopEvidence();
     TestPoseGraphBudgetRejectsAnUnstartedSolve();

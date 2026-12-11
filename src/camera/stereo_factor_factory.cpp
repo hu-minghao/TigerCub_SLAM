@@ -8,6 +8,18 @@
 #include "tiger_vslam/bundle_solver_internal.h"
 namespace keyframe {
 namespace {
+struct LeftProjection {
+  Projection projection;
+  template <class T>
+  bool operator()(const T* pose, const T* point, T* residuals) const {
+    T stereo_residuals[3];
+    if (!projection(pose, point, stereo_residuals)) return false;
+    residuals[0] = stereo_residuals[0];
+    residuals[1] = stereo_residuals[1];
+    return true;
+  }
+};
+
 // Own the existing projection cost, applying only sensor whitening. The inner
 // factor already applies the observation's square-root patch information.
 class WhitenedCost : public ceres::CostFunction {
@@ -104,10 +116,15 @@ std::unique_ptr<ceres::CostFunction> StereoFactorFactory::MakeCost(
   if (!ValidMeasurement(o))
     throw std::invalid_argument(
         "observation does not match stereo factor contract");
-  auto inner =
-      model_costs_
-          ? model_costs_->MakeCost(o)
-          : std::unique_ptr<ceres::CostFunction>(BundleCost(camera_, o));
+  std::unique_ptr<ceres::CostFunction> inner;
+  if (model_costs_) {
+    inner = model_costs_->MakeCost(o);
+  } else if (o.right >= 0) {
+    inner.reset(BundleCost(camera_, o));
+  } else {
+    inner = std::make_unique<ceres::AutoDiffCostFunction<LeftProjection, 2, 6, 3>>(
+        new LeftProjection{{camera_, o}});
+  }
   if (!geometry_) return inner;
   const int n = inner->num_residuals();
   Eigen::MatrixXd w = Eigen::MatrixXd::Identity(n, n);

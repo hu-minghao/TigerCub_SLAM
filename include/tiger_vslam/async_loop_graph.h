@@ -13,6 +13,8 @@ namespace keyframe {
 bool AcceptAsyncLoopResidual(const LoopGeometryResult& geometry,
                              const CameraPose& reference,
                              const CameraPose& current);
+bool AcceptAsyncMonoLoopResidual(const LoopGeometryResult& geometry,
+                                 const Sim3& reference, const Sim3& current);
 
 struct LoopEvidenceComparison {
   double translation_error_m;
@@ -47,6 +49,10 @@ class PreparedAsyncLoopGraph {
 
 class AsyncLoopGraph {
  public:
+  void SetMonocular(bool monocular, int active_keyframes) {
+    monocular_ = monocular;
+    mono_active_keyframes_ = active_keyframes;
+  }
   void Remember(const AsyncLoopTask& task);
   PreparedAsyncLoopGraph PrepareLoop(
       const LoopGeometryResult& geometry, double score,
@@ -63,6 +69,8 @@ class AsyncLoopGraph {
   uint64_t committed_epoch() const { return committed_epoch_; }
 
  private:
+  bool monocular_ = false;
+  int mono_active_keyframes_ = 1;
   std::vector<int> keyframe_ids_;
   std::vector<CameraPose> graph_poses_;
   std::vector<StereoPoseGraphEdge> edges_;

@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "tiger_vslam/landmark_manager.h"
@@ -118,7 +119,8 @@ class LocalMappingBackend {
   const StereoFactorFactory& FactorFactory() const { return *factory_; }
   bool UsesRawImages() const { return uses_raw_images_; }
   LandmarkState PointState(int point) const;
-  std::vector<LandmarkDisplaySample> SampleLandmarksForDisplay() const;
+  std::vector<LandmarkDisplaySample> SampleLandmarksForDisplay(
+      size_t limit = 2000, size_t observer_budget = 0) const;
   size_t RetiredLandmarkCount() const;
   std::shared_ptr<const AliasRevision> LocalLandmarkAliases() const;
   LocalMultiviewStatistics RefineLocalLandmarks(const LocalMapToken& source,
@@ -193,6 +195,8 @@ class LocalMappingBackend {
   void CheckThread() const;
   void CheckAvailable() const;
   LandmarkState PointStateUnchecked(int point) const;
+  std::optional<LandmarkState> PointStateWithObserverBudget(
+      int point, size_t budget) const;
   double BirthRelativeSigmaUnchecked(int point) const;
   bool Matches(KeyframeTicket ticket) const;
   std::string ValidateSource(const StereoFrame& frame,
@@ -240,6 +244,7 @@ class LocalMappingBackend {
   LandmarkManager landmarks_;
   std::shared_ptr<const AliasRevision> local_landmark_aliases_;
   std::vector<int> keyframes_;
+  std::unordered_map<int, std::vector<MonoCandidate>> mono_candidates_;
   std::vector<size_t> anchor_references_;
   std::vector<uint8_t> tracking_retired_;
   std::vector<int> archived_landmark_hosts_;

@@ -193,10 +193,25 @@ void Run(QApplication& app, const std::filesystem::path& dataset,
         "Completion must preserve every frame and prior immutable snapshots");
   Export(*final, *c.CurrentMap(), output / "final_export");
   Capabilities(w, true);
-  if (synthetic)
+  if (synthetic) {
+    std::istringstream waits(Read(output / "gui/frontend_waits.csv"));
+    std::string row;
+    std::getline(waits, row);
+    int interior_frames = 0;
+    while (std::getline(waits, row)) {
+      const int frame = std::stoi(row);
+      if (frame == 0 || frame + 1 == final->total) continue;
+      ++interior_frames;
+      Check(std::stod(row.substr(row.find_last_of(',') + 1)) == 0,
+            "Live display must not request synchronous full-map history");
+    }
+    Check(interior_frames == final->total - 2,
+          "Wait profiling must cover all interior frames");
+    const auto* accuracy = w.findChild<QLabel*>("translationRmseLabel");
     Check(!final->metrics.ate_valid && final->metrics.covered == 0 &&
-              w.findChild<QLabel*>("accuracyLabel")->text().contains("N/A"),
+              accuracy && accuracy->text().contains("N/A"),
           "Missing truth must remain N/A");
+  }
   const auto manifest = Read(output / "gui/run.json");
   for (const auto* field :
        {"\"completed\":true", "\"image_processing\":\"raw\"",
@@ -284,6 +299,7 @@ int main(int argc, char** argv) {
     if (synthetic) {
       config.features = 800;
       config.bundle_adjustment = false;
+      config.profile_frontend = true;
     } else {
       for (int i = 4; i < argc; ++i) {
         const std::string option = argv[i];

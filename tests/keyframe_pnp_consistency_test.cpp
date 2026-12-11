@@ -56,8 +56,10 @@ struct Fixture {
           "The complete failing map/measurement cohort must be retained");
   }
 
-  void Recover(StereoFrame frame, const std::string& label) const {
+  void Recover(StereoFrame frame, const std::string& label,
+               bool compare_first_pass = false) const {
     const auto observations = frame.observations;
+    auto input_frame = frame;
     cv::setRNGSeed(7);
     PoseDiagnostics diagnostics;
     const bool success = StereoOptimizer(camera, factory)
@@ -76,6 +78,12 @@ struct Fixture {
     Check(support >= 600,
           "Final pose needs actual support on the original cohort, not just "
           "retained observation count");
+    Check(static_cast<int>(frame.observations.size()) == support,
+          "Retained observations must match support of the published pose");
+    for (const auto& observation : frame.observations)
+      Check(factory->Inlier(frame.pose, observation,
+                            archive.points.at(observation.point), 2.5),
+            "Final refinement retained an outlier");
     Check((frame.pose.translation - input.pose.translation).norm() < .03 &&
               (frame.pose.rotation - input.pose.rotation).norm() < .01,
           "Recovery must stay near the original plausible tracking pose");
@@ -83,6 +91,16 @@ struct Fixture {
               diagnostics.refined_inliers ==
                   static_cast<int>(frame.observations.size()),
           "Diagnostics must retain their original input/refinement meaning");
+    if (compare_first_pass) {
+      TrackingBudget first_pass;
+      first_pass.pose_refine_iterations = 0;
+      cv::setRNGSeed(7);
+      Check(StereoOptimizer(camera, factory, first_pass)
+                .Track(input_frame, archive.points),
+            "The first verified pose must be recoverable independently");
+      Check(frame.observations.size() >= input_frame.observations.size(),
+            "Second refinement must preserve verified support");
+    }
   }
 };
 
@@ -144,9 +162,21 @@ void RejectionBoundaries(const Fixture& fixture) {
   cv::setRNGSeed(7);
   Check(!optimizer.Track(degenerate, points),
         "A cohort without usable geometric correspondences must fail");
+
+  auto unsupported = fixture.input;
+  for (auto& observation : unsupported.observations)
+    observation.right = observation.pixel.x + 300;
+  const auto original = unsupported;
+  cv::setRNGSeed(7);
+  Check(!optimizer.Track(unsupported, fixture.archive.points),
+        "A left-image consensus with conflicting stereo evidence must fail");
+  Check(unsupported.pose.translation == original.pose.translation &&
+            unsupported.pose.rotation == original.pose.rotation &&
+            unsupported.observations.size() == original.observations.size(),
+        "Rejected refinement must leave the input pose and measurements intact");
 }
 
-void NormalRansacIgnoresInvalidPrior(const Fixture& fixture) {
+void NormalRansacIgnoresInvalidPrior(const Fixture& fixture, bool left_only) {
   auto frame = fixture.input;
   frame.observations.clear();
   std::vector<Landmark> points;
@@ -162,8 +192,11 @@ void NormalRansacIgnoresInvalidPrior(const Fixture& fixture) {
     auto observation = fixture.input.observations.at(i);
     observation.point = i;
     observation.pixel = cv::Point2f(u, v);
-    observation.right =
-        u - fixture.camera.fx * fixture.camera.baseline / point.z();
+    observation.right = left_only
+                            ? -1
+                            : u - fixture.camera.fx * fixture.camera.baseline /
+                                      point.z();
+    if (left_only) observation.right_y = -1;
     observation.weight = 1;
     frame.observations.push_back(observation);
   }
@@ -197,16 +230,17 @@ int main(int argc, char** argv) {
     cv::setNumThreads(4);
     const std::string test = argv[2];
     if (test == "failure")
-      fixture.Recover(fixture.input, "original");
+      fixture.Recover(fixture.input, "original", true);
     else if (test == "order")
       OrderStress(fixture);
     else if (test == "prior")
       UnusablePrior(fixture);
     else if (test == "boundaries")
       RejectionBoundaries(fixture);
-    else if (test == "normal")
-      NormalRansacIgnoresInvalidPrior(fixture);
-    else
+    else if (test == "normal") {
+      NormalRansacIgnoresInvalidPrior(fixture, false);
+      NormalRansacIgnoresInvalidPrior(fixture, true);
+    } else
       throw std::invalid_argument("Unknown test case");
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

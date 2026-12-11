@@ -1,6 +1,44 @@
 #include "helpers/async_loop_correction_test_support.h"
+#include "tiger_vslam/sim3_segment_correction.h"
 
 namespace {
+void TestMonocularCorrectionPreservesTailProjection() {
+  using namespace keyframe;
+  std::vector<StereoFrame> frames;
+  std::vector<Landmark> points;
+  Relocalizer relocalizer;
+  Setup(frames, points, relocalizer);
+  frames[4].observations.push_back({1, {123, 102}});
+  StereoMapFusion fusion;
+  uint64_t epoch = 5;
+  LoopEvent event;
+  auto proposal = MakeProposal(frames);
+  proposal.monocular = true;
+  for (const auto& pose : proposal.before_poses)
+    proposal.before_sim3.push_back(CameraPoseToSim3(pose));
+  proposal.after_sim3 = proposal.before_sim3;
+  proposal.after_sim3[1].scale = 1.3;
+  auto bad_gauge = proposal;
+  bad_gauge.after_sim3.front().scale = 1.1;
+  const auto before = Capture(frames, points, fusion, relocalizer, event, epoch);
+  Check(!ApplyAsyncLoopCorrection(bad_gauge, epoch, frames, points, {0, 2, 4},
+                                  fusion, relocalizer, event) &&
+            SameSnapshot(before, frames, points, fusion, relocalizer, event,
+                         epoch),
+        "A displaced scale gauge must leave all live state untouched");
+  const auto old_tail = frames[4].pose.Transform(points[1].position);
+  const auto old_pose = frames[4].pose;
+  Check(ApplyAsyncLoopCorrection(proposal, epoch, frames, points, {0, 2, 4},
+                                 fusion, relocalizer, event),
+        "A valid scale-aware correction must commit");
+  Check((frames[4].pose.Transform(points[1].position) - 1.3 * old_tail).norm() <
+            1e-9 && !SamePose(frames[4].pose, old_pose),
+        "The live tail poses and their shared points must use the same scale");
+  Check(fusion.Representative(1) == 1 && epoch == 6 &&
+            SamePose(RelocalizerTestPeer::Pose(relocalizer, 2), frames[4].pose),
+        "Scale-aware commit must preserve point IDs and refresh relocalization");
+}
+
 void TestSecondCorrectionUsesLatestBackendAndFrontendStates() {
   std::vector<StereoFrame> frames;
   std::vector<Landmark> points;
@@ -117,6 +155,7 @@ void TestSecondCorrectionUsesLatestBackendAndFrontendStates() {
 
 int main() {
   try {
+    TestMonocularCorrectionPreservesTailProjection();
     TestSecondCorrectionUsesLatestBackendAndFrontendStates();
     std::cout << "Async loop correction gauge tests passed\n";
     return 0;

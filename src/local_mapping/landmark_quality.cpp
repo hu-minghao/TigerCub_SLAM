@@ -55,11 +55,8 @@ LandmarkQuality EvaluateLandmarkQuality(const StereoFactorFactory& factory,
 
   auto cost = factory.MakeCost(observation);
   const auto& blocks = cost->parameter_block_sizes();
-  // The legacy rectified cost pads monocular measurements with a zero third
-  // row. Only the first two rows represent independent monocular information.
-  const int residual_dimension = raw ? result.dof : 3;
   if (blocks.size() != 2 || blocks[0] != 6 || blocks[1] != 3 ||
-      cost->num_residuals() != residual_dimension)
+      cost->num_residuals() != result.dof)
     return fail(LandmarkQualityReason::kInvalidGeometry);
   const std::array<double, 6> pose{};
   const double* parameters[] = {pose.data(), point_left.data()};

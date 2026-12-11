@@ -12,6 +12,8 @@ class StereoModelContext {
                      const CameraCalibration& right,
                      const Eigen::Matrix4d& body_from_left,
                      const Eigen::Matrix4d& body_from_right);
+  StereoModelContext(const CameraCalibration& camera,
+                     const Eigen::Matrix4d& body_from_camera);
   // Preserve calibrated model ownership, including specialized model
   // decorators.
   StereoModelContext(std::shared_ptr<const CameraModel> left,
@@ -32,8 +34,13 @@ class StereoModelContext {
   const std::string& canonicalRecord() const { return canonical_; }
   const std::string& fingerprint() const { return fingerprint_; }
   bool legacyCompatible() const { return legacy_compatible_; }
+  bool monocular() const { return rig_->baseline() == 0; }
 
  private:
+  StereoModelContext(std::shared_ptr<const CameraModel> left,
+                     std::shared_ptr<const CameraModel> right,
+                     const Eigen::Matrix4d& body_from_left,
+                     const Eigen::Matrix4d& body_from_right, bool monocular);
   std::shared_ptr<const StereoCameraRig> rig_;
   Camera camera_;
   int width_, height_;

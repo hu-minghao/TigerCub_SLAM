@@ -3,6 +3,8 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <map>
+#include <unordered_set>
 
 #include "tiger_vslam/cross_keyframe_landmarks.h"
 #include "tiger_vslam/landmark_quality.h"
@@ -22,29 +24,45 @@ void ReserveAppend(std::vector<T>& values, size_t extra) {
 void ValidateSeedGeometry(const StereoSeed& seed,
                           const StereoFactorFactory& factory) {
   const bool raw = factory.kind() == StereoFactorKind::kModelPixel;
-  const double range = raw ? seed.position.norm() : seed.position.z();
+  const bool mono = factory.geometry()->workingModel()->monocular();
+  const double range = raw || mono ? seed.position.norm() : seed.position.z();
   if (!(range >= .3 && range <= 65))
     throw std::invalid_argument("Stereo seed range outside limits");
-  Eigen::Vector2d left, right;
-  if (!factory.geometry()->workingModel()->rig().ProjectLeft(seed.position,
-                                                             left) ||
-      !factory.geometry()->workingModel()->rig().ProjectRight(seed.position,
-                                                              right))
-    throw std::invalid_argument("Stereo seed outside working model");
+  const auto& rig = factory.geometry()->workingModel()->rig();
   const auto& m = seed.measurement;
-  // Rectified seeds invert disparity directly; raw seeds use the physical
-  // triangulation gate, independently of noise-normalized optimizer gates.
-  const double tolerance = raw ? 3.5 + 1e-6 : 1e-3;
+  Eigen::Vector2d left, right;
+  if (!rig.ProjectLeft(seed.position, left))
+    throw std::invalid_argument("Stereo seed outside working model");
+  const bool stereo = !mono;
+  if (stereo && !(m.right >= 0))
+    throw std::invalid_argument("Stereo seed has no right measurement");
+  // Mono seeds carry no right measurement; validate the left reprojection
+  // only. Rectified stereo keeps the strict disparity gate; raw uses 3.5px.
+  const double tolerance = stereo ? (raw ? 3.5 + 1e-6 : 1e-3) : 3.5;
   const double left_error =
       (left - Eigen::Vector2d(m.pixel.x, m.pixel.y)).norm();
-  const double right_error =
-      raw ? (right - Eigen::Vector2d(m.right, m.right_y)).norm()
-          : std::abs(right.x() - m.right);
-  if (!std::isfinite(left_error) || !std::isfinite(right_error) ||
-      left_error > tolerance || right_error > tolerance || !(m.right >= 0) ||
-      !std::isfinite(m.right_y))
+  if (!std::isfinite(left_error) || left_error > tolerance)
     throw std::invalid_argument(
         "Stereo seed position disagrees with measurement");
+  if (stereo) {
+    if (!rig.ProjectRight(seed.position, right))
+      throw std::invalid_argument("Stereo seed outside working model");
+    const double right_error =
+        raw ? (right - Eigen::Vector2d(m.right, m.right_y)).norm()
+            : std::abs(right.x() - m.right);
+    if (!std::isfinite(right_error) || right_error > tolerance ||
+        !std::isfinite(m.right_y))
+      throw std::invalid_argument(
+          "Stereo seed position disagrees with measurement");
+  }
+}
+
+bool FreePixel(const StereoFrame& frame, cv::Point2f pixel) {
+  return std::none_of(frame.observations.begin(), frame.observations.end(),
+                      [pixel](const Observation& observation) {
+                        const auto delta = observation.pixel - pixel;
+                        return delta.dot(delta) <= 9;
+                      });
 }
 }  // namespace
 void LocalMappingBackend::Record(const KeyframeProposal& proposal,
@@ -124,14 +142,79 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
                                       pending_->ancestor_source, &rebased);
     if (!error.empty()) throw std::invalid_argument(error);
     StereoFrame frame = proposal.frame;
+    std::vector<StereoSeed> all_seeds = proposal.seeds;
+    struct CandidateBirth {
+      int host;
+      size_t ordinal;
+      CrossKeyframeGeometry geometry;
+    };
+    std::vector<CandidateBirth> births;
+    std::map<int, StereoFrame> hosts;
+    decltype(mono_candidates_) next_candidates;
+    std::unordered_set<uint64_t> promoted_tracks;
+    if (factory_->geometry() &&
+        factory_->geometry()->workingModel()->monocular()) {
+      auto& remaining = next_candidates[frame.id];
+      for (const auto& candidate : proposal.candidates) {
+        if (promoted_tracks.count(candidate.track) ||
+            !FreePixel(frame, candidate.pixel))
+          continue;
+        if (frame.observations.size() + all_seeds.size() >= max_observations_)
+          break;
+        std::optional<CrossKeyframeGeometry> best;
+        int best_host = -1;
+        cv::Point2f best_pixel;
+        for (const auto& [host_id, tracks] : mono_candidates_) {
+          if (host_id < frame.id - 60) continue;
+          const auto match = std::find_if(tracks.begin(), tracks.end(),
+                                         [&](const MonoCandidate& earlier) {
+                                           return earlier.track == candidate.track;
+                                         });
+          if (match == tracks.end()) continue;
+          const auto found = hosts.find(host_id);
+          const auto& host = found == hosts.end() ? frames_.at(host_id) : found->second;
+          if (host.observations.size() >= max_observations_ ||
+              !FreePixel(host, match->pixel))
+            continue;
+          auto geometry = TriangulateCrossKeyframe(
+              *factory_, host.pose, frame.pose, match->pixel, candidate.pixel);
+          if (geometry) {
+            const double range = frame.pose.Transform(geometry->world).norm();
+            if (!(range >= .3 && range <= 65)) continue;
+          }
+          if (geometry && (!best || geometry->relative_sigma < best->relative_sigma ||
+                           (geometry->relative_sigma == best->relative_sigma &&
+                            host_id < best_host))) {
+            best = geometry;
+            best_host = host_id;
+            best_pixel = match->pixel;
+          }
+        }
+        if (!best) {
+          remaining.push_back(candidate);
+          continue;
+        }
+        if (all_seeds.size() >=
+            static_cast<size_t>(std::numeric_limits<int>::max()) - points_.size())
+          throw std::overflow_error("Too many map landmarks");
+        auto& host = hosts.try_emplace(best_host, frames_.at(best_host)).first->second;
+        births.push_back({best_host, host.observations.size(), *best});
+        host.observations.push_back(
+            {static_cast<int>(points_.size() + all_seeds.size()), best_pixel});
+        all_seeds.push_back({{-1, candidate.pixel}, frame.pose.Transform(best->world)});
+        promoted_tracks.insert(candidate.track);
+      }
+      for (auto& [id, host] : hosts) Stamp(host);
+      mono_candidates_.reserve(mono_candidates_.size() + next_candidates.size());
+    }
     std::vector<Landmark> promoted;
-    if (proposal.seeds.size() >
+    if (all_seeds.size() >
         static_cast<size_t>(std::numeric_limits<int>::max()) - points_.size())
       throw std::overflow_error("Too many map landmarks");
-    promoted.reserve(proposal.seeds.size());
+    promoted.reserve(all_seeds.size());
     frame.observations.reserve(frame.observations.size() +
-                               proposal.seeds.size());
-    for (const auto& seed : proposal.seeds) {
+                               all_seeds.size());
+    for (const auto& seed : all_seeds) {
       if (seed.measurement.point != -1 || seed.measurement.binding ||
           !seed.position.allFinite() || seed.position.norm() <= 0)
         throw std::invalid_argument("Invalid stereo seed");
@@ -144,6 +227,12 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
       observation.point = static_cast<int>(points_.size() + promoted.size());
       promoted.push_back({world});
       frame.observations.push_back(std::move(observation));
+    }
+    const size_t birth_offset = frame.observations.size() - births.size();
+    for (size_t i = 0; i < births.size(); ++i) {
+      const auto& birth = births[i];
+      frame.observations[birth_offset + i].binding =
+          hosts.at(birth.host).observations[birth.ordinal].binding;
     }
     frame.keyframe = true;
     frame.anchor = frame.id;
@@ -161,7 +250,7 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
       if (!factory_->Valid(frame.pose, observation, promoted[i]))
         throw std::invalid_argument("Stereo seed outside observation geometry");
       if (!select) continue;
-      const auto& seed = proposal.seeds[i];
+      const auto& seed = all_seeds[i];
       const auto quality =
           EvaluateLandmarkQuality(*factory_, observation, seed.position);
       if (!quality.available() || !quality.inlier || quality.weak_depth) {
@@ -185,7 +274,7 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
     // would discard a previously viable keyframe with established tracks.
     const bool recoverable =
         select && first_seed >= 15 &&
-        first_seed + proposal.seeds.size() >= kMinimumKeyframeSupport &&
+        first_seed + all_seeds.size() >= kMinimumKeyframeSupport &&
         frame.observations.size() >=
             kMinimumKeyframeSupport - kCrossKeyframeBirthLimit;
     if (frame.observations.size() < kMinimumKeyframeSupport && !recoverable)
@@ -194,9 +283,22 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
     // All throwing preparation and allocation precedes installation. Stable IDs
     // and move-only frame storage make the reserved append itself nonthrowing.
     auto origins = LandmarkManager::PreparePromotion(
-        select ? accepted : proposal.seeds, frame, factory_->kind());
-    const size_t observation_count = frame.observations.size();
+        select ? accepted : all_seeds, frame, factory_->kind());
+    size_t observation_count = frame.observations.size();
     std::vector<FrozenObservationFrame> observation_records;
+    for (const auto& [id, host] : hosts) {
+      ValidateFrame(host, points_.size() + promoted.size());
+      observation_count += host.observations.size();
+      observation_records.push_back(FreezeObservations(host));
+    }
+    for (size_t i = 0; i < births.size(); ++i) {
+      const auto& birth = births[i];
+      auto& origin = origins[origins.size() - births.size() + i];
+      origin.source = LandmarkSource::kMonocularTemporal;
+      origin.cross_keyframe = std::make_shared<const CrossKeyframeBirth>(
+          CrossKeyframeBirth{birth.host, hosts.at(birth.host).observations[birth.ordinal],
+                             birth.geometry.relative_sigma, birth.geometry.parallax_radians, -1, {}});
+    }
     observation_records.push_back(FreezeObservations(frame));
     PreparedObservationWrite prepared(observations_,
                                       std::move(observation_records));
@@ -214,14 +316,31 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
                            KeyframeStage::kProcessed,
                            {}};
     prepared.Commit();
+    for (auto& [id, host] : hosts)
+      frames_[id].observations.swap(host.observations);
+    if (!next_candidates.empty()) {
+      for (auto it = mono_candidates_.begin(); it != mono_candidates_.end();) {
+        if (it->first < frame.id - 60) {
+          it = mono_candidates_.erase(it);
+        } else {
+          auto& candidates = it++->second;
+          candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                          [&](const MonoCandidate& candidate) {
+                                            return promoted_tracks.count(candidate.track);
+                                          }),
+                           candidates.end());
+        }
+      }
+      mono_candidates_.merge(next_candidates);
+    }
     points_.insert(points_.end(), promoted.begin(), promoted.end());
     landmarks_.InstallAppend(std::move(origins));
     keyframes_.push_back(frame.id);
     frames_.push_back(std::move(frame));
     deferred_stereo_pixels_.swap(deferred);
     if (track_anchor_references_) anchor_references_.resize(frames_.size(), 0);
-    RecordObservationUpdate(1, observation_count);
-    Advance(false);
+    RecordObservationUpdate(hosts.size() + 1, observation_count);
+    Advance(!hosts.empty());
     if (rebased) ++old_snapshot_commits_;
     pending_.reset();
     events_.push_back(std::move(terminal));

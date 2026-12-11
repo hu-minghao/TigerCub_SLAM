@@ -2,6 +2,7 @@
 #define TIGER_VSLAM_FRAME_TRACKER_H_
 
 #include <chrono>
+#include <unordered_map>
 
 #include "tiger_vslam/frontend_telemetry.h"
 #include "tiger_vslam/local_map_snapshot.h"
@@ -18,6 +19,7 @@ struct TrackingFrameInput {
   const StereoImages& images;
   const StereoImages& previous;
   StereoLkPyramids* stereo_flow = nullptr;
+  // Monocular frame-to-frame tracking reference (previous tracked frame).
 };
 struct FrameTrackingCallbacks {
   std::function<void(StereoFrame&)> prepare, canonicalize_recovery;
@@ -53,6 +55,10 @@ class FrameTracker {
                               FrontendTelemetry& telemetry);
   void RememberRelocalizer(const StereoImages& images, const StereoFrame& frame,
                            FrontendTelemetry& telemetry);
+  void RememberMonoAnchors(const cv::Mat& image, const StereoFrame& frame);
+  void MonoLocalMapSearch(StereoFrame& frame,
+                          const LocalMapSnapshot& snapshot,
+                          const cv::Mat& image) const;
   int RefineReplayMap(const StereoImages& images, StereoFrame& frame,
                       const std::vector<StereoFrame>& history,
                       const std::vector<Landmark>& points);
@@ -68,6 +74,11 @@ class FrameTracker {
   AnchorPatchTracker anchors_;
   RecentMapTracker local_map_;
   Relocalizer relocalizer_;
+  struct MonoAnchor {
+    cv::Point2f pixel;
+    cv::Mat patch;
+  };
+  std::unordered_map<int, MonoAnchor> mono_anchors_;
 };
 }  // namespace keyframe
 #endif

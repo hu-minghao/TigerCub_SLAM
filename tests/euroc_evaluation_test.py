@@ -82,6 +82,12 @@ class EvaluationTest(unittest.TestCase):
         self.assertFalse(result["complete"])
         self.assertFalse(result["passed"])
 
+    def test_requested_prefix_has_its_own_coverage(self):
+        prefix = self.trajectory(indices=range(40))
+        self.assertFalse(EVALUATOR.evaluate(self.dataset, prefix)["complete"])
+        self.assertTrue(EVALUATOR.evaluate(
+            self.dataset, prefix, max_frames=40)["complete"])
+
     def test_invalid_pose_cannot_be_filtered_out(self):
         with self.assertRaisesRegex(ValueError, "Invalid trajectory"):
             EVALUATOR.evaluate(self.dataset, self.trajectory(invalid=32))
@@ -96,6 +102,17 @@ class EvaluationTest(unittest.TestCase):
         result = EVALUATOR.evaluate(self.dataset, self.trajectory(positions=self.positions * 1.5))
         self.assertFalse(result["passed"])
         self.assertGreater(result["translation_rpe_m"]["rmse"], .4)
+
+    def test_monocular_recovers_scale_and_preserves_coverage_checks(self):
+        result = EVALUATOR.evaluate(
+            self.dataset, self.trajectory(positions=self.positions * 1.5), mono=True)
+        self.assertTrue(result["passed"])
+        self.assertAlmostEqual(result["scale"], 2 / 3)
+        self.assertLess(result["ate_sim3_m"]["rmse"], 1e-12)
+        result = EVALUATOR.evaluate(
+            self.dataset, self.trajectory(indices=[i for i in range(65) if i != 32]),
+            mono=True)
+        self.assertFalse(result["passed"])
 
     def test_failed_final_optimization_cannot_pass(self):
         (self.dataset / "run.json").write_text('{"completed":false}')

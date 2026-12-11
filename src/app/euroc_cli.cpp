@@ -56,6 +56,7 @@ int RunEuroc(int argc, char** argv) {
   bool mode_explicit = false;
   bool autoplay = false;
   bool live_preview = false;
+  bool monocular = false;
   LogLevel log_level = LogLevel::kInfo;
   int pose_every = kDefaultPoseInterval;
   for (int i = 1; i < argc; ++i) {
@@ -92,7 +93,8 @@ int RunEuroc(int argc, char** argv) {
              "--no-ba --defer-local-ba --realtime-priority "
              "--no-realtime-priority "
              "--gui --no-gui "
-             "--baseline --dense-local-ba "
+             "--monocular  Monocular frontend (EuRoC cam0, arbitrary scale)\n"
+             "  --baseline --dense-local-ba "
              "--anchor-tracking "
              "--multiview --model-multiview --photometric-stereo "
              "--photometric-ba "
@@ -220,15 +222,15 @@ int RunEuroc(int argc, char** argv) {
       if (i + 1 >= argc)
         throw std::invalid_argument("Missing argument for --ba-neighborhood");
       config.local_ba_budget.neighborhood = ParseLocalBaNeighborhood(value());
-    } else if (arg == "--features")
+    } else if (arg == "--features") {
       config.features = std::stoi(value());
-    else if (arg == "--keyframe-gap")
+    } else if (arg == "--keyframe-gap") {
       config.keyframe_gap = std::stoi(value());
-    else if (arg == "--ba-window")
+    } else if (arg == "--ba-window") {
       config.ba_window = std::stoi(value());
-    else if (arg == "--ba-iterations")
+    } else if (arg == "--ba-iterations") {
       config.ba_iterations = std::stoi(value());
-    else if (arg == "--global-iterations")
+    } else if (arg == "--global-iterations")
       config.global_iterations = std::stoi(value());
     else if (arg == "--no-ba") {
       config.bundle_adjustment = false;
@@ -352,6 +354,8 @@ int RunEuroc(int argc, char** argv) {
       autoplay = true;
     else if (arg == "--live-preview")
       live_preview = true;
+    else if (arg == "--monocular")
+      monocular = true;
     else
       throw std::runtime_error("Unknown EuRoC option: " + arg);
   }
@@ -378,6 +382,11 @@ int RunEuroc(int argc, char** argv) {
     config.image_mode = rig.image_mode;
     sequence =
         std::make_shared<const StereoSequence>(OpenStereoFolders(folders, rig));
+  }
+  if (monocular) {
+    if (folder_mode || dataset.empty())
+      throw std::invalid_argument("--monocular requires --euroc-dir MAV0_DIR");
+    config.monocular = true;
   }
   config = ValidateStereoPipelineConfig(config);
   const int feature_target = EffectiveFeatureTarget(config);

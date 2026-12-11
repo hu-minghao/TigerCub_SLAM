@@ -179,6 +179,65 @@ void MatchedGlobalIdParallax() {
   Check(!policy.Evaluate(result, &last, 5, {}, false, {}).requested,
         "parallax must obey two-frame gate");
 }
+
+void MonocularAdaptiveInterval() {
+  KeyframePolicy policy({350, 350, 320, 240, 0}, {}, 250, true);
+  const auto previous = Healthy(0).frame;
+  const auto evaluate = [&](TrackingResult current, int gap = 5) {
+    current.frame.timestamp =
+        previous.timestamp + 50000000LL * current.frame.id;
+    return policy.Evaluate(current, &previous, gap, {}, false, {});
+  };
+
+  auto fast = Healthy(4);
+  for (auto& observation : fast.frame.observations) observation.pixel.x += 30;
+  Check(Has(evaluate(fast), KeyframeReason::kParallax),
+        "rapid image motion must shorten the monocular interval");
+  fast.frame.id = 2;
+  Check(!evaluate(fast).requested,
+        "healthy rapid tracking should not admit keyframes at the hard floor");
+  fast.frame.id = 1;
+  Check(!evaluate(fast).requested && evaluate(fast, 1).requested,
+        "adaptive motion must retain the minimum frame separation");
+
+  auto scarce = Healthy(2);
+  scarce.frame.observations.resize(110);
+  Check(Has(evaluate(scarce), KeyframeReason::kLowSupport),
+        "falling support must request an earlier monocular keyframe");
+  scarce.frame.observations.resize(29);
+  const auto urgent = evaluate(scarce);
+  Check(urgent.requested && urgent.urgent && Has(urgent, KeyframeReason::kLowSupport),
+        "a valid sparse cohort must trigger mapping before losing support");
+  scarce.frame.observations.resize(14);
+  Check(!evaluate(scarce).requested,
+        "insufficient pose support must not bypass the covisibility gate");
+
+  auto turn = Healthy(4);
+  turn.frame.pose.rotation =
+      Eigen::AngleAxisd(.17, Vector3::UnitY()).toRotationMatrix();
+  Check(Has(evaluate(turn), KeyframeReason::kMotion),
+        "a rapid turn must shorten the monocular interval");
+
+  Check(!evaluate(Healthy(14)).requested &&
+            Has(evaluate(Healthy(15)), KeyframeReason::kFrameGap),
+        "slow tracking should wait for the periodic keyframe");
+  auto slow = Healthy(30);
+  for (auto& observation : slow.frame.observations) observation.pixel.x += 26;
+  Check(!evaluate(slow, 20).requested,
+        "slow motion should extend the minimum beyond the nominal gap");
+  slow.frame.id = 40;
+  Check(Has(evaluate(slow, 20), KeyframeReason::kParallax),
+        "slow motion should still propose after the expanded minimum");
+  auto slower_camera = Healthy(6);
+  slower_camera.frame.timestamp = previous.timestamp + 622000000;
+  Check(Has(policy.Evaluate(slower_camera, &previous, 5, {}, false, {}),
+            KeyframeReason::kFrameGap),
+        "a lower capture rate must not postpone mapping for fifteen frames");
+  fast.frame.id = 4;
+  for (auto& observation : fast.frame.observations) observation.point += 1000;
+  Check(!evaluate(fast).requested,
+        "unmatched observations must not count as motion evidence");
+}
 void NearSupplyAndResources() {
   KeyframePolicy policy({350, 350, 320, 240, .1});
   StereoFrame last;
@@ -272,8 +331,16 @@ int main() {
     InitialLostAndUrgency();
     EvidenceBoundariesAndFrameGate();
     MatchedGlobalIdParallax();
+    MonocularAdaptiveInterval();
     NearSupplyAndResources();
     RawNearUsesPhysicalRange();
+    KeyframePolicy mono({350, 350, 320, 240, 0}, {}, 250, true);
+    auto current = Healthy(18);
+    StereoFrame previous = Healthy(0).frame;
+    Check(!mono.Evaluate(current, &previous, 10, {}, false, {}).requested &&
+              Has(mono.Evaluate(current, &previous, 5, {}, false, {}),
+                  KeyframeReason::kFrameGap),
+          "monocular keyframe interval must follow the configured gap");
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -311,13 +311,12 @@ int main(int argc, char** argv) {
           "Save inspectable UI screenshot");
     const auto* feature = w.findChild<QWidget*>("featureView");
     const auto* stereo = w.findChild<QWidget*>("stereoView");
-    const auto* metrics = w.findChild<QLabel*>("accuracyLabel");
     Check(w.findChild<QPushButton*>("runButton")->height() >= 34 &&
               w.findChild<QPushButton*>("saveMapButton")->height() >= 34,
           "Playback and export controls have larger click targets");
     Check(feature->mapTo(&w, QPoint()).y() < stereo->mapTo(&w, QPoint()).y(),
           "Stereo matches appear below temporal tracking");
-    Check(metrics->mapTo(&w, QPoint()).x() >
+    Check(translation_label->mapTo(&w, QPoint()).x() >
               w.findChild<QWidget*>("trajectoryView")->mapTo(&w, QPoint()).x(),
           "Metrics appear on the far right");
     Check(w.findChild<QPushButton*>("runButton")->mapTo(&w, QPoint()).y() >

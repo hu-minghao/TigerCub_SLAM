@@ -11,7 +11,7 @@ class KeyframePolicy {
  public:
   KeyframePolicy(Camera camera,
                  std::shared_ptr<const StereoModelContext> context = {},
-                 int feature_target = 1200);
+                 int feature_target = 1200, bool monocular = false);
   size_t CountNear(const std::vector<Observation>& observations) const;
   size_t CountNear(const std::vector<StereoSeed>& seeds) const;
   bool NeedsNearProbe(const TrackingResult& result, const StereoFrame* last,
@@ -24,8 +24,9 @@ class KeyframePolicy {
                           const BackendResources& resources) const;
 
  private:
-  StereoKeyframeInserter near_counter_;
+  std::optional<StereoKeyframeInserter> near_counter_;
   bool raw_;
+  bool monocular_ = false;
   double near_depth_;
   int minimum_tracked_;
 };

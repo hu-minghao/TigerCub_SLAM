@@ -47,6 +47,8 @@ add_library(tiger_vslam_stereo STATIC
   include/tiger_vslam/keyframe_policy.h
   include/tiger_vslam/local_mapping_types.h
   src/frontend/frame_tracker.cpp
+  src/frontend/mono_initializer.cpp
+  include/tiger_vslam/mono_initializer.h
   src/frontend/tracking_result.cpp
   src/camera/observation_noise.cpp
   src/camera/image_geometry.cpp
@@ -80,6 +82,13 @@ add_library(tiger_vslam_stereo STATIC
   src/frontend/stereo_optimizer.cpp
   src/optimization/stereo_joint.cpp
   src/loop/stereo_loop.cpp
+  src/loop/sim3.cpp
+  src/loop/sim3_pose_graph.cpp
+  src/loop/sim3_segment_correction.cpp
+  include/tiger_vslam/sim3_segment_correction.h
+  include/tiger_vslam/sim3_pose_graph.h
+  src/loop/mono_loop_geometry.cpp
+  include/tiger_vslam/mono_loop_geometry.h
   src/local_mapping/stereo_local_map.cpp
   src/loop/stereo_map_fusion.cpp
   src/loop/aliases.cpp

@@ -209,6 +209,9 @@ int main() {
   for (int i = 0; i < 3; ++i) Check(r[i] == q[i], "legacy math changed");
   o.right = o.right_y = -1;
   Check(raw.MakeCost(o)->num_residuals() == 2, "mono dimension");
+  auto left_only = legacy.MakeCost(o);
+  Check(left_only->num_residuals() == 2, "rectified left-only dimension");
+  Jacobian(*left_only);
   Check(!StereoFactorFactory(g->camera(), g, NewObservationSession())
              .ValidMeasurement(o),
         "foreign identity accepted");

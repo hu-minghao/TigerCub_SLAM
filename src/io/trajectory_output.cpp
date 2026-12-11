@@ -39,6 +39,7 @@ std::vector<TrajectoryPoseRow> CaptureTrajectoryPoseRows(
 void WriteTrajectoryRow(std::ostream& csv, std::ostream& tum,
                         const StereoFrame& frame,
                         const Matrix3& rectification) {
+  if (frame.status == "placeholder") return;
   const Vector3 position = frame.pose.Center();
   const Eigen::Quaterniond quaternion(frame.pose.rotation.transpose() *
                                       rectification);
@@ -56,6 +57,7 @@ void WriteTrajectoryRow(std::ostream& csv, std::ostream& tum,
 void WriteTrajectoryRow(std::ostream& csv, std::ostream& tum,
                         const TrajectoryPoseRow& row,
                         const Matrix3& rectification) {
+  if (row.status == "placeholder") return;
   const Vector3 position = row.pose.Center();
   const Eigen::Quaterniond quaternion(row.pose.rotation.transpose() *
                                       rectification);

@@ -63,6 +63,9 @@ struct KeyframeProposal {
   LocalMapToken source;
   KeyframeDemand demand;
   std::array<double, 2> exposure_seconds{0, 0};
+  // Monocular candidate features carried by this keyframe for delayed
+  // triangulation in local mapping.
+  std::vector<MonoCandidate> candidates;
 };
 }  // namespace keyframe
 #endif

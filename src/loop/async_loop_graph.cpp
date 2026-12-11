@@ -6,6 +6,9 @@
 #include <stdexcept>
 #include <utility>
 
+#include "tiger_vslam/sim3_pose_graph.h"
+#include "tiger_vslam/sim3_segment_correction.h"
+
 namespace keyframe {
 namespace {
 bool ValidPose(const CameraPose& pose) {
@@ -51,6 +54,21 @@ bool AcceptOdometryResidual(const StereoPoseGraphEdge& edge,
                             rotation_information, rotation_information});
   return WithinEdgeResidual(Compose(poses[edge.from], Inverse(poses[edge.to])),
                             edge.measurement, information);
+}
+
+Sim3 RelativeSim3(const Sim3& reference, const Sim3& current) {
+  return Sim3::Compose(current.inverse(), reference);
+}
+
+bool WithinSim3Residual(const Sim3PoseGraphEdge& edge, const Sim3& relative) {
+  const double translation =
+      (relative.translation - edge.measurement.translation).norm();
+  const double rotation =
+      Eigen::AngleAxisd(edge.measurement.rotation.transpose() *
+                         relative.rotation).angle();
+  const double scale = std::abs(std::log(relative.scale / edge.measurement.scale));
+  return translation <= 3 * edge.translation_sigma &&
+         rotation <= 3 * edge.rotation_sigma && scale <= 3 * edge.scale_sigma;
 }
 
 }  // namespace
@@ -108,6 +126,18 @@ bool AcceptAsyncLoopResidual(const LoopGeometryResult& geometry,
                             geometry.constraint.information_diagonal);
 }
 
+bool AcceptAsyncMonoLoopResidual(const LoopGeometryResult& geometry,
+                                 const Sim3& reference, const Sim3& current) {
+  Sim3PoseGraphEdge edge;
+  edge.measurement = {geometry.constraint.scale,
+                      geometry.current_from_reference.rotation,
+                      geometry.current_from_reference.translation};
+  edge.translation_sigma = .2;
+  edge.rotation_sigma = .05;
+  edge.scale_sigma = .1;
+  return WithinSim3Residual(edge, RelativeSim3(reference, current));
+}
+
 void AsyncLoopGraph::Remember(const AsyncLoopTask& task) {
   if (task.source_epoch > committed_epoch_)
     throw std::invalid_argument("Async task comes from a future graph epoch");
@@ -144,6 +174,7 @@ void AsyncLoopGraph::Remember(const AsyncLoopTask& task) {
   keyframe_ids_.swap(candidate_ids);
   graph_poses_.swap(candidate_poses);
   edges_.swap(candidate_edges);
+
 }
 
 PreparedAsyncLoopGraph AsyncLoopGraph::PrepareLoop(
@@ -154,6 +185,124 @@ PreparedAsyncLoopGraph AsyncLoopGraph::PrepareLoop(
   if (!geometry.accepted ||
       committed_epoch_ == std::numeric_limits<uint64_t>::max())
     return prepared;
+  if (monocular_) {
+    const auto pair = std::make_pair(geometry.reference, geometry.current);
+    if (loop_pairs_.count(pair)) return prepared;
+    const auto& poses = live_poses ? *live_poses : graph_poses_;
+    if (poses.size() != keyframe_ids_.size() ||
+        !std::all_of(poses.begin(), poses.end(), ValidPose))
+      return prepared;
+    const int reference = NodeForFrame(keyframe_ids_, geometry.reference);
+    const int current = NodeForFrame(keyframe_ids_, geometry.current);
+    if (reference >= current || !ValidPose(geometry.current_from_reference) ||
+        !(geometry.constraint.scale > .2 && geometry.constraint.scale < 5))
+      return prepared;
+
+    auto& proposal = prepared.proposal_;
+    proposal.base_epoch = committed_epoch_;
+    proposal.keyframe_ids = keyframe_ids_;
+    proposal.based_on_live_poses = live_poses != nullptr;
+    proposal.geometry = geometry;
+    proposal.constraint = geometry.constraint;
+    proposal.constraint.session = source.session;
+    proposal.constraint.map_revision = source.revision;
+    proposal.constraint.geometry_generation = source.geometry_generation;
+    proposal.constraint.camera_version = source.calibration_version;
+    proposal.score = score;
+    proposal.monocular = true;
+    proposal.before_poses = poses;
+    for (const auto& pose : poses)
+      proposal.before_sim3.push_back(CameraPoseToSim3(pose));
+
+    std::vector<Sim3PoseGraphEdge> sim3_edges;
+    const auto add_edge = [&](int from, int to, bool loop) {
+      Sim3PoseGraphEdge edge;
+      edge.from = from;
+      edge.to = to;
+      // Previous accepted closures are expressed in the current map's chart.
+      edge.measurement =
+          RelativeSim3(proposal.before_sim3[from], proposal.before_sim3[to]);
+      edge.translation_sigma = .05;
+      edge.rotation_sigma = .015;
+      edge.scale_sigma = .02;
+      edge.loop = loop;
+      sim3_edges.push_back(edge);
+    };
+    for (const auto& edge : edges_) add_edge(edge.from, edge.to, edge.loop);
+
+    Sim3PoseGraphEdge closure;
+    closure.from = reference;
+    closure.to = current;
+    closure.measurement = {geometry.constraint.scale,
+                           geometry.current_from_reference.rotation,
+                           geometry.current_from_reference.translation};
+    closure.translation_sigma = .2;
+    closure.rotation_sigma = .05;
+    closure.scale_sigma = .10;
+    closure.loop = true;
+    sim3_edges.push_back(closure);
+    // Treat the active local BA window as one chart so its camera-to-point
+    // projections survive the graph deformation together.
+    const int active_start = std::max(
+        1, static_cast<int>(poses.size()) - std::max(1, mono_active_keyframes_));
+    if (reference >= active_start || current < active_start) return prepared;
+    proposal.mono_active_start_frame = keyframe_ids_[active_start];
+    const std::vector<Sim3> initial(
+        proposal.before_sim3.begin(), proposal.before_sim3.begin() + active_start + 1);
+    std::vector<Sim3> root_from_node(poses.size());
+    for (size_t node = active_start + 1; node < poses.size(); ++node)
+      root_from_node[node] = RelativeSim3(proposal.before_sim3[node], initial.back());
+    std::vector<Sim3PoseGraphEdge> reduced_edges;
+    for (auto edge : sim3_edges) {
+      edge.measurement = Sim3::Compose(
+          root_from_node[edge.to],
+          Sim3::Compose(edge.measurement, root_from_node[edge.from].inverse()));
+      edge.from = std::min(edge.from, active_start);
+      edge.to = std::min(edge.to, active_start);
+      if (edge.from != edge.to) reduced_edges.push_back(edge);
+    }
+    const auto solve = OptimizeSim3PoseGraph(initial, reduced_edges, 50,
+                                             checkpoint, time_budget_ms);
+    proposal.solve.usable = solve.usable;
+    proposal.solve.initial_cost = solve.initial_cost;
+    proposal.solve.final_cost = solve.final_cost;
+    proposal.solve.iterations = solve.iterations;
+    proposal.solve.budget_exhausted = solve.budget_exhausted;
+    if (!solve.usable || solve.poses.size() != initial.size() ||
+        !std::isfinite(solve.initial_cost) || !std::isfinite(solve.final_cost))
+      return prepared;
+    proposal.after_sim3 = solve.poses;
+    for (size_t node = active_start + 1; node < poses.size(); ++node)
+      proposal.after_sim3.push_back(
+          Sim3::Compose(solve.poses.back(), root_from_node[node]));
+    for (const auto& node : proposal.after_sim3)
+      if (!(node.scale > .2 && node.scale < 5.) ||
+          !ValidPose(Sim3ToCameraPose(node)))
+        return prepared;
+    for (const auto& edge : sim3_edges)
+      if (!WithinSim3Residual(edge,
+              RelativeSim3(proposal.after_sim3[edge.from],
+                           proposal.after_sim3[edge.to]))) {
+        proposal.constraint.reason = &edge == &sim3_edges.back()
+                                         ? "mono_graph_loop_residual_rejected"
+                                         : "mono_graph_odometry_residual_rejected";
+        return prepared;
+      }
+    for (const auto& node : proposal.after_sim3)
+      proposal.after_poses.push_back(Sim3ToCameraPose(node));
+    prepared.poses_ = proposal.after_poses;
+    prepared.edges_ = edges_;
+    StereoPoseGraphEdge committed_edge;
+    committed_edge.from = reference;
+    committed_edge.to = current;
+    committed_edge.loop = true;
+    prepared.edges_.push_back(committed_edge);
+    prepared.loop_pairs_ = loop_pairs_;
+    prepared.loop_pairs_.insert(pair);
+    prepared.usable_ = true;
+    return prepared;
+  }
+
   const auto& information = geometry.constraint.information_diagonal;
   if (std::any_of(information.begin(), information.end(), [](double weight) {
         return !std::isfinite(weight) || weight <= 0;

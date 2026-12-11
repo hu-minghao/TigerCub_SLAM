@@ -1,0 +1,138 @@
+#include "tiger_vslam/mono_loop_geometry.h"
+
+#include <cmath>
+#include <opencv2/features2d.hpp>
+#include <optional>
+#include <vector>
+
+#include "tiger_vslam/sim3.h"
+
+namespace keyframe {
+
+LoopGeometryResult VerifyMonoSim3Loop(const LoopFeatures& reference,
+                                      const LoopFeatures& current,
+                                      double inlier_threshold,
+                                      int ransac_iterations, int min_inliers,
+                                      const CameraModel* camera) {
+  LoopGeometryResult result;
+  result.reference = reference.frame;
+  result.current = current.frame;
+  result.constraint.reference = reference.frame;
+  result.constraint.current = current.frame;
+  result.constraint.reference_timestamp = reference.timestamp;
+  result.constraint.current_timestamp = current.timestamp;
+  if (reference.descriptors.empty() || current.descriptors.empty() ||
+      reference.descriptors.type() != CV_8U ||
+      current.descriptors.type() != CV_8U ||
+      reference.descriptors.cols != current.descriptors.cols ||
+      reference.camera_points.size() != reference.descriptors.rows ||
+      current.camera_points.size() != current.descriptors.rows ||
+      reference.depth_valid.size() != reference.descriptors.rows ||
+      current.depth_valid.size() != current.descriptors.rows) {
+    result.reason = "invalid monocular loop features";
+    result.constraint.reason = result.reason;
+    return result;
+  }
+  cv::BFMatcher matcher(cv::NORM_HAMMING);
+  std::vector<std::vector<cv::DMatch>> knn;
+  matcher.knnMatch(reference.descriptors, current.descriptors, knn, 2);
+  std::vector<Eigen::Vector3d> src, dst;
+  std::vector<int> ref_index, cur_index;
+  std::vector<const cv::DMatch*> matches(current.descriptors.rows, nullptr);
+  for (const auto& pair : knn) {
+    if (pair.size() < 2) continue;
+    if (!(pair[0].distance < .75f * pair[1].distance)) continue;
+    const int r = pair[0].queryIdx;
+    const int c = pair[0].trainIdx;
+    if (r < 0 || c < 0 || !reference.depth_valid[r] || !current.depth_valid[c])
+      continue;
+    if (!matches[c] || pair[0].distance < matches[c]->distance)
+      matches[c] = &pair[0];
+  }
+  for (const auto* match : matches) {
+    if (!match) continue;
+    const int r = match->queryIdx, c = match->trainIdx;
+    src.push_back(reference.camera_points[r]);
+    dst.push_back(current.camera_points[c]);
+    ref_index.push_back(r);
+    cur_index.push_back(c);
+  }
+  result.matches = static_cast<int>(src.size());
+  result.constraint.matches = result.matches;
+  if (static_cast<int>(src.size()) < min_inliers) {
+    result.reason = "insufficient monocular loop matches";
+    result.constraint.reason = result.reason;
+    return result;
+  }
+  const auto reprojects = [&](const Vector3& point, cv::Point2f observed) {
+    Eigen::Vector2d projected;
+    return camera->project(point, projected) &&
+           (projected - Eigen::Vector2d(observed.x, observed.y)).squaredNorm() <= 25.;
+  };
+  const auto verify = [&](const Sim3& model, size_t i) {
+    return model.scale > 0.1 && model.scale < 10.0 &&
+           (!camera ||
+            (static_cast<size_t>(ref_index[i]) < reference.observations.size() &&
+             static_cast<size_t>(cur_index[i]) < current.observations.size() &&
+             reprojects(model * src[i], current.observations[cur_index[i]].pixel) &&
+             reprojects(model.inverseMap(dst[i]), reference.observations[ref_index[i]].pixel)));
+  };
+  std::optional<Sim3> sim3;
+  std::vector<unsigned char> mask;
+  int best_inliers = -1;
+  for (double threshold : {inlier_threshold, 0.15, 0.25}) {
+    std::vector<unsigned char> candidate_mask;
+    const auto candidate =
+        RansacSim3(src, dst, threshold, ransac_iterations, &candidate_mask, verify);
+    if (!candidate) continue;
+    int count = 0;
+    for (unsigned char v : candidate_mask) count += v;
+    if (count > best_inliers) {
+      best_inliers = count;
+      sim3 = candidate;
+      mask = std::move(candidate_mask);
+    }
+  }
+  if (!sim3) {
+    result.reason = "sim3 estimation failed";
+    result.constraint.reason = result.reason;
+    return result;
+  }
+  int inliers = 0;
+  for (size_t i = 0; i < mask.size(); ++i) {
+    if (!mask[i]) continue;
+    ++inliers;
+    LoopPointPair pair;
+    pair.reference_feature = ref_index[i];
+    pair.current_feature = cur_index[i];
+    if (ref_index[i] < static_cast<int>(reference.observations.size()))
+      pair.reference_point = reference.observations[ref_index[i]].point;
+    if (cur_index[i] < static_cast<int>(current.observations.size()))
+      pair.current_point = current.observations[cur_index[i]].point;
+    result.pairs.push_back(pair);
+    if (ref_index[i] < static_cast<int>(reference.keypoints.size()) &&
+        cur_index[i] < static_cast<int>(current.keypoints.size())) {
+      const auto& a = reference.keypoints[ref_index[i]].pt;
+      const auto& b = current.keypoints[cur_index[i]].pt;
+      result.match_pixels.push_back({a.x, a.y, b.x, b.y});
+    }
+  }
+  result.inliers = inliers;
+  result.constraint.inliers = inliers;
+  if (inliers < min_inliers || !(sim3->scale > 0.1 && sim3->scale < 10.0)) {
+    result.reason = "insufficient sim3 inliers or implausible scale";
+    result.constraint.reason = result.reason;
+    return result;
+  }
+  result.accepted = true;
+  result.constraint.accepted = true;
+  result.current_from_reference.rotation = sim3->rotation;
+  result.current_from_reference.translation = sim3->translation;
+  result.constraint.current_from_reference = result.current_from_reference;
+  result.constraint.scale = sim3->scale;
+  result.reason = "accepted";
+  result.constraint.reason = result.reason;
+  return result;
+}
+
+}  // namespace keyframe

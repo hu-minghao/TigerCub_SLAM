@@ -4,6 +4,8 @@
 #include <opencv2/video/tracking.hpp>
 
 #include "tiger_vslam/euroc.h"
+#include "tiger_vslam/exposure_temporal_flow.h"
+#include "tiger_vslam/observation_contract.h"
 #include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/raw_stereo_frontend.h"
 #include "tiger_vslam/stereo_photometric.h"
@@ -52,7 +54,7 @@ std::vector<Observation> StereoFrontend::Track(
           feature.right >= 0 ? feature.pixel.x - feature.right : 8.f;
       feature.pixel = after[i];
       feature.right_y = -1;
-      feature.right = after[i].x - disparity;
+      feature.right = camera_.baseline > 0 ? after[i].x - disparity : -1.f;
       result.push_back(feature);
     }
   return result;
@@ -134,6 +136,58 @@ void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
     features[i].right = good ? right[i].x : -1.f;
     features[i].right_y = good ? right[i].y : -1.f;
   }
+}
+
+
+void StereoFrontend::TrackMonoCandidates(
+    const StereoImages& previous, const StereoImages& current,
+    const std::vector<Observation>& mapped) {
+  if (mono_candidates_.empty()) return;
+  std::vector<cv::Point2f> before;
+  before.reserve(mono_candidates_.size());
+  for (const auto& c : mono_candidates_) before.push_back(c.pixel);
+  const double gain = raw_context_ && previous.left_exposure_seconds > 0 &&
+                              current.left_exposure_seconds > 0
+                          ? previous.left_exposure_seconds / current.left_exposure_seconds
+                          : 1.;
+  const auto flow = ExposureTemporalFlow(previous.left, current.left, before,
+                                         false, gain, .7);
+  std::vector<MonoCandidate> kept;
+  kept.reserve(mono_candidates_.size());
+  for (size_t i = 0; i < mono_candidates_.size(); ++i) {
+    if (!flow.valid[i]) continue;
+    const cv::Point2f p = flow.forward[i];
+    bool duplicate = false;
+    for (const auto& observation : mapped)
+      if (std::abs(observation.pixel.x - p.x) < 3 &&
+          std::abs(observation.pixel.y - p.y) < 3) {
+        duplicate = true;
+        break;
+      }
+    if (duplicate) continue;
+    MonoCandidate c = mono_candidates_[i];
+    c.pixel = p;
+    kept.push_back(c);
+  }
+  mono_candidates_ = std::move(kept);
+}
+
+void StereoFrontend::RefillMonoCandidates(
+    const cv::Mat& image, const std::vector<Observation>& mapped, int target) {
+  const size_t limit = static_cast<size_t>(std::max(target, 400));
+  if (mono_candidates_.size() >= limit) return;
+  cv::Mat mask(image.size(), CV_8UC1, cv::Scalar(255));
+  for (const auto& observation : mapped)
+    cv::circle(mask, observation.pixel, 8, cv::Scalar(0), -1);
+  for (const auto& candidate : mono_candidates_)
+    cv::circle(mask, candidate.pixel, 8, cv::Scalar(0), -1);
+  std::vector<cv::Point2f> corners;
+  const int needed = static_cast<int>(limit - mono_candidates_.size());
+  cv::goodFeaturesToTrack(image, corners, needed, .01, 8, mask);
+  if (corners.size() < static_cast<size_t>(std::min(needed / 2, 100)))
+    cv::goodFeaturesToTrack(image, corners, needed, .0025, 8, mask);
+  for (const auto& corner : corners)
+    mono_candidates_.push_back(MonoCandidate{next_mono_candidate_++, corner});
 }
 std::vector<StereoSeed> StereoFrontend::PrepareSeeds(const StereoImages& images,
                                                      const StereoFrame& frame,

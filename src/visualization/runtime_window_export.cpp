@@ -57,8 +57,11 @@ void RuntimeWindow::UpdateSaveState() {
       !running && (has_map || can_capture) && (state.finished || can_capture);
   save_poses_->setEnabled(can_save);
   const bool raw = controller_.imageMode() == StereoImageMode::kRawModel;
-  save_map_->setEnabled(can_save && !raw);
-  if (raw)
+  const bool mono = controller_.monocular();
+  save_map_->setEnabled(can_save && !raw && !mono);
+  if (mono)
+    save_map_->setToolTip("单目模式可保存位姿和点云，描述子地图暂未接入。");
+  else if (raw)
     save_map_->setToolTip("原始图像模式不支持描述子地图；可保存位姿和点云。");
 }
 
@@ -91,6 +94,7 @@ void RuntimeWindow::SavePosesCloud() {
 }
 
 void RuntimeWindow::SaveDescriptorMap() {
+  if (controller_.monocular()) return;
   if (controller_.imageMode() == StereoImageMode::kRawModel) {
     save_status_->setText("原始图像模式不支持描述子地图；可保存位姿和点云。");
     return;

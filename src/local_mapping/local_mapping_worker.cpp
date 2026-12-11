@@ -23,6 +23,47 @@
 #include "tiger_vslam/stereo_triangulation.h"
 
 namespace keyframe {
+namespace {
+std::shared_ptr<const DisplayMapSample> CaptureDisplayMap(
+    const LocalMapReadView& map, const LocalMappingBackend& owner) {
+  constexpr size_t kTrajectorySamples = 2048;
+  constexpr size_t kRecentPoses = 120;
+  constexpr size_t kAssociationFrames = 8;
+  constexpr size_t kAssociationPoints = 256;
+  auto sample = std::make_shared<DisplayMapSample>();
+  const size_t tail = map.frames.size() - std::min(map.frames.size(), kRecentPoses);
+  const size_t stride = std::max(size_t{1},
+                                 (tail + kTrajectorySamples - 1) / kTrajectorySamples);
+  auto key = map.keyframes.end() - std::min(map.keyframes.size(), kAssociationFrames);
+  std::vector<size_t> ids;
+  for (size_t i = 0; i < tail; i += stride) ids.push_back(i);
+  for (size_t i = tail; i < map.frames.size(); ++i) ids.push_back(i);
+  ids.insert(ids.end(), key, map.keyframes.end());
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  sample->frames.reserve(ids.size());
+  for (const size_t id : ids) {
+    const auto& frame = map.frames[id];
+    if (frame.status == "placeholder") continue;
+    StereoFrame display;
+    display.id = frame.id;
+    display.timestamp = frame.timestamp;
+    display.pose = frame.pose;
+    display.keyframe = frame.keyframe;
+    if (key != map.keyframes.end() && frame.id == *key) {
+      sample->keyframe_slots.push_back(static_cast<int>(sample->frames.size()));
+      const size_t observations = std::min(frame.observations.size(), kAssociationPoints);
+      for (size_t i = 0; i < observations; ++i)
+        display.observations.push_back({frame.observations[i].point, {}});
+      ++key;
+    }
+    sample->frames.push_back(std::move(display));
+  }
+  sample->landmarks = owner.SampleLandmarksForDisplay(768, 64);
+  return sample;
+}
+}  // namespace
+
 struct LocalMappingWorker::LandmarkCreation {
   struct Result {
     int keyframe;
@@ -201,7 +242,8 @@ LocalMappingWorker::~LocalMappingWorker() {
 }
 
 void LocalMappingWorker::Construct() {
-  const bool loop_fusion = reader_ && IsLiveStereoMapping(config_);
+  const bool has_loop = reader_ && IsLiveStereoMapping(config_);
+  const bool loop_fusion = has_loop && !config_.monocular;
   if (config_.reclaim_retired_payloads)
     retired_observation_archive_ =
         CreateKeyframeObservationArchive(output_ / "retired_keyframes");
@@ -217,7 +259,7 @@ void LocalMappingWorker::Construct() {
         camera_.baseline > 0 ? camera_.baseline : .05,
         config_.keyframe_lifecycle_apply_tracking &&
             !config_.keyframe_lifecycle_apply_local_ba);
-  if (loop_fusion) {
+  if (has_loop) {
     if (!relocalizer_)
       throw std::invalid_argument("Async loop closure requires relocalizer");
     async_session_ = std::make_unique<AsyncLoopSession>(
@@ -391,7 +433,9 @@ void LocalMappingWorker::Loop() {
             backend_->CaptureSnapshot(requirements, m->budget, canonicalize),
             std::move(last_keyframe), backend_->Resources(), m->request_id});
       } else if (auto* m = std::get_if<CommitFrameMessage>(&message)) {
-        if (m->prepare) m->prepare(*m);
+        if (m->keyframe && m->prepare_keyframe &&
+            !m->prepare_keyframe(*m->keyframe))
+          m->keyframe.reset();
         if (telemetry_ && !m->commit) {
           const int frame =
               m->keyframe ? m->keyframe->frame.id : m->ordinary.id;
@@ -474,7 +518,8 @@ void LocalMappingWorker::Loop() {
               correction, odometry_pose, keyframe ? last_enqueue_ms_ : 0,
               m->request_id, std::move(online_pose),
               CaptureTrajectoryPoseRow(frame), point_count_before,
-              map.points.size(), map.keyframes.size()});
+              map.points.size(), map.keyframes.size(),
+              m->capture_display_map ? CaptureDisplayMap(map, *backend_) : nullptr});
         }
       } else if (auto* m = std::get_if<BoundaryMessage>(&message)) {
         if (!telemetry_)
@@ -784,7 +829,7 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
             : nullptr;
     last_enqueue_ms_ = c.telemetry.Measure(FrontendStage::kEnqueue, [&] {
       return async_session_->EnqueueKeyframe(map.frames.back(), previous,
-                                             images, c.backend.CurrentToken());
+                                            images, c.backend.CurrentToken());
     });
   }
   if (async_creation) LaunchLandmarkCreation(*c.cross_keyframe, images.left);

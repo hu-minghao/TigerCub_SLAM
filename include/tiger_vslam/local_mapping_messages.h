@@ -20,6 +20,7 @@
 #include "tiger_vslam/local_mapping_types.h"
 #include "tiger_vslam/mapping_correction.h"
 #include "tiger_vslam/online_odometry.h"
+#include "tiger_vslam/stereo.h"
 #include "tiger_vslam/tracking_budget.h"
 #include "tiger_vslam/tracking_result.h"
 #include "tiger_vslam/trajectory_output.h"
@@ -76,8 +77,10 @@ struct CommitFrameMessage {
   bool capture_points = false;
   std::function<void()> after_admission;
   uint64_t request_id = 0;
-  // Build frame and seed proposals on the map owner before admission.
-  std::function<void(CommitFrameMessage&)> prepare;
+  // Complete a frontend keyframe proposal on the owner before admission.
+  // Returning false selects the ordinary-frame payload instead.
+  std::function<bool(KeyframeProposal&)> prepare_keyframe;
+  bool capture_display_map = false;
 };
 struct ReadMapMessage {
   bool frames = false;
@@ -131,6 +134,7 @@ struct CommitResult {
   std::optional<OnlinePoseSample> online_pose = std::nullopt;
   TrajectoryPoseRow published_row;
   size_t point_count_before = 0, point_count = 0, keyframe_count = 0;
+  std::shared_ptr<const DisplayMapSample> display_map;
 };
 struct SnapshotResult {
   std::shared_ptr<const LocalMapSnapshot> snapshot;

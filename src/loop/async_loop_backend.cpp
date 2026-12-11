@@ -1,4 +1,5 @@
 #include "tiger_vslam/async_loop_backend.h"
+#include "tiger_vslam/mono_loop_geometry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -59,6 +60,8 @@ AsyncLoopBackend::AsyncLoopBackend(const Camera& camera,
           config_.image_mode == StereoImageMode::kRawModel ? reader_.model()
                                                            : nullptr)),
       fusion_snapshot_(std::make_shared<const StereoMapFusion>()) {
+  graph_.SetMonocular(config_.monocular, config_.ba_window);
+  detector_->SetMonocular(config_.monocular);
   if (!event_sink_)
     throw std::invalid_argument("Async loop event sink is empty");
   std::filesystem::create_directories(output_path_);
@@ -193,7 +196,7 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
     StereoImages images;
     const Clock::time_point read_started = Clock::now();
     if (task.images && !task.images->left.empty() &&
-        !task.images->right.empty()) {
+        (config_.monocular || !task.images->right.empty())) {
       images = *task.images;
     } else {
       images = reader_.Read(task.frame.id);
@@ -219,11 +222,54 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
       const Clock::time_point geometry_started = Clock::now();
       const LoopFeatures& reference_features = detector_->Features(place.frame);
       const LoopFeatures& current_features = detector_->Features(task.frame.id);
-      const LoopGeometryResult geometry = VerifyStereoLoop(
-          camera_, reference_features, current_features, *fusion_snapshot_,
-          checkpoint, &parallel_,
-          config_.image_mode == StereoImageMode::kRawModel ? reader_.model()
-                                                           : nullptr);
+      const auto capture_live = [&](bool mono) {
+        AsyncLoopProposal request;
+        request.base_epoch = graph_.committed_epoch();
+        request.keyframe_ids = graph_.keyframe_ids();
+        request.request_live_poses = true;
+        request.monocular = mono;
+        if (mono) {
+          for (size_t i = 0; i < request.mono_endpoints.size(); ++i) {
+            const auto& features = i == 0 ? reference_features : current_features;
+            auto& endpoint = request.mono_endpoints[i];
+            endpoint.frame = features.frame;
+            for (const auto& observation : features.observations)
+              endpoint.points.push_back(observation.point);
+          }
+        }
+        const auto requested = Clock::now();
+        auto live = publish(std::move(request));
+        ack_wait_ms += ElapsedMilliseconds(requested);
+        return live;
+      };
+      AsyncLoopAck live;
+      LoopGeometryResult geometry;
+      if (config_.monocular) {
+        live = capture_live(true);
+        if (live.live_poses.size() != graph_.keyframe_ids().size() ||
+            live.mono_camera_points[0].size() != reference_features.observations.size() ||
+            live.mono_camera_points[1].size() != current_features.observations.size())
+          continue;
+        auto reference = reference_features;
+        auto current = current_features;
+        auto update_geometry = [](LoopFeatures& features, std::vector<Vector3>& points) {
+          features.camera_points = std::move(points);
+          features.depth_valid.resize(features.camera_points.size());
+          for (size_t i = 0; i < features.camera_points.size(); ++i)
+            features.depth_valid[i] = features.camera_points[i].allFinite() &&
+                                      features.camera_points[i].squaredNorm() > 1e-6;
+        };
+        update_geometry(reference, live.mono_camera_points[0]);
+        update_geometry(current, live.mono_camera_points[1]);
+        geometry = VerifyMonoSim3Loop(reference, current, .08, 300, 15,
+                                      &reader_.model()->rig().left());
+      } else {
+        geometry = VerifyStereoLoop(
+            camera_, reference_features, current_features, *fusion_snapshot_,
+            checkpoint, &parallel_,
+            config_.image_mode == StereoImageMode::kRawModel ? reader_.model()
+                                                             : nullptr);
+      }
       geometry_ms += ElapsedMilliseconds(geometry_started);
 
       LoopEvent event;
@@ -234,23 +280,19 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
       event.inliers = geometry.inliers;
       event.reason = geometry.reason;
       event.constraint = geometry.constraint;
-      event.constraint.session = task.source.session;
-      event.constraint.map_revision = task.source.revision;
-      event.constraint.geometry_generation = task.source.geometry_generation;
-      event.constraint.camera_version = task.source.calibration_version;
+      const auto& source = config_.monocular ? live.live_source : task.source;
+      event.constraint.session = source.session;
+      event.constraint.map_revision = source.revision;
+      event.constraint.geometry_generation = source.geometry_generation;
+      event.constraint.camera_version = source.calibration_version;
       event.match_pixels = geometry.match_pixels;
       if (!geometry.accepted) {
         event.stage = "rejected";
         RecordEvent(event);
         continue;
       }
-      AsyncLoopProposal request;
-      request.base_epoch = graph_.committed_epoch();
-      request.keyframe_ids = graph_.keyframe_ids();
-      request.request_live_poses = true;
-      const auto snapshot_started = Clock::now();
-      auto snapshot = publish(std::move(request)).live_poses;
-      ack_wait_ms += ElapsedMilliseconds(snapshot_started);
+      if (!config_.monocular) live = capture_live(false);
+      const auto& snapshot = live.live_poses;
       if (snapshot.size() != graph_.keyframe_ids().size()) {
         event.stage = "rejected";
         event.reason = "loop_pose_snapshot_unavailable";
@@ -258,7 +300,7 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
         continue;
       }
       const auto consistency_started = Clock::now();
-      const bool consistent = CheckLoopConsistency(
+      const bool consistent = config_.monocular || CheckLoopConsistency(
           geometry, place.ordinal, ordinal, snapshot, checkpoint);
       geometry_ms += ElapsedMilliseconds(consistency_started);
       if (!consistent) {
@@ -269,8 +311,8 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
       }
       const Clock::time_point pgo_started = Clock::now();
       PreparedAsyncLoopGraph prepared =
-          graph_.PrepareLoop(geometry, place.score, checkpoint, task.source,
-                             &snapshot, config_.async_pgo_time_ms);
+          graph_.PrepareLoop(geometry, place.score, checkpoint,
+                             source, &snapshot, config_.async_pgo_time_ms);
       const double candidate_pgo_ms = ElapsedMilliseconds(pgo_started);
       pgo_ms += candidate_pgo_ms;
       const StereoPoseGraphResult& solve = prepared.proposal().solve;

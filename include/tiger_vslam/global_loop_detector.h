@@ -27,10 +27,11 @@ class GlobalLoopDetector {
                      int loop_features = 2000,
                      std::shared_ptr<const StereoModelContext> raw = {});
 
-  std::vector<LoopPlace> QueryAndRemember(const StereoImages& images,
-                                          const StereoFrame& frame, int ordinal,
-                                          int query_stride = 1,
-                                          LoopQueryTiming* timing = nullptr);
+  void SetMonocular(bool monocular) { monocular_ = monocular; }
+  std::vector<LoopPlace> QueryAndRemember(
+      const StereoImages& images, const StereoFrame& frame, int ordinal,
+      int query_stride = 1, LoopQueryTiming* timing = nullptr,
+      const std::vector<Landmark>* map_points = nullptr);
   const LoopFeatures& Features(int frame) const;
   bool HasFeatures(int frame) const { return features_.count(frame) != 0; }
   void Clear();
@@ -43,9 +44,13 @@ class GlobalLoopDetector {
   FeatureParallelExecutor* parallel_ = nullptr;
   int loop_features_ = 2000;
   std::shared_ptr<const StereoModelContext> raw_;
+  bool monocular_ = false;
   std::map<int, LoopFeatures> features_;
-  std::vector<LoopPlace> previous_group_;
-  int consecutive_hits_ = 0;
+  struct CandidateStreak {
+    int ordinal;
+    int hits;
+  };
+  std::vector<CandidateStreak> previous_candidates_;
   int previous_query_ordinal_ = -1;
   int last_accepted_ordinal_ = -1;
 };

@@ -31,8 +31,26 @@ std::optional<std::chrono::steady_clock::time_point> MakeFrontendDeadline(
 StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   StereoConfig config = requested;
   const bool live = IsLiveStereoMapping(config);
+  if (config.monocular) {
+    if (!live ||
+        !config.long_term_fallback_input.empty() ||
+        config.inertial_adjustment || config.inertial_initialization ||
+        config.inertial_stationary || config.constant_inertial_bias ||
+        config.save_map || config.save_long_term_map ||
+        config.record_online_odometry ||
+        config.support_diagnostics || config.reclaim_retired_payloads ||
+        config.stereo_temporal_cycle || config.photometric_stereo ||
+        config.photometric_bundle || config.multiview_triangulation ||
+        config.model_multiview || config.cross_keyframe_association ||
+        config.cross_keyframe_landmarks.value_or(false))
+      throw std::invalid_argument(
+          "Monocular mapping requires live input and options without stereo "
+          "measurements, metric odometry or map persistence");
+    config.anchor_tracking = false;
+    config.local_map_tracking = false;
+  }
   config.cross_keyframe_landmarks = config.cross_keyframe_landmarks.value_or(
-      live && !config.reclaim_retired_payloads);
+      live && !config.monocular && !config.reclaim_retired_payloads);
   const bool supports_priority = live && !config.dense_local_adjustment;
   const bool priority = config.realtime_priority.value_or(supports_priority);
   if (priority && !supports_priority)
@@ -40,7 +58,8 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
         "--realtime-priority requires live mapping and sparse local BA");
   config.realtime_priority = priority;
   config.async_loop_keyframe_stride =
-      config.async_loop_keyframe_stride.value_or(priority ? 2 : 1);
+      config.async_loop_keyframe_stride.value_or(priority && !config.monocular
+                                                     ? 2 : 1);
   if (*config.async_loop_keyframe_stride <= 0)
     throw std::invalid_argument(
         "--async-loop-keyframe-stride must be positive");

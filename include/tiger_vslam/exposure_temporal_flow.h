@@ -10,6 +10,7 @@ struct TemporalFlowResult {
 TemporalFlowResult ExposureTemporalFlow(
     const cv::Mat& previous, const cv::Mat& current,
     const std::vector<cv::Point2f>& before, bool strict_reverse,
-    double previous_over_current_gain = 1.0);
+    double previous_over_current_gain = 1.0,
+    double max_round_trip_pixels = .6);
 }  // namespace keyframe
 #endif

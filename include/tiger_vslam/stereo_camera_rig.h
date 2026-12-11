@@ -17,7 +17,7 @@ class StereoCameraRig {
   StereoCameraRig(std::shared_ptr<const CameraModel> left,
                   std::shared_ptr<const CameraModel> right,
                   const Eigen::Matrix3d& rotation,
-                  const Eigen::Vector3d& translation);
+                  const Eigen::Vector3d& translation, bool monocular = false);
   const CameraModel& left() const { return *left_; }
   const CameraModel& right() const { return *right_; }
   const Eigen::Matrix3d& rotation() const { return rotation_; }

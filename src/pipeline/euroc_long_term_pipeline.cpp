@@ -122,6 +122,12 @@ void ProcessLongTermLocalization(
       // Long-term mode has no live map; still expose the recovered frame.
       hooks.frame(images, {frame}, {}, {}, {});
     }
+    if (ok && hooks.display_frame) {
+      DisplayFrame display;
+      display.images = images;
+      display.frame = std::make_shared<const StereoFrame>(std::move(frame));
+      hooks.display_frame(std::move(display));
+    }
   }
   WriteTrajectoryFiles(output, "trajectory.csv", "trajectory.tum", rows,
                        reader.rectification());

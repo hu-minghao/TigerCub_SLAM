@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "tiger_vslam/euroc.h"
@@ -15,7 +16,7 @@ enum class LandmarkState { kCandidate, kConfirmed, kDormant, kRetired };
 struct LandmarkDisplaySample {
   int id;
   Vector3 position;
-  LandmarkState state;
+  std::optional<LandmarkState> state;
 };
 LandmarkState ClassifyLandmarkSupport(size_t keyframes, int birth_frame,
                                       int last_frame, int window_start);
@@ -26,7 +27,8 @@ enum class LandmarkSource {
   kRectifiedStereoSeed,
   kRawStereoSeed,
   kArchiveUnknown,
-  kCrossKeyframe
+  kCrossKeyframe,
+  kMonocularTemporal
 };
 const char* LandmarkSourceName(LandmarkSource source);
 struct CrossKeyframeBirth {

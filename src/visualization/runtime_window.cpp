@@ -121,7 +121,8 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   auto* brand = new QLabel("TigerCub SLAM");
   brand->setObjectName("brandTitle");
   brand_row->addWidget(brand);
-  auto* brand_subtitle = new QLabel("双目视觉 SLAM 调试台");
+  auto* brand_subtitle = new QLabel(
+      controller_.monocular() ? "单目视觉 SLAM 调试台" : "双目视觉 SLAM 调试台");
   brand_subtitle->setObjectName("brandSubtitle");
   brand_row->addWidget(brand_subtitle);
   status_ = Label("statusLabel");
@@ -146,7 +147,10 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   features_ = new FeatureView(false);
   stereo_ = new FeatureView(true);
   images->addWidget(features_);
-  images->addWidget(stereo_);
+  if (controller_.monocular())
+    stereo_->hide();
+  else
+    images->addWidget(stereo_);
   images->setSizes({430, 330});
   trajectory_ = new TrajectoryView;
   auto* center = new QSplitter(Qt::Vertical);
@@ -304,7 +308,7 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   for (const auto& pair : std::vector<std::pair<QString, double>>{
            {"0.25×", .25}, {"0.5×", .5}, {"1×", 1}, {"2×", 2}, {"最快", 0}})
     speed->addItem(pair.first, pair.second);
-  speed->setCurrentIndex(2);
+  speed->setCurrentIndex(4);
   controls->addWidget(speed);
   AddControlDivider(controls);
   auto* tails = new QCheckBox("尾迹");

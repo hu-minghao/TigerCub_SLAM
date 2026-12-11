@@ -46,8 +46,8 @@ class AsyncLoopSession {
 
   double EnqueueKeyframe(const StereoFrame& frame,
                          const StereoFrame* previous_keyframe,
-                         const StereoImages& images,
-                         const LocalMapToken& source = {});
+                          const StereoImages& images,
+                          const LocalMapToken& source = {});
   void Canonicalize(StereoFrame& frame) const;
   void Synchronize(std::vector<Landmark>& points) const;
   AsyncLoopPumpResult Pump(LocalMappingBackend& owner, Relocalizer& relocalizer,

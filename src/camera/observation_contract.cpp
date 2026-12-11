@@ -42,6 +42,8 @@ StereoObservationGeometry::StereoObservationGeometry(
       left_(std::move(left)),
       right_(std::move(right)) {
   Require(physical_ && working_, "missing observation model");
+  Require(physical_->monocular() == working_->monocular(),
+          "inconsistent observation modalities");
   Require(left_.domain() == right_.domain() &&
               left_.cameraId() != right_.cameraId() &&
               left_.sourceCameraId() != right_.sourceCameraId(),
@@ -68,7 +70,7 @@ StereoObservationGeometry::StereoObservationGeometry(
     Require(physical_->fingerprint() == working_->fingerprint(),
             "raw geometry must preserve physical context");
   else {
-    Require(working_->legacyCompatible(),
+    Require(working_->legacyCompatible() || working_->monocular(),
             "rectified geometry requires legacy stereo model");
     const auto& nominal = working_->nominalCamera();
     const std::array<double, 5> supplied{camera_.fx, camera_.fy, camera_.cx,
@@ -160,6 +162,8 @@ void ValidateObservationMeasurement(const Observation& o) {
               std::isfinite(o.weight) && o.weight > 0,
           "invalid measurement");
   const bool right = o.right >= 0, right_v = o.right_y >= 0;
+  Require(!g.workingModel()->monocular() || !right,
+          "monocular geometry has no right measurement");
   Require(!right_v || right, "right v without u");
   Require(g.kind() != StereoFactorKind::kModelPixel || right == right_v,
           "raw stereo requires both right coordinates");

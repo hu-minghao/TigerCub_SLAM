@@ -59,10 +59,15 @@ void Whiten(bool raw, bool stereo) {
       raw ? StereoProjectionCosts(g->workingModel()).MakeCost(o)
           : std::unique_ptr<ceres::CostFunction>(BundleCost(g->camera(), o));
   const int n = cost->num_residuals();
+  // The legacy rectified reference uses a zero-padded third row for left-only
+  // observations. Allocate all reference rows, then compare the active ones.
+  const int reference_rows = inner->num_residuals();
+  Check(n == (stereo ? (raw ? 4 : 3) : 2), "measurement dimension");
   double pose[6] = {.02, -.01, .03, .03, .02, .01}, point[3] = {.2, .1, 4};
   const double* args[] = {pose, point};
-  Eigen::VectorXd actual(n), original(n);
-  std::vector<double> jp(n * 6), jx(n * 3), ip(n * 6), ix(n * 3);
+  Eigen::VectorXd actual(n), original(reference_rows);
+  std::vector<double> jp(n * 6), jx(n * 3);
+  std::vector<double> ip(reference_rows * 6), ix(reference_rows * 3);
   double* js[] = {jp.data(), jx.data()};
   double* is[] = {ip.data(), ix.data()};
   Check(cost->Evaluate(args, actual.data(), js), "whitened evaluate");
@@ -78,16 +83,16 @@ void Whiten(bool raw, bool stereo) {
   block(0, cfg.left);
   if (raw && stereo) block(2, cfg.right);
   if (!raw && stereo) w(2, 2) = 1 / cfg.right.sigma_u;
-  Check((actual - w * original).norm() < 1e-11,
+  Check((actual - w * original.head(n)).norm() < 1e-11,
         "anisotropic correlated whitening/weight once");
   using Rows =
       Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
   Check((Eigen::Map<Rows>(jp.data(), n, 6) -
-         w * Eigen::Map<Rows>(ip.data(), n, 6))
+         w * Eigen::Map<Rows>(ip.data(), reference_rows, 6).topRows(n))
                 .norm() < 1e-10,
         "pose Jacobian whitening");
   Check((Eigen::Map<Rows>(jx.data(), n, 3) -
-         w * Eigen::Map<Rows>(ix.data(), n, 3))
+         w * Eigen::Map<Rows>(ix.data(), reference_rows, 3).topRows(n))
                 .norm() < 1e-10,
         "point Jacobian whitening");
   for (int b = 0; b < 2; ++b) {

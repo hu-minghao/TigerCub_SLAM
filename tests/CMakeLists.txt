@@ -99,6 +99,17 @@ vslam_test(extra_snapshot_tracking_test keyframe_snapshot_tracking_test.cpp tige
 add_test(NAME extra_snapshot_tracking COMMAND extra_snapshot_tracking_test "${test_output}/snapshot_tracking")
 vslam_test(extra_frame_tracker_test keyframe_frame_tracker_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_frame_tracker COMMAND extra_frame_tracker_test "${test_output}/frame_tracker")
+vslam_test(extra_mono_initializer_test keyframe_mono_initializer_test.cpp tiger_vslam_stereo)
+vslam_test(extra_sim3_test keyframe_sim3_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_sim3 COMMAND extra_sim3_test)
+vslam_test(extra_mono_loop_geometry_test keyframe_mono_loop_geometry_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_mono_loop_geometry COMMAND extra_mono_loop_geometry_test)
+vslam_test(extra_sim3_pose_graph_test keyframe_sim3_pose_graph_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_sim3_pose_graph COMMAND extra_sim3_pose_graph_test)
+vslam_test(extra_sim3_segment_test keyframe_sim3_segment_correction_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_sim3_segment COMMAND extra_sim3_segment_test)
+add_test(NAME extra_mono_initializer COMMAND extra_mono_initializer_test)
+set_tests_properties(extra_mono_initializer PROPERTIES TIMEOUT 30)
 vslam_test(extra_tracking_hook_test keyframe_tracking_hook_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_tracking_hook COMMAND extra_tracking_hook_test "${test_output}/tracking_hook")
 vslam_test(extra_tracking_result_test keyframe_tracking_result_test.cpp tiger_vslam_stereo)
@@ -286,7 +297,22 @@ add_test(NAME extra_gyro_calibration COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/gyro_calibration_test.py")
 set_tests_properties(extra_gyro_calibration PROPERTIES TIMEOUT 120)
 add_test(NAME extra_stereo_geometry COMMAND extra_stereo_test "${PROJECT_SOURCE_DIR}/tests/data/keyframe_refinement.txt")
+if(VSLAM_TUMVI_MAV0_DIR)
+  add_test(NAME extra_fisheye_monocular_online_loop COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/monocular_online_loop_test.py"
+    $<TARGET_FILE:tiger_vslam> "${VSLAM_TUMVI_MAV0_DIR}" raw)
+  set_tests_properties(extra_fisheye_monocular_online_loop PROPERTIES
+    TIMEOUT 900 LABELS dataset)
+endif()
 if(VSLAM_EUROC_MAV0_DIR)
+  add_test(NAME extra_monocular_pipeline COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/monocular_pipeline_test.py"
+    $<TARGET_FILE:tiger_vslam> "${VSLAM_EUROC_MAV0_DIR}")
+  set_tests_properties(extra_monocular_pipeline PROPERTIES TIMEOUT 180 LABELS dataset)
+  add_test(NAME extra_monocular_online_loop COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/monocular_online_loop_test.py"
+    $<TARGET_FILE:tiger_vslam> "${VSLAM_EUROC_MAV0_DIR}")
+  set_tests_properties(extra_monocular_online_loop PROPERTIES TIMEOUT 900 LABELS dataset)
   add_test(NAME extra_temporal_cycle_pipeline COMMAND extra_temporal_cycle_test
     "${test_output}/cycle_pipeline_invalid_replay" "${VSLAM_EUROC_MAV0_DIR}" "${test_output}/cycle_pipeline")
   set_tests_properties(extra_temporal_cycle_pipeline PROPERTIES TIMEOUT 120 LABELS dataset)

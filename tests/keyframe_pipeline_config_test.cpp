@@ -57,6 +57,21 @@ int main(int argc, char** argv) {
     Check(!std::filesystem::exists(output), "rejection output must not exist");
     if (LoopVocabulary::Available() &&
         std::filesystem::is_regular_file(kDefaultMapVocabularyPath)) {
+      StereoConfig mono;
+      mono.monocular = true;
+      const auto resolved_mono = ValidateStereoPipelineConfig(mono);
+      Check(resolved_mono.cross_keyframe_landmarks == false &&
+                !resolved_mono.anchor_tracking,
+            "monocular defaults must not enable stereo matching");
+      auto mono_fallback = mono;
+      mono_fallback.long_term_fallback_input = "existing_stereo_map.bin";
+      Reject([&] { ValidateStereoPipelineConfig(mono_fallback); }, "Monocular");
+      mono.image_mode = StereoImageMode::kRawModel;
+      const auto raw_mono = ValidateStereoPipelineConfig(mono);
+      Check(raw_mono.monocular && raw_mono.image_mode == StereoImageMode::kRawModel &&
+                raw_mono.cross_keyframe_landmarks == false &&
+                raw_mono.async_loop_keyframe_stride == 1,
+            "raw monocular must use the shared live mapping and loop path");
       for (auto mode :
            {StereoImageMode::kRectified, StereoImageMode::kRawModel}) {
         StereoConfig requested;

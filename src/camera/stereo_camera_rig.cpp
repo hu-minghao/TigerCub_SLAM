@@ -17,21 +17,22 @@ Eigen::Matrix3d Skew(const Eigen::Vector3d& v) {
 StereoCameraRig::StereoCameraRig(
     std::shared_ptr<const CameraModel> left_camera,
     std::shared_ptr<const CameraModel> right_camera,
-    const Eigen::Matrix3d& rotation, const Eigen::Vector3d& translation)
+    const Eigen::Matrix3d& rotation, const Eigen::Vector3d& translation,
+    bool monocular)
     : left_(std::move(left_camera)),
       right_(std::move(right_camera)),
       rotation_(rotation),
       translation_(translation) {
   baseline_ = translation.norm();
   if (!left_ || !right_ || !rotation.allFinite() || !translation.allFinite() ||
-      !std::isfinite(baseline_) || !(baseline_ > 0) ||
+      !std::isfinite(baseline_) || (monocular ? baseline_ != 0 : baseline_ <= 0) ||
       (rotation.transpose() * rotation - Eigen::Matrix3d::Identity()).norm() >
           1e-6 ||
       std::abs(rotation.determinant() - 1) > 1e-6)
     throw std::runtime_error(
         "Stereo rig needs valid models, rotation and non-zero baseline");
-  const Eigen::Vector3d direction = translation / baseline_;
-  essential_ = Skew(direction) * rotation;
+  essential_.setZero();
+  if (!monocular) essential_ = Skew(translation / baseline_) * rotation;
 }
 
 bool StereoCameraRig::UnprojectLeft(const Eigen::Vector2d& pixel,
@@ -57,6 +58,7 @@ bool StereoCameraRig::ProjectRight(const Eigen::Vector3d& point,
 double StereoCameraRig::EpipolarResidual(
     const Eigen::Vector2d& left_pixel,
     const Eigen::Vector2d& right_pixel) const {
+  if (baseline_ == 0) return std::numeric_limits<double>::infinity();
   Eigen::Vector3d r0, r1;
   if (!left_->unproject(left_pixel, r0) || !right_->unproject(right_pixel, r1))
     return std::numeric_limits<double>::infinity();
@@ -69,6 +71,7 @@ double StereoCameraRig::EpipolarResidual(
 double StereoCameraRig::EpipolarPixelDistance(
     const Eigen::Vector2d& left_pixel, const Eigen::Vector2d& right_pixel,
     int samples) const {
+  if (baseline_ == 0) return std::numeric_limits<double>::infinity();
   Eigen::Vector3d ray;
   if (!left_->unproject(left_pixel, ray) || samples < 2)
     return std::numeric_limits<double>::infinity();
@@ -89,6 +92,7 @@ bool StereoCameraRig::Triangulate(const Eigen::Vector2d& left_pixel,
                                   const Eigen::Vector2d& right_pixel,
                                   double lambda_min, double lambda_max,
                                   Eigen::Vector3d& point_left) const {
+  if (baseline_ == 0) return false;
   Eigen::Vector3d f0, f1;
   if (!left_->unproject(left_pixel, f0) ||
       !right_->unproject(right_pixel, f1) || !std::isfinite(lambda_min) ||

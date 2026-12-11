@@ -164,14 +164,17 @@ void LocalMappingBackend::ValidateFrame(const StereoFrame& frame,
   if (!frame.pose.rotation.allFinite() || !frame.pose.translation.allFinite())
     throw std::invalid_argument("Invalid map pose");
   for (const auto& observation : frame.observations) {
-    if (observation.point < 0 ||
-        static_cast<size_t>(observation.point) >= count ||
-        (static_cast<size_t>(observation.point) < landmarks_.retired_.size() &&
-         landmarks_.retired_[observation.point]) ||
-        (local_landmark_aliases_ &&
-         local_landmark_aliases_->Canonical(observation.point) !=
-             observation.point) ||
-        !factory_->ValidMeasurement(observation))
+    if (observation.point >= 0) {
+      if (static_cast<size_t>(observation.point) >= count ||
+          (static_cast<size_t>(observation.point) <
+               landmarks_.retired_.size() &&
+           landmarks_.retired_[observation.point]) ||
+          (local_landmark_aliases_ &&
+           local_landmark_aliases_->Canonical(observation.point) !=
+               observation.point))
+        throw std::invalid_argument("Invalid map observation");
+    }
+    if (!factory_->ValidMeasurement(observation))
       throw std::invalid_argument("Invalid map observation");
     const auto& b = *observation.binding;
     if (b.frame != frame.id || b.timestamp != frame.timestamp ||

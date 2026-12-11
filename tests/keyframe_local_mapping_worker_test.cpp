@@ -138,17 +138,38 @@ void DedicatedThread() {
   const cv::Mat blank = cv::Mat::zeros(480, 640, CV_8U);
   StereoFrontend frontend(fixture.camera);
   FrontendTelemetry telemetry(g_output, false);
+  const KeyframePolicy policy(fixture.camera);
+  const StereoImages images{blank, blank};
+  StereoLkPyramids flow(images);
   auto decision = PrepareFrameCommit(
       *context.snapshot, context.last_keyframe, context.resources,
-      KeyframePolicy(fixture.camera), frontend, {blank, blank}, tracked,
-      fixture.config, telemetry, {});
+      policy, frontend, flow.images(), tracked, fixture.config, {});
   Check(
       decision.keyframe && decision.keyframe->seeds.empty() &&
-          decision.fallback_eligible,
-      "Fixture must select a keyframe with fewer than 30 useful observations");
+          decision.stereo_seed_request && decision.fallback_eligible,
+      "Tracking must propose a keyframe before the worker prepares its seeds");
+  auto probe_frame = tracked;
+  probe_frame.state = TrackingState::kTracking;
+  probe_frame.frame.observations.resize(250);
+  auto probe = PrepareFrameCommit(
+      *context.snapshot, context.last_keyframe, context.resources, policy,
+      frontend, images, probe_frame, fixture.config, {});
+  Check(probe.keyframe && probe.stereo_seed_request &&
+            probe.stereo_seed_request->require_near_supply &&
+            probe.ordinary.id == probe_frame.frame.id &&
+            !PrepareStereoKeyframeSeeds(*probe.keyframe,
+                                       *probe.stereo_seed_request, policy,
+                                       frontend, flow, telemetry),
+        "A near-supply proposal with no new near points must stay ordinary");
   bool after_admission_called = false;
+  std::thread::id seed_thread;
   CommitFrameMessage fallback_message;
   fallback_message.keyframe = std::move(decision.keyframe);
+  fallback_message.prepare_keyframe = [&](KeyframeProposal& proposed) {
+    seed_thread = std::this_thread::get_id();
+    return PrepareStereoKeyframeSeeds(proposed, *decision.stereo_seed_request,
+                                      policy, frontend, flow, telemetry);
+  };
   fallback_message.ordinary = std::move(decision.ordinary);
   fallback_message.source = decision.source;
   fallback_message.fallback_eligible = decision.fallback_eligible;
@@ -167,7 +188,8 @@ void DedicatedThread() {
                 22 &&
             !std::get<CommitResult>(*fallback).points.empty() &&
             std::get<CommitResult>(*fallback).request_id == 41 &&
-            after_admission_called,
+            after_admission_called && seed_thread != std::thread::id{} &&
+            seed_thread != std::this_thread::get_id(),
         "keyframe failure did not fall back to an ordinary frame");
 
   bool off_thread_rejected = false;

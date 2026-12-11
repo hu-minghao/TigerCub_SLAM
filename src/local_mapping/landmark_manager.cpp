@@ -45,6 +45,8 @@ const char* LandmarkSourceName(LandmarkSource source) {
       return "raw_stereo_seed";
     case LandmarkSource::kCrossKeyframe:
       return "cross_keyframe";
+    case LandmarkSource::kMonocularTemporal:
+      return "monocular_temporal";
     case LandmarkSource::kArchiveUnknown:
       return "archive_unknown";
   }

@@ -112,9 +112,11 @@ struct RuntimeSnapshot {
 class RuntimeEvaluator;
 class RuntimeRecorder {
  public:
-  explicit RuntimeRecorder(const std::filesystem::path& dataset);
+  explicit RuntimeRecorder(const std::filesystem::path& dataset,
+                           bool scale_align = false);
   ~RuntimeRecorder();
   void Start(const EurocReader& reader, int count);
+  std::shared_ptr<RuntimeSnapshot> Frame(DisplayFrame frame);
   std::shared_ptr<RuntimeSnapshot> Frame(
       const StereoImages& images, const std::vector<StereoFrame>& frames,
       const std::vector<Landmark>& points, const std::vector<int>& keyframes,
@@ -130,12 +132,19 @@ class RuntimeRecorder {
   std::shared_ptr<RuntimeSnapshot> Loop(const LoopEvent& event);
 
  private:
+  std::shared_ptr<RuntimeSnapshot> BuildFrame(
+      const StereoImages& images, const std::vector<StereoFrame>& frames,
+      const std::vector<Landmark>& points, const std::vector<int>& keyframes,
+      const FrameDiagnostics& diagnostics,
+      const std::vector<LandmarkDisplaySample>& display, bool refresh_metrics);
   void Geometry(RuntimeSnapshot& snapshot,
                 const std::vector<StereoFrame>& frames,
                 const std::vector<Landmark>& points,
                 const std::vector<int>& keyframes,
-                const std::vector<LandmarkDisplaySample>& display);
+                const std::vector<LandmarkDisplaySample>& display,
+                bool refresh_metrics = true);
   std::unique_ptr<RuntimeEvaluator> evaluator_;
+  bool scale_align_ = false;
   FeatureHistory history_;
   Matrix3 rectification_ = Matrix3::Identity();
   StereoImageMode image_mode_ = StereoImageMode::kRectified;
@@ -152,6 +161,7 @@ class RuntimeRecorder {
   RuntimeLoopMatch loop_match_;
   FinalLoopComparison final_loop_comparison_;
   std::vector<RuntimePose> before_final_loop_;
+  std::shared_ptr<const DisplayMapSample> evaluated_map_;
   std::shared_ptr<RuntimeSnapshot> last_;
 };
 }  // namespace keyframe

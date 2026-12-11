@@ -1,6 +1,7 @@
 #ifndef TIGER_VSLAM_ASYNC_LOOP_TYPES_H_
 #define TIGER_VSLAM_ASYNC_LOOP_TYPES_H_
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include "tiger_vslam/local_mapping_types.h"
 #include "tiger_vslam/loop_constraint.h"
 #include "tiger_vslam/loop_event.h"
+#include "tiger_vslam/sim3.h"
 #include "tiger_vslam/stereo_loop_geometry.h"
 #include "tiger_vslam/stereo_map_fusion.h"
 #include "tiger_vslam/stereo_pose_graph.h"
@@ -40,12 +42,22 @@ struct AsyncLoopProposal {
   std::vector<int> keyframe_ids;
   std::vector<CameraPose> before_poses;
   std::vector<CameraPose> after_poses;
+  // Filled for monocular (scale-aware) proposals; empty for stereo.
+  std::vector<Sim3> before_sim3;
+  std::vector<Sim3> after_sim3;
+  int mono_active_start_frame = -1;
+  bool monocular = false;
   LoopGeometryResult geometry;
   StereoPoseGraphResult solve;
   double score = 0.0;
   LoopConstraint constraint;
   bool request_live_poses = false;
   bool based_on_live_poses = false;
+  struct Endpoint {
+    int frame = -1;
+    std::vector<int> points;
+  };
+  std::array<Endpoint, 2> mono_endpoints;
   std::chrono::steady_clock::time_point enqueued_at, proposed_at;
 };
 
@@ -56,6 +68,8 @@ struct AsyncLoopAck {
   std::shared_ptr<const StereoMapFusion> fusion_snapshot;
   LoopEvent event;
   std::vector<CameraPose> live_poses;
+  std::array<std::vector<Vector3>, 2> mono_camera_points;
+  LocalMapToken live_source;
 };
 
 struct AsyncLoopStatistics {

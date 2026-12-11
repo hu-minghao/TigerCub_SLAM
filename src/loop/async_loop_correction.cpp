@@ -1,4 +1,5 @@
 #include "tiger_vslam/async_loop_correction.h"
+#include "tiger_vslam/sim3_segment_correction.h"
 
 #include <Eigen/Geometry>
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include "tiger_vslam/async_loop_graph.h"
 #include "tiger_vslam/local_mapping_backend.h"
 #include "tiger_vslam/loop_fusion_matches.h"
+#include "tiger_vslam/stereo_factor_factory.h"
 #include "tiger_vslam/stereo_graph_correction.h"
 
 namespace keyframe {
@@ -55,15 +57,16 @@ bool ValidProposal(const AsyncLoopProposal& proposal, uint64_t epoch,
       proposal.after_poses.size() != proposal.keyframe_ids.size())
     return false;
   for (size_t i = 0; i < proposal.keyframe_ids.size(); ++i) {
-    if (proposal.keyframe_ids[i] != live_keyframes[i] ||
-        !ValidPose(proposal.before_poses[i]) ||
+    if (!ValidPose(proposal.before_poses[i]) ||
         !ValidPose(proposal.after_poses[i]))
       return false;
   }
-  if (proposal.keyframe_ids.front() != live_keyframes.front() ||
-      !SameGaugePose(proposal.before_poses.front(),
+  if (!std::equal(proposal.keyframe_ids.begin(), proposal.keyframe_ids.end(),
+                  live_keyframes.begin()))
+    return false;
+  if (!SameGaugePose(proposal.before_poses.front(),
                      proposal.after_poses.front()) ||
-      !SameGaugePose(frames[live_keyframes.front()].pose,
+      !SameGaugePose(frames[proposal.keyframe_ids.front()].pose,
                      proposal.before_poses.front()))
     return false;
   auto contains_prefix_id = [&](int id) {
@@ -73,6 +76,58 @@ bool ValidProposal(const AsyncLoopProposal& proposal, uint64_t epoch,
   };
   return contains_prefix_id(proposal.geometry.reference) &&
          contains_prefix_id(proposal.geometry.current);
+}
+
+std::vector<Sim3> MonoCorrections(const AsyncLoopProposal& proposal,
+                                 size_t live_keyframes) {
+  const size_t count = proposal.keyframe_ids.size();
+  if (proposal.before_sim3.size() != count || proposal.after_sim3.size() != count)
+    throw std::invalid_argument("Missing monocular graph scale");
+  std::vector<Sim3> corrections;
+  corrections.reserve(live_keyframes);
+  for (size_t i = 0; i < count; ++i) {
+    const auto& before = proposal.before_sim3[i];
+    const auto& after = proposal.after_sim3[i];
+    if (!(before.scale > 0.2 && before.scale < 5.0 && after.scale > 0.2 &&
+          after.scale < 5.0) ||
+        !ValidPose(Sim3ToCameraPose(before)) ||
+        !ValidPose(Sim3ToCameraPose(after)))
+      throw std::invalid_argument("Invalid Sim3 graph vertex");
+    corrections.push_back(Sim3::Compose(after, before.inverse()));
+  }
+  if (std::abs(corrections.front().scale - 1) > 1e-7 ||
+      !SameGaugePose(Sim3ToCameraPose(corrections.front()), CameraPose{}))
+    throw std::invalid_argument("Monocular graph changed its fixed gauge");
+  const auto tail = corrections.back();
+  corrections.resize(live_keyframes, tail);
+  return corrections;
+}
+
+bool RetainsMonoTrackingSupport(const StereoFactorFactory& factory,
+                                const std::vector<StereoFrame>& frames,
+                                const std::vector<Landmark>& points,
+                                const StereoGraphGeometry& correction,
+                                int reference, int current, int active_start) {
+  const auto supports = [&](size_t i) {
+    size_t before = 0, retained = 0;
+    const auto& frame = frames[i];
+    for (const auto& obs : frame.observations) {
+      if (obs.point < 0 || static_cast<size_t>(obs.point) >= points.size())
+        continue;
+      if (!factory.Inlier(frame.pose, obs, points[obs.point], 2.5)) continue;
+      ++before;
+      retained += factory.Inlier(correction.poses[i], obs,
+                                 correction.points[obs.point], 2.5);
+    }
+    return retained + std::max(size_t{2}, before / 10) >= before &&
+           (before < 15 || retained >= 15);
+  };
+  const size_t tail = frames.size() > 8 ? frames.size() - 8 : 0;
+  const size_t start = active_start < 0
+      ? tail : std::min(tail, static_cast<size_t>(active_start));
+  for (size_t i = start; i < frames.size(); ++i)
+    if ((frames[i].keyframe || i >= tail) && !supports(i)) return false;
+  return supports(reference) && supports(current);
 }
 
 const char* InvalidLoopSource(const AsyncLoopProposal& proposal,
@@ -151,6 +206,7 @@ bool ApplyCorrection(const AsyncLoopProposal& proposal, uint64_t& epoch,
                      std::shared_ptr<const StereoMapFusion>* committed_fusion,
                      BeforePublish before_publish, bool fast_path,
                      bool targeted_observers, bool pose_graph_only,
+                     const StereoFactorFactory* mono_verification,
                      const std::vector<int>& archived_landmark_hosts,
                      CommitMap commit_map) {
   const Clock::time_point started = Clock::now();
@@ -161,7 +217,11 @@ bool ApplyCorrection(const AsyncLoopProposal& proposal, uint64_t& epoch,
     return applied;
   };
 
-  if (frames.empty() || keyframes.empty()) return finish(false);
+  if (frames.empty() || keyframes.empty()) {
+    event.stage = "rejected";
+    event.reason = "empty_correction_input";
+    return finish(false);
+  }
   std::vector<int> live_keyframes;
   live_keyframes.reserve(keyframes.size());
   int previous = -1;
@@ -172,55 +232,92 @@ bool ApplyCorrection(const AsyncLoopProposal& proposal, uint64_t& epoch,
     live_keyframes.push_back(static_cast<int>(i));
     previous = static_cast<int>(i);
   }
-  if (live_keyframes != keyframes ||
-      !ValidProposal(proposal, epoch, live_keyframes, frames))
+  size_t subsequence = 0;
+  for (const int id : keyframes) {
+    while (subsequence < live_keyframes.size() &&
+           live_keyframes[subsequence] != id)
+      ++subsequence;
+    if (subsequence == live_keyframes.size()) {
+      event.stage = "rejected";
+      event.reason = "graph_keyframes_not_in_live_map";
+      return finish(false);
+    }
+  }
+  if (!ValidProposal(proposal, epoch, live_keyframes, frames)) {
+    event.stage = "rejected";
+    event.reason = proposal.base_epoch == epoch ? "proposal_invalid"
+                                               : "proposal_epoch_stale";
     return finish(false);
+  }
 
   bool applied = false;
   try {
     applied = [&]() {
       StereoMapFusion candidate_fusion = fusion;
 
-      std::vector<CameraPose> corrected_live_poses;
-      corrected_live_poses.reserve(live_keyframes.size());
       std::unordered_map<int, size_t> proposal_index;
       proposal_index.reserve(proposal.keyframe_ids.size());
       for (size_t i = 0; i < proposal.keyframe_ids.size(); ++i)
         proposal_index.emplace(proposal.keyframe_ids[i], i);
-      const CameraPose tail_delta = Compose(
-          Inverse(proposal.before_poses.back()), proposal.after_poses.back());
-      for (const int id : live_keyframes) {
-        CameraPose corrected;
-        const auto found = proposal_index.find(id);
-        if (found != proposal_index.end()) {
-          const size_t index = found->second;
-          if (index == 0) {
-            corrected = frames[id].pose;
-          } else {
-            corrected = Compose(frames[id].pose,
-                                Compose(Inverse(proposal.before_poses[index]),
-                                        proposal.after_poses[index]));
+      StereoGraphGeometry geometry;
+      if (proposal.monocular) {
+        const auto corrections = MonoCorrections(proposal, live_keyframes.size());
+        geometry = PrepareMonocularGraphGeometry(
+            live_keyframes, corrections, frames, points,
+            proposal.mono_active_start_frame);
+        if (proposal.based_on_live_poses) {
+          const auto chart = [&](int id) {
+            auto pose = CameraPoseToSim3(geometry.poses[id]);
+            pose.scale = corrections.at(proposal_index.at(id)).scale;
+            return pose;
+          };
+          if (!AcceptAsyncMonoLoopResidual(proposal.geometry,
+                                            chart(proposal.geometry.reference),
+                                            chart(proposal.geometry.current))) {
+            event.stage = "rejected";
+            event.reason = "live_mono_loop_residual_rejected";
+            return false;
           }
-        } else {
-          corrected = Compose(frames[id].pose, tail_delta);
         }
-        if (!ValidPose(corrected)) return false;
-        corrected_live_poses.push_back(std::move(corrected));
+        if (mono_verification &&
+            !RetainsMonoTrackingSupport(*mono_verification, frames, points,
+                                         geometry, proposal.geometry.reference,
+                                         proposal.geometry.current,
+                                         proposal.mono_active_start_frame)) {
+          event.stage = "rejected";
+          event.reason = "mono_tracking_support_rejected";
+          return false;
+        }
+      } else {
+        std::vector<CameraPose> corrected;
+        corrected.reserve(live_keyframes.size());
+        const auto tail = Compose(Inverse(proposal.before_poses.back()),
+                                  proposal.after_poses.back());
+        for (size_t i = 0; i < live_keyframes.size(); ++i) {
+          const auto& live = frames[live_keyframes[i]].pose;
+          if (i == 0) {
+            corrected.push_back(live);
+          } else if (i < proposal.keyframe_ids.size()) {
+            corrected.push_back(Compose(
+                live, Compose(Inverse(proposal.before_poses[i]),
+                              proposal.after_poses[i])));
+          } else {
+            corrected.push_back(Compose(live, tail));
+          }
+          if (!ValidPose(corrected.back())) return false;
+        }
+        if (proposal.based_on_live_poses &&
+            !AcceptAsyncLoopResidual(
+                proposal.geometry,
+                corrected.at(proposal_index.at(proposal.geometry.reference)),
+                corrected.at(proposal_index.at(proposal.geometry.current)))) {
+          event.stage = "rejected";
+          event.reason = "live_loop_residual_rejected";
+          return false;
+        }
+        geometry = PrepareStereoGraphGeometry(
+            live_keyframes, corrected, frames, points, archived_landmark_hosts);
       }
-
-      if (proposal.based_on_live_poses &&
-          !AcceptAsyncLoopResidual(proposal.geometry,
-                                   corrected_live_poses.at(proposal_index.at(
-                                       proposal.geometry.reference)),
-                                   corrected_live_poses.at(proposal_index.at(
-                                       proposal.geometry.current)))) {
-        event.stage = "rejected";
-        event.reason = "live_loop_residual_rejected";
-        return false;
-      }
-      auto geometry =
-          PrepareStereoGraphGeometry(live_keyframes, corrected_live_poses,
-                                     frames, points, archived_landmark_hosts);
       std::vector<StereoFrame> candidate_frames;
       std::vector<Landmark> candidate_points;
       if (!pose_graph_only) {
@@ -228,8 +325,9 @@ bool ApplyCorrection(const AsyncLoopProposal& proposal, uint64_t& epoch,
         candidate_points.resize(points.size());
         InstallStereoGraphGeometry(geometry, candidate_frames,
                                    candidate_points);
-        PrepareFusion(proposal.geometry, candidate_frames, candidate_points,
-                      candidate_fusion, fast_path, targeted_observers);
+        if (!proposal.monocular)
+          PrepareFusion(proposal.geometry, candidate_frames, candidate_points,
+                        candidate_fusion, fast_path, targeted_observers);
       } else {
         if (candidate_fusion.HasAliases())
           candidate_fusion.Synchronize(geometry.points);
@@ -258,8 +356,11 @@ bool ApplyCorrection(const AsyncLoopProposal& proposal, uint64_t& epoch,
       if (timing) timing->prepare_ms = ElapsedMilliseconds(prepare_started);
 
       const Clock::time_point publish_started = Clock::now();
-      if (!commit_map(candidate_frames, candidate_points, geometry))
+      if (!commit_map(candidate_frames, candidate_points, geometry)) {
+        event.stage = "rejected";
+        event.reason = "commit_failed";
         return false;
+      }
       fusion.Swap(candidate_fusion);
       relocalizer.CommitPoses(candidate_cache_poses);
       using std::swap;
@@ -270,7 +371,9 @@ bool ApplyCorrection(const AsyncLoopProposal& proposal, uint64_t& epoch,
       if (timing) timing->publish_ms = ElapsedMilliseconds(publish_started);
       return true;
     }();
-  } catch (const std::invalid_argument&) {
+  } catch (const std::invalid_argument& error) {
+    event.stage = "rejected";
+    event.reason = std::string("geometry_invalid: ") + error.what();
     if (timing) timing->prepare_ms = ElapsedMilliseconds(prepare_started);
     return finish(false);
   }
@@ -288,18 +391,21 @@ bool ApplyAsyncLoopCorrection(
     std::shared_ptr<const StereoMapFusion>* committed_fusion,
     const AsyncLoopBeforePublish& before_publish, bool fast_path,
     bool targeted_observers) {
-  return ApplyCorrection(
-      proposal, epoch, frames, points, keyframes, fusion, relocalizer, event,
+  LoopEvent candidate_event;
+  const bool applied = ApplyCorrection(
+      proposal, epoch, frames, points, keyframes, fusion, relocalizer, candidate_event,
       timing, committed_fusion,
       [&](const auto& before, const auto& after, const auto&) {
         if (before_publish) before_publish(before, after);
       },
-      fast_path, targeted_observers, false, {},
+      fast_path, targeted_observers, false, nullptr, {},
       [&](auto& candidate_frames, auto& candidate_points, const auto&) {
         frames.swap(candidate_frames);
         points.swap(candidate_points);
         return true;
       });
+  if (applied) event = std::move(candidate_event);
+  return applied;
 }
 
 bool ApplyAsyncLoopCorrection(
@@ -344,7 +450,7 @@ bool ApplyAsyncLoopCorrection(
       [&](const auto& before, const auto&, const auto& poses) {
         if (before_publish) before_publish(before, poses);
       },
-      false, false, true,
+      false, false, true, proposal.monocular ? &owner.FactorFactory() : nullptr,
       canonical_hosts.empty() ? archived_hosts : canonical_hosts,
       [&](auto&, auto&, const auto& geometry) {
         return owner.CommitGlobalGeometry(token, geometry);

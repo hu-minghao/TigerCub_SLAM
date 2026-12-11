@@ -62,6 +62,13 @@ struct StereoFrame {
   std::string status = "tracking";
   bool local_ba_retired = false;
 };
+// A tracked but not-yet-triangulated feature candidate. Track ids persist
+// across frames; the local mapping backend promotes them once it has enough
+// baseline between keyframes.
+struct MonoCandidate {
+  uint64_t track = 0;
+  cv::Point2f pixel{0, 0};
+};
 struct StereoSeed {
   Observation measurement;
   Vector3 position = Vector3::Zero();  // Left-camera coordinates, no global ID.
@@ -125,6 +132,7 @@ struct StereoConfig {
   size_t long_term_keyframes = 20;
   std::filesystem::path loop_vocabulary;
   StereoImageMode image_mode = StereoImageMode::kRectified;
+  bool monocular = false;
   // Unset enables creation in live mapping when keyframe images are retained.
   std::optional<bool> cross_keyframe_landmarks;
   bool cross_keyframe_association = false;
@@ -164,6 +172,7 @@ struct StereoRigCalibration {
   Eigen::Matrix4d body_from_left = Eigen::Matrix4d::Identity();
   Eigen::Matrix4d body_from_right = Eigen::Matrix4d::Identity();
   StereoImageMode image_mode = StereoImageMode::kRectified;
+  bool monocular = false;
 };
 
 // An indexed, read-only source. Loader calls can overlap between tracking and
@@ -172,10 +181,12 @@ class StereoSequence {
  public:
   using Loader = std::function<StereoImages(int)>;
   explicit StereoSequence(const std::filesystem::path& directory,
-                          StereoImageMode mode = StereoImageMode::kRectified);
+                          StereoImageMode mode = StereoImageMode::kRectified,
+                          bool monocular = false);
   StereoSequence(const StereoRigCalibration& calibration,
                  std::vector<int64_t> timestamps, Loader loader);
   StereoImageMode imageMode() const { return image_mode_; }
+  bool monocular() const { return physical_model_is_mono_; }
   const std::shared_ptr<const StereoModelContext>& model() const {
     return image_mode_ == StereoImageMode::kRawModel ? physical_model_
                                                      : rectified_model_;
@@ -194,6 +205,7 @@ class StereoSequence {
  private:
   void Configure(const StereoRigCalibration& calibration);
   StereoImageMode image_mode_;
+  bool physical_model_is_mono_ = false;
   std::vector<int64_t> timestamps_;
   Loader loader_;
   Camera camera_;
@@ -231,12 +243,26 @@ class StereoFrontend {
   std::vector<StereoSeed> PrepareSeeds(StereoLkPyramids& stereo_flow,
                                        const StereoFrame& frame,
                                        int target) const;
+  const Camera& camera() const { return camera_; }
+  // Frontend-owned candidate tracks (unmapped features). Tracked every frame;
+  // handed to local mapping at keyframes for delayed triangulation.
+  void TrackMonoCandidates(const StereoImages& previous,
+                           const StereoImages& current,
+                           const std::vector<Observation>& mapped);
+  void RefillMonoCandidates(const cv::Mat& image,
+                            const std::vector<Observation>& mapped,
+                            int target);
+  const std::vector<MonoCandidate>& monoCandidates() const {
+    return mono_candidates_;
+  }
 
  private:
   Camera camera_;
   std::shared_ptr<const StereoModelContext> raw_context_;
   bool photometric_stereo_ = false;
   FeatureParallelExecutor* parallel_ = nullptr;
+  std::vector<MonoCandidate> mono_candidates_;
+  uint64_t next_mono_candidate_ = 1;
 };
 struct PoseDiagnostics {
   int inputs = 0, ransac_inliers = 0, refined_inliers = 0;

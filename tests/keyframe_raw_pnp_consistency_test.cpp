@@ -83,8 +83,9 @@ struct Fixture {
     Check(support >= 20 && frame.observations.size() >= 20,
           "The captured cohort must recover its independently verified 20 "
           "supports");
-    Check(diagnostics.inputs == 22 && diagnostics.refined_inliers >= 15,
-          "Recovery diagnostics must reflect the original cohort");
+    Check(diagnostics.inputs == 22 && diagnostics.refined_inliers == support &&
+              static_cast<int>(frame.observations.size()) == support,
+          "Diagnostics and retained observations must describe the final pose");
   }
 };
 void Boundaries(const Fixture& f) {

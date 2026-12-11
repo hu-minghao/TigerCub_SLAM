@@ -42,6 +42,16 @@ StereoModelContext::StereoModelContext(std::shared_ptr<const CameraModel> left,
                                        std::shared_ptr<const CameraModel> right,
                                        const Eigen::Matrix4d& bl,
                                        const Eigen::Matrix4d& br)
+    : StereoModelContext(std::move(left), std::move(right), bl, br, false) {}
+StereoModelContext::StereoModelContext(const CameraCalibration& camera,
+                                       const Eigen::Matrix4d& body)
+    : StereoModelContext(MakeCameraModel(camera), MakeCameraModel(camera),
+                         body, body, true) {}
+StereoModelContext::StereoModelContext(std::shared_ptr<const CameraModel> left,
+                                       std::shared_ptr<const CameraModel> right,
+                                       const Eigen::Matrix4d& bl,
+                                       const Eigen::Matrix4d& br,
+                                       bool monocular)
     : width_(left ? left->width() : 0),
       height_(left ? left->height() : 0),
       body_from_left_(bl),
@@ -59,15 +69,17 @@ StereoModelContext::StereoModelContext(std::shared_ptr<const CameraModel> left,
     throw std::invalid_argument("Camera dimensions differ from calibration");
   if (l.width != r.width || l.height != r.height)
     throw std::runtime_error("Stereo image sizes differ");
-  const Eigen::Matrix4d rl = br.inverse() * bl;
+  Eigen::Matrix4d rl = Eigen::Matrix4d::Identity();
+  if (!monocular) rl = br.inverse() * bl;
   rig_ = std::make_shared<StereoCameraRig>(std::move(left), std::move(right),
                                            rl.topLeftCorner<3, 3>(),
-                                           rl.topRightCorner<3, 1>());
+                                           rl.topRightCorner<3, 1>(), monocular);
   camera_ = {l.intrinsics[0], l.intrinsics[1], l.intrinsics[2], l.intrinsics[3],
              rig_->baseline()};
   std::ostringstream out;
   out.imbue(std::locale::classic());
-  out << std::setprecision(17) << "stereo-geometry-v1 ";
+  out << std::setprecision(17)
+      << (monocular ? "mono-geometry-v1 " : "stereo-geometry-v1 ");
   RecordCamera(out, rig_->left().calibration());
   RecordCamera(out, rig_->right().calibration());
   for (int i = 0; i < 4; ++i)
@@ -97,7 +109,8 @@ StereoModelContext::FromCanonicalRecord(const std::string& record) {
   std::istringstream in(record);
   in.imbue(std::locale::classic());
   std::string version;
-  if (!(in >> version) || version != "stereo-geometry-v1")
+  if (!(in >> version) ||
+      (version != "stereo-geometry-v1" && version != "mono-geometry-v1"))
     throw std::runtime_error("Unknown camera record version");
   auto camera = [&]() {
     CameraCalibration c;
@@ -126,7 +139,9 @@ StereoModelContext::FromCanonicalRecord(const std::string& record) {
           throw std::runtime_error("Truncated rig record");
   in >> std::ws;
   if (!in.eof()) throw std::runtime_error("Trailing camera record data");
-  auto result = std::make_shared<StereoModelContext>(left, right, bl, br);
+  auto result = version == "mono-geometry-v1"
+                    ? std::make_shared<StereoModelContext>(left, bl)
+                    : std::make_shared<StereoModelContext>(left, right, bl, br);
   if (result->canonicalRecord() != record)
     throw std::runtime_error("Noncanonical camera record");
   return result;

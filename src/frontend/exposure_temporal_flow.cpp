@@ -17,7 +17,7 @@ bool Inside(const cv::Point2f& p, const cv::Size& size) {
 }
 TemporalFlowResult Flow(const cv::Mat& previous, const cv::Mat& current,
                         const std::vector<cv::Point2f>& before,
-                        bool strict_reverse) {
+                        bool strict_reverse, double max_round_trip_pixels) {
   TemporalFlowResult result;
   result.valid.resize(before.size());
   std::vector<unsigned char> status, reverse_status;
@@ -42,7 +42,7 @@ TemporalFlowResult Flow(const cv::Mat& previous, const cv::Mat& current,
         status[i] && reverse_status[j] &&
         Inside(result.forward[i], current.size()) &&
         (!strict_reverse || Inside(reverse[j], previous.size())) &&
-        cv::norm(before[i] - reverse[j]) < .6;
+        cv::norm(before[i] - reverse[j]) < max_round_trip_pixels;
   }
   return result;
 }
@@ -51,7 +51,8 @@ TemporalFlowResult ExposureTemporalFlow(const cv::Mat& previous,
                                         const cv::Mat& current,
                                         const std::vector<cv::Point2f>& before,
                                         bool strict_reverse,
-                                        double previous_over_current_gain) {
+                                        double previous_over_current_gain,
+                                        double max_round_trip_pixels) {
   if (previous.empty() || current.empty() || previous.type() != CV_8UC1 ||
       current.type() != CV_8UC1 || previous.size() != current.size())
     throw std::invalid_argument(
@@ -63,11 +64,11 @@ TemporalFlowResult ExposureTemporalFlow(const cv::Mat& previous,
       previous_over_current_gain <= 0)
     throw std::invalid_argument("Exposure ratio must be finite and positive");
   if (before.empty()) return {};
-  auto raw = Flow(previous, current, before, strict_reverse);
+  auto raw = Flow(previous, current, before, strict_reverse, max_round_trip_pixels);
   if (previous_over_current_gain == 1.0) return raw;
   cv::Mat compensated;
   current.convertTo(compensated, CV_8U, previous_over_current_gain);
-  auto retry = Flow(previous, compensated, before, strict_reverse);
+  auto retry = Flow(previous, compensated, before, strict_reverse, max_round_trip_pixels);
   const auto count = [](const TemporalFlowResult& flow) {
     return std::count(flow.valid.begin(), flow.valid.end(), 1);
   };

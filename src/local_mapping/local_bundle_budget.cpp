@@ -108,6 +108,12 @@ LocalBundleSelection SelectLocalBundle(const std::vector<StereoFrame>& frames,
   };
   collect(fixed, s.frame_ids.size(), true);
   collect(0, fixed, false);
+  bool any_stereo = false;
+  for (const auto& row : s.data.features)
+    for (const auto& feature : row)
+      if (feature.second.right >= 0) any_stereo = true;
+  s.data.deterministic = !any_stereo;
+  if (!any_stereo && s.data.fixed_count < 2) s.data.fixed_count = 2;
   s.statistics.scanned_observations = scan;
   s.statistics.points = s.point_ids.size();
   size_t used = 0;

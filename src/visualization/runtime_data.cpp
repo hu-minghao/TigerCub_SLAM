@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <unordered_set>
 
 #include "tiger_vslam/runtime_metrics.h"
@@ -53,8 +54,10 @@ RuntimeMotion SummarizeMotion(const std::vector<RuntimePose>& trajectory) {
   return result;
 }
 
-RuntimeRecorder::RuntimeRecorder(const std::filesystem::path& dataset)
-    : evaluator_(std::make_unique<RuntimeEvaluator>(dataset)) {}
+RuntimeRecorder::RuntimeRecorder(const std::filesystem::path& dataset,
+                                 bool scale_align)
+    : evaluator_(std::make_unique<RuntimeEvaluator>(dataset)),
+      scale_align_(scale_align) {}
 RuntimeRecorder::~RuntimeRecorder() = default;
 void RuntimeRecorder::Start(const EurocReader& reader, int count) {
   reader_ = &reader;
@@ -70,6 +73,7 @@ std::vector<RuntimePose> DisplayTrajectory(
   std::vector<RuntimePose> trajectory;
   trajectory.reserve(frames.size());
   for (const auto& frame : frames) {
+    if (frame.status == "placeholder") continue;
     auto pose = frame.pose;
     // Runtime evaluator and export both use physical cam0 orientation.
     pose.rotation =
@@ -126,30 +130,35 @@ void RuntimeRecorder::RecordFinalLoopComparison(
   if (status != FinalLoopStatus::kCommitted) return;
   before_final_loop_ = DisplayTrajectory(before, rectification_);
   final_loop_comparison_.before =
-      ErrorSummary(evaluator_->Evaluate(before_final_loop_, true));
+      ErrorSummary(evaluator_->Evaluate(before_final_loop_, true, scale_align_));
   final_loop_comparison_.after = ErrorSummary(
-      evaluator_->Evaluate(DisplayTrajectory(after, rectification_), true));
+      evaluator_->Evaluate(DisplayTrajectory(after, rectification_), true,
+                                  scale_align_));
 }
 
 void RuntimeRecorder::Geometry(
     RuntimeSnapshot& s, const std::vector<StereoFrame>& frames,
     const std::vector<Landmark>& points, const std::vector<int>& keyframes,
-    const std::vector<LandmarkDisplaySample>& display) {
+    const std::vector<LandmarkDisplaySample>& display, bool refresh_metrics) {
   s.total = total_;
   s.input_total = input_total_;
   s.keyframes = static_cast<int>(keyframes.size());
   s.landmarks = static_cast<int>(points.size());
   s.trajectory = DisplayTrajectory(frames, rectification_);
   s.map = DisplayLandmarks(points, display, frames.back().observations);
-  s.metrics = evaluator_->Evaluate(s.trajectory);
-  if (s.metrics.ate_valid) {
-    const PlotSample sample{s.seconds, s.metrics.ate_cm};
-    if (s.final && !ate_history_.empty())
-      ate_history_.back() = sample;
-    else
-      ate_history_.push_back(sample);
+  if (refresh_metrics || !last_) {
+    s.metrics = evaluator_->Evaluate(s.trajectory, false, scale_align_);
+    if (s.metrics.ate_valid) {
+      const PlotSample sample{s.seconds, s.metrics.ate_cm};
+      if (s.final && !ate_history_.empty())
+        ate_history_.back() = sample;
+      else
+        ate_history_.push_back(sample);
+    }
+    s.metrics.ate = ate_history_;
+  } else {
+    s.metrics = last_->metrics;
   }
-  s.metrics.ate = ate_history_;
   s.motion = SummarizeMotion(s.trajectory);
   s.associations = BuildRuntimeAssociations(frames, keyframes);
   s.tracked = static_cast<int>(std::count_if(
@@ -157,11 +166,42 @@ void RuntimeRecorder::Geometry(
         return f.state == FeatureState::kTracked;
       }));
 }
+std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(DisplayFrame packet) {
+  if (!packet.frame) throw std::invalid_argument("Missing display frame");
+  const auto& frame = *packet.frame;
+  if (packet.previous && packet.previous->id + 1 == frame.id &&
+      (!last_ || last_->frame < packet.previous->id))
+    history_.Update(*packet.previous, {});
+  std::vector<StereoFrame> frames;
+  if (packet.map) frames = packet.map->frames;
+  if (!frames.empty() && frames.back().id == frame.id)
+    frames.back() = frame;
+  else
+    frames.push_back(frame);
+  const bool refresh_metrics = !last_ || packet.map != evaluated_map_;
+  auto snapshot = packet.map
+      ? BuildFrame(packet.images, frames, {}, packet.map->keyframe_slots,
+                   packet.diagnostics, packet.map->landmarks, refresh_metrics)
+      : BuildFrame(packet.images, frames, {}, {}, packet.diagnostics, {},
+                   refresh_metrics);
+  evaluated_map_ = std::move(packet.map);
+  snapshot->keyframes = static_cast<int>(packet.keyframe_count);
+  snapshot->landmarks = static_cast<int>(packet.landmark_count);
+  return snapshot;
+}
 std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(
     const StereoImages& images, const std::vector<StereoFrame>& frames,
     const std::vector<Landmark>& points, const std::vector<int>& keyframes,
     const FrameDiagnostics& diagnostics,
     const std::vector<LandmarkDisplaySample>& display) {
+  return BuildFrame(images, frames, points, keyframes, diagnostics, display, true);
+}
+
+std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::BuildFrame(
+    const StereoImages& images, const std::vector<StereoFrame>& frames,
+    const std::vector<Landmark>& points, const std::vector<int>& keyframes,
+    const FrameDiagnostics& diagnostics,
+    const std::vector<LandmarkDisplaySample>& display, bool refresh_metrics) {
   auto s = std::make_shared<RuntimeSnapshot>();
   const auto& frame = frames.back();
   s->frame = frame.id;
@@ -181,7 +221,7 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(
   s->tracking_reason = diagnostics.tracking_reason;
   s->frame_ms = diagnostics.milliseconds;
   compute_ms_ += s->frame_ms;
-  s->compute_fps = compute_ms_ > 0 ? frames.size() * 1000 / compute_ms_ : 0;
+  s->compute_fps = compute_ms_ > 0 ? (frame_times_.size() + 1) * 1000 / compute_ms_ : 0;
   s->image_mode = image_mode_;
   s->images = {images.left.clone(), images.right.clone(),
                images.left_exposure_seconds, images.right_exposure_seconds};
@@ -199,7 +239,7 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(
         {s->seconds, 100.0 * s->pose.refined_inliers / s->pose.inputs});
   s->frame_times = frame_times_;
   s->inlier_rates = inlier_rates_;
-  Geometry(*s, frames, points, keyframes, display);
+  Geometry(*s, frames, points, keyframes, display, refresh_metrics);
   last_ = s;
   return s;
 }
@@ -258,6 +298,9 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Finish(
   s->phase = "completed";
   s->final = true;
   if (frames.empty()) return s;
+  s->frame = frames.back().id;
+  s->timestamp = frames.back().timestamp;
+  s->seconds = (s->timestamp - first_) * 1e-9;
   s->before_refinement = before_final_loop_.empty()
                              ? s->trajectory
                              : std::move(before_final_loop_);

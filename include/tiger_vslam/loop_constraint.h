@@ -24,6 +24,7 @@ struct LoopConstraint {
   int64_t reference_timestamp = 0;
   int64_t current_timestamp = 0;
   CameraPose current_from_reference;
+  // Similarity scale of current_from_reference (monocular loops).
   std::array<double, 6> information_diagonal{};
   SessionId session = 0;
   uint64_t map_revision = 0;
@@ -32,6 +33,7 @@ struct LoopConstraint {
   int matches = 0;
   int inliers = 0;
   double coverage = 0;
+  double scale = 1.0;
   double median_reprojection_px = 0;
   bool accepted = false;
   std::string reason;

@@ -11,7 +11,8 @@ class RuntimeEvaluator {
  public:
   explicit RuntimeEvaluator(const std::filesystem::path& dataset);
   RuntimeMetrics Evaluate(const std::vector<RuntimePose>& estimates,
-                          bool restrict_to_reference_segments = false) const;
+                          bool restrict_to_reference_segments = false,
+                          bool scale_align = false) const;
 
  private:
   struct TruthPose {

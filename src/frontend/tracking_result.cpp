@@ -122,6 +122,8 @@ TrackingResult DescribeTrackingWithPointLookup(
       if (!bound || !factory.ValidMeasurement(observation))
         throw std::invalid_argument("observation differs from bound factory");
       if (stereo) ++initialization_support;
+      if (observation.point < 0 && geometry->workingModel()->monocular())
+        continue;
       double squared = 0;
       if (!valid_pose || observation.point < 0 ||
           !factory.TrackingResidualSquared(frame.pose, variables, observation,

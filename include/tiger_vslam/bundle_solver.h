@@ -23,6 +23,9 @@ struct WindowBundleData {
   std::vector<Vector3> positions;
   // Window keyframes with index < fixed_count are held constant.
   int fixed_count = 1;
+  // Monocular windows fix the free scale gauge: single-thread solve + at least
+  // two fixed poses.
+  bool deterministic = false;
 };
 
 struct WindowBundleResult {

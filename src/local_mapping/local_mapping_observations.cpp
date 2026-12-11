@@ -102,27 +102,28 @@ LandmarkState LocalMappingBackend::PointState(int point) const {
   return PointStateUnchecked(point);
 }
 std::vector<LandmarkDisplaySample>
-LocalMappingBackend::SampleLandmarksForDisplay() const {
+LocalMappingBackend::SampleLandmarksForDisplay(size_t limit,
+                                                size_t observer_budget) const {
   CheckAvailable();
-  constexpr size_t kDisplayLimit = 2000;
   std::vector<LandmarkDisplaySample> samples;
-  samples.reserve(std::min(kDisplayLimit, points_.size()));
+  samples.reserve(std::min(limit, points_.size()));
   const auto append = [&](int id) {
-    samples.push_back({id, points_[id].position, PointStateUnchecked(id)});
+    samples.push_back({id, points_[id].position,
+                       PointStateWithObserverBudget(id, observer_budget)});
   };
   std::unordered_set<int> current;
   if (!frames_.empty()) {
     for (const auto& observation : frames_.back().observations) {
-      if (samples.size() == kDisplayLimit) break;
+      if (samples.size() == limit) break;
       const int id = observation.point;
       if (id >= 0 && static_cast<size_t>(id) < points_.size() &&
           points_[id].position.allFinite() && current.insert(id).second)
         append(id);
     }
   }
-  const size_t remaining = kDisplayLimit - samples.size();
+  const size_t remaining = limit - samples.size();
   if (!remaining) return samples;
-  const size_t stride = points_.size() <= kDisplayLimit
+  const size_t stride = points_.size() <= limit
                             ? 1
                             : (points_.size() + remaining - 1) / remaining;
   for (size_t id = 0; id < points_.size(); id += stride) {
@@ -133,13 +134,19 @@ LocalMappingBackend::SampleLandmarksForDisplay() const {
   return samples;
 }
 LandmarkState LocalMappingBackend::PointStateUnchecked(int point) const {
+  return *PointStateWithObserverBudget(point, 0);
+}
+std::optional<LandmarkState> LocalMappingBackend::PointStateWithObserverBudget(
+    int point, size_t budget) const {
   if (landmarks_.retired_.at(point)) return LandmarkState::kRetired;
   const auto observers = ObservationReadView(observation_root_, &observations_)
-                             .RawObservers(point);
+                             .BoundedRawObservers(
+                                 point, budget ? budget : std::numeric_limits<size_t>::max());
+  if (!observers) return std::nullopt;
   size_t support = 0;
-  for (int frame : observers)
+  for (int frame : *observers)
     if (frames_[frame].keyframe) ++support;
-  const int last = observers.empty() ? -1 : observers.back();
+  const int last = observers->empty() ? -1 : observers->back();
   return ClassifyLandmarkSupport(
       support, landmarks_.origins_[point].birth_keyframe, last,
       LandmarkWindowStart(keyframes_, landmark_window_));

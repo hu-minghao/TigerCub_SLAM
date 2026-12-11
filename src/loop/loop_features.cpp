@@ -43,7 +43,8 @@ struct Association {
   size_t observation_index = 0;
 };
 
-void AssociateMapPoints(const StereoFrame& frame, LoopFeatures& features) {
+void AssociateMapPoints(const StereoFrame& frame, LoopFeatures& features,
+                        double radius_squared = kAssociationRadiusSquared) {
   std::vector<Association> candidates;
   for (size_t feature_index = 0; feature_index < features.keypoints.size();
        ++feature_index) {
@@ -55,7 +56,7 @@ void AssociateMapPoints(const StereoFrame& frame, LoopFeatures& features) {
       const double dx = static_cast<double>(pixel.x) - observation.pixel.x;
       const double dy = static_cast<double>(pixel.y) - observation.pixel.y;
       const double distance_squared = dx * dx + dy * dy;
-      if (distance_squared <= kAssociationRadiusSquared) {
+      if (distance_squared <= radius_squared) {
         candidates.push_back({distance_squared, observation.point,
                               feature_index, observation_index});
       }
@@ -168,6 +169,80 @@ LoopFeatures ExtractLoopFeatures(
     if (!point.allFinite() || point.z() <= 0.0) continue;
     result.camera_points[i] = point;
     result.depth_valid[i] = 1;
+  }
+  return result;
+}
+
+
+LoopFeatures ExtractMonoLoopFeatures(
+    const CameraModel* camera, const cv::Mat& left, const StereoFrame& frame,
+    int ordinal, const std::function<Vector3(int)>& point_lookup,
+    int feature_count) {
+  OpenCvRngScope rng_scope(FrameSeed(frame.id, ordinal));
+  if (left.empty() || left.type() != CV_8UC1)
+    throw std::invalid_argument(
+        "Mono loop descriptor extraction requires a grayscale image");
+  LoopFeatures result;
+  result.frame = frame.id;
+  result.ordinal = ordinal;
+  result.timestamp = frame.timestamp;
+  result.image_size = left.size();
+  std::vector<cv::KeyPoint> keypoints;
+  std::vector<Observation> observations;
+  keypoints.reserve(frame.observations.size());
+  observations.reserve(frame.observations.size());
+  for (const auto& observation : frame.observations) {
+    if (observation.point < 0 || static_cast<int>(keypoints.size()) >= feature_count)
+      continue;
+    if (!std::isfinite(observation.pixel.x) ||
+        !std::isfinite(observation.pixel.y) || observation.pixel.x < 0 ||
+        observation.pixel.y < 0 || observation.pixel.x >= left.cols ||
+        observation.pixel.y >= left.rows)
+      continue;
+    const int x = cvRound(observation.pixel.x);
+    const int y = cvRound(observation.pixel.y);
+    constexpr int kPatchRadius = 15;
+    if (x < kPatchRadius || y < kPatchRadius ||
+        x >= left.cols - kPatchRadius || y >= left.rows - kPatchRadius)
+      continue;
+    int moment_x = 0, moment_y = 0;
+    for (int dy = -kPatchRadius; dy <= kPatchRadius; ++dy) {
+      const int extent = std::sqrt(kPatchRadius * kPatchRadius - dy * dy);
+      const auto* row = left.ptr<unsigned char>(y + dy);
+      for (int dx = -extent; dx <= extent; ++dx) {
+        moment_x += dx * row[x + dx];
+        moment_y += dy * row[x + dx];
+      }
+    }
+    keypoints.emplace_back(observation.pixel, 31.f,
+                           cv::fastAtan2(moment_y, moment_x), 0.f, 0,
+                           static_cast<int>(observations.size()));
+    observations.push_back(observation);
+  }
+  if (keypoints.empty()) return result;
+  const cv::Ptr<cv::ORB> orb = cv::ORB::create(std::max(feature_count, 500));
+  orb->compute(left, keypoints, result.descriptors);
+  for (const auto& keypoint : keypoints)
+    result.observations.push_back(observations.at(keypoint.class_id));
+  result.keypoints = std::move(keypoints);
+  result.camera_points.assign(result.keypoints.size(), Vector3::Zero());
+  result.depth_valid.assign(result.keypoints.size(), 0);
+  if (point_lookup) {
+    for (size_t i = 0;
+         i < result.observations.size() && i < result.camera_points.size();
+         ++i) {
+      const int point = result.observations[i].point;
+      if (point < 0) continue;
+      const Vector3 world = point_lookup(point);
+      if (!world.allFinite()) continue;
+      const Vector3 local = frame.pose.Transform(world);
+      Eigen::Vector2d projected;
+      if (!local.allFinite() ||
+          (camera ? !camera->project(local, projected) : local.z() <= 1e-3))
+        continue;
+      result.camera_points[i] = local;
+      result.depth_valid[i] = 1;
+    }
   }
   return result;
 }

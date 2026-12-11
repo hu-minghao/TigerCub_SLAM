@@ -102,6 +102,16 @@ void SolveAndMerge(bool raw) {
       influence > 1e-6 &&
           (nominal.data.positions[0] - changed.data.positions[0]).norm() > 1e-6,
       "historical residual did not influence free activity geometry");
+  auto mono_window = nominal.data;
+  for (auto& row : mono_window.features)
+    for (auto& entry : row)
+      entry.second.right = entry.second.right_y = -1;
+  mono_window.fixed_count = 1;
+  mono_window.poses[1] = mono_window.poses[0];
+  mono_window.poses[2] = mono_window.poses[0];
+  const auto degenerate = SolveWindowBundle(factory, mono_window, 5, {});
+  Check(degenerate.usable && !degenerate.timing.solver_started,
+        "monocular local BA solved without a scale anchor");
   // A real rejected residual must remove its selected original ordinal only.
   frames[4].observations[0].pixel.y += 30;
   frames[4].observations[0].right_y += 30;

@@ -1,7 +1,11 @@
 #include "tiger_vslam/runtime_controller.h"
 
+#include <algorithm>
+#include <atomic>
+#include <deque>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <stdexcept>
 
 #include "tiger_vslam/map_export.h"
@@ -11,6 +15,100 @@
 
 namespace keyframe {
 namespace {
+enum class DisplayTask { kFrame, kStage, kLoop, kAcceptedLoop, kRequired };
+
+// Lossy live delivery. Only the display thread evaluates or formats data.
+class DisplayWorker {
+ public:
+  using Job = std::function<void(RuntimeRecorder&)>;
+
+  DisplayWorker(const std::filesystem::path& dataset, bool monocular)
+      : worker_([this, dataset, monocular] { Run(dataset, monocular); }) {}
+  ~DisplayWorker() { Stop(false); }
+
+  void Post(DisplayTask type, Job job) {
+    Job dropped;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (closed_) return;
+      auto match = tasks_.end();
+      if (type == DisplayTask::kFrame || type == DisplayTask::kStage ||
+          type == DisplayTask::kLoop) {
+        match = std::find_if(tasks_.begin(), tasks_.end(), [type](const auto& task) {
+          return task.first == type;
+        });
+      } else if (type == DisplayTask::kAcceptedLoop && tasks_.size() >= 64) {
+        match = std::find_if(tasks_.begin(), tasks_.end(), [](const auto& task) {
+          return task.first == DisplayTask::kAcceptedLoop;
+        });
+      }
+      if (match != tasks_.end()) {
+        dropped = std::move(match->second);
+        tasks_.erase(match);
+      }
+      tasks_.emplace_back(type, std::move(job));
+    }
+    ready_.notify_one();
+  }
+
+  void Drain() { Stop(true); }
+  bool TakeMapSampleRequest() { return frame_consumed_.exchange(false); }
+
+ private:
+  void Stop(bool drain) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      closed_ = true;
+      if (!drain) tasks_.clear();
+    }
+    ready_.notify_all();
+    if (worker_.joinable()) worker_.join();
+  }
+
+  void Run(const std::filesystem::path& dataset, bool monocular) {
+    using Clock = std::chrono::steady_clock;
+    try {
+      RuntimeRecorder recorder(dataset, monocular);
+      Clock::time_point next_frame{};
+      for (;;) {
+        Job job;
+        bool frame = false;
+        {
+          std::unique_lock<std::mutex> lock(mutex_);
+          ready_.wait(lock, [&] { return closed_ || !tasks_.empty(); });
+          if (tasks_.empty()) return;
+          frame = tasks_.front().first == DisplayTask::kFrame;
+          if (frame) {
+            const auto now = Clock::now();
+            if (!closed_ && now < next_frame) {
+              ready_.wait_until(lock, next_frame);
+              continue;
+            }
+            next_frame = now + std::chrono::milliseconds(33);
+          }
+          job = std::move(tasks_.front().second);
+          tasks_.pop_front();
+        }
+        try {
+          job(recorder);
+        } catch (const std::exception& error) {
+          std::clog << "[TigerVSLAM WARN] Display update: " << error.what() << '\n';
+        }
+        if (frame) frame_consumed_ = true;
+      }
+    } catch (const std::exception& error) {
+      std::clog << "[TigerVSLAM WARN] Display initialization: " << error.what() << '\n';
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::deque<std::pair<DisplayTask, Job>> tasks_;
+  bool closed_ = false;
+  std::atomic_bool frame_consumed_{false};
+  std::thread worker_;
+};
+
 void WriteMetrics(const std::filesystem::path& output,
                   const RuntimeSnapshot& s) {
   std::ofstream stream(output / "runtime_evaluation.json");
@@ -204,39 +302,63 @@ void RuntimeController::Checkpoint(bool allow_pause) {
   if (stop_ || restart_) throw Cancelled{};
   if (allow_pause && steps_ > 0) --steps_;
 }
-void RuntimeController::Publish(std::shared_ptr<RuntimeSnapshot> snapshot) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (stop_ || restart_) throw Cancelled{};
-  snapshot->generation = state_.generation;
-  latest_ = std::move(snapshot);
+void RuntimeController::Publish(std::shared_ptr<RuntimeSnapshot> snapshot,
+                                int generation) {
+  std::shared_ptr<const RuntimeSnapshot> old;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_ || generation != state_.generation) return;
+    snapshot->generation = generation;
+    old = std::move(latest_);
+    latest_ = std::move(snapshot);
+  }
 }
 void RuntimeController::Stage(const std::string& phase, int progress,
-                              int total) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (stop_ || restart_) throw Cancelled{};
-  if (!latest_) return;
-  if (phase == "refining" && latest_->phase == phase &&
-      progress - latest_->stage_progress < 20)
+                              int total, int generation) {
+  const auto latest = Latest();
+  if (!latest || latest->generation != generation) return;
+  if (phase == "refining" && latest->phase == phase &&
+      progress - latest->stage_progress < 20)
     return;
-  auto snapshot = std::make_shared<RuntimeSnapshot>(*latest_);
+  auto snapshot = std::make_shared<RuntimeSnapshot>(*latest);
   snapshot->phase = phase;
   snapshot->stage_progress = progress;
   snapshot->stage_total = total;
-  latest_ = snapshot;
+  Publish(std::move(snapshot), generation);
 }
 void RuntimeController::Worker() {
   for (;;) {
     try {
-      RuntimeRecorder recorder(dataset_);
+      const int generation = State().generation;
+      std::shared_ptr<const StereoSequence> display_reader;
+      DisplayWorker display(dataset_, config_.monocular);
       PipelineHooks hooks;
       hooks.started = [&](const EurocReader& reader, int count) {
-        recorder.Start(reader, count);
+        display_reader = std::make_shared<const StereoSequence>(reader);
+        display.Post(DisplayTask::kRequired, [source = display_reader, count](auto& recorder) {
+          recorder.Start(*source, count);
+        });
         std::lock_guard<std::mutex> lock(mutex_);
         if (reader.timestamps().size() > 1)
           period_ = (reader.timestamps()[1] - reader.timestamps()[0]) * 1e-9;
       };
       hooks.before_frame_capture = [this](const auto& capture) {
         WaitFrame(capture);
+      };
+      std::chrono::steady_clock::time_point next_map_sample{};
+      hooks.display_map_requested = [&](int) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!State().paused &&
+            (now < next_map_sample || !display.TakeMapSampleRequest()))
+          return false;
+        next_map_sample = now + std::chrono::milliseconds(100);
+        return true;
+      };
+      hooks.display_frame = [&](DisplayFrame packet) {
+        display.Post(DisplayTask::kFrame,
+                     [this, generation, packet = std::move(packet)](auto& recorder) mutable {
+          Publish(recorder.Frame(std::move(packet)), generation);
+        });
       };
       hooks.cancel_checkpoint = [this] { Checkpoint(false); };
       hooks.optimization_checkpoint = [this] { Checkpoint(true); };
@@ -251,32 +373,48 @@ void RuntimeController::Worker() {
       };
       hooks.final_loop_comparison = [&](FinalLoopStatus status,
                                         const auto& before, const auto& after) {
-        recorder.RecordFinalLoopComparison(status, before, after);
+        display.Post(DisplayTask::kRequired, [status, before, after](auto& recorder) {
+          recorder.RecordFinalLoopComparison(status, before, after);
+        });
       };
-      hooks.frame = [&](const StereoImages& images,
-                        const std::vector<StereoFrame>& frames,
-                        const std::vector<Landmark>& points,
-                        const std::vector<int>& keys,
-                        const FrameDiagnostics& diagnostics) {
-        Publish(recorder.Frame(images, frames, points, keys, diagnostics,
-                               landmark_display));
-      };
-      hooks.stage = [this](const std::string& phase, int progress, int total) {
-        Stage(phase, progress, total);
+      if (!config_.map_input.empty()) {
+        hooks.frame = [&](const StereoImages& images, const auto& frames,
+                          const auto& points, const auto& keys,
+                          const FrameDiagnostics& diagnostics) {
+          display.Post(DisplayTask::kFrame,
+                       [this, generation, images, frames, points, keys, diagnostics,
+                        samples = landmark_display](auto& recorder) {
+            Publish(recorder.Frame(images, frames, points, keys, diagnostics,
+                                   samples), generation);
+          });
+        };
+      }
+      hooks.stage = [&](const std::string& phase, int progress, int total) {
+        display.Post(DisplayTask::kStage, [this, generation, phase, progress, total](auto&) {
+          Stage(phase, progress, total, generation);
+        });
       };
       hooks.loop = [&](const LoopEvent& event) {
-        Publish(recorder.Loop(event));
+        display.Post(event.accepted ? DisplayTask::kAcceptedLoop : DisplayTask::kLoop,
+                     [this, generation, event](auto& recorder) {
+          Publish(recorder.Loop(event), generation);
+        });
       };
       hooks.finished = [&](const std::vector<StereoFrame>& frames,
                            const std::vector<Landmark>& points,
                            const std::vector<int>& keys) {
-        auto snapshot = recorder.Finish(frames, points, keys, landmark_display);
-        Checkpoint(false);
-        WriteMetrics(output_, *snapshot);
-        Publish(snapshot);
+        display.Post(DisplayTask::kRequired,
+                     [this, generation, frames, points, keys,
+                      samples = std::move(landmark_display)](auto& recorder) {
+          auto snapshot = recorder.Finish(frames, points, keys, samples);
+          Publish(snapshot, generation);
+          // Keep metrics for the completed generation only.
+          if (State().generation == generation) WriteMetrics(output_, *snapshot);
+        });
       };
       RunLoggedStereo(sequence_.get(), dataset_, output_, config_, log_level_,
                       pose_every_, std::move(hooks));
+      display.Drain();
       std::lock_guard<std::mutex> lock(mutex_);
       if (!restart_) {
         state_.finished = true;

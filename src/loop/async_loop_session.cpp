@@ -4,11 +4,14 @@
 #include <chrono>
 #include <exception>
 #include <iomanip>
+#include <limits>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #include "tiger_vslam/local_mapping_backend.h"
 #include "tiger_vslam/loop_bow.h"
+#include "tiger_vslam/stereo_factor_factory.h"
 #include "tiger_vslam/trajectory_output.h"
 
 namespace keyframe {
@@ -65,6 +68,25 @@ std::vector<CameraPose> CaptureLoopPoses(const AsyncLoopProposal& request,
   return poses;
 }
 
+std::vector<Vector3> CaptureMonoLoopPoints(
+    const AsyncLoopProposal::Endpoint& endpoint, LocalMapReadView map,
+    const StereoFactorFactory& factory) {
+  const auto& frame = map.frames.at(endpoint.frame);
+  std::unordered_map<int, const Observation*> observed;
+  for (const auto& obs : frame.observations)
+    if (obs.point >= 0) observed.try_emplace(obs.point, &obs);
+  std::vector<Vector3> points(endpoint.points.size(), Vector3::Constant(
+      std::numeric_limits<double>::quiet_NaN()));
+  for (size_t i = 0; i < endpoint.points.size(); ++i) {
+    const int point = endpoint.points[i];
+    const auto found = observed.find(point);
+    if (found != observed.end() &&
+        factory.Inlier(frame.pose, *found->second, map.points.at(point), 2.5))
+      points[i] = frame.pose.Transform(map.points[point].position);
+  }
+  return points;
+}
+
 }  // namespace
 
 AsyncLoopSession::AsyncLoopSession(const Camera& camera,
@@ -101,7 +123,7 @@ AsyncLoopSession::AsyncLoopSession(const Camera& camera,
   events_ << "reference,current,stage,reason,score,matches,inliers,accepted,"
              "correction_m,correction_rad,initial_cost,final_cost,iterations,"
              "iteration_limit,fusion_status,online_effect_frame,"
-             "enqueue_to_apply_ms,proposal_to_apply_ms,enqueue_to_ready_ms\n"
+             "enqueue_to_apply_ms,proposal_to_apply_ms,enqueue_to_ready_ms,scale\n"
           << std::setprecision(16);
 }
 
@@ -122,7 +144,7 @@ AsyncLoopSession::AsyncLoopSession(Processor processor,
   events_ << "reference,current,stage,reason,score,matches,inliers,accepted,"
              "correction_m,correction_rad,initial_cost,final_cost,iterations,"
              "iteration_limit,fusion_status,online_effect_frame,"
-             "enqueue_to_apply_ms,proposal_to_apply_ms,enqueue_to_ready_ms\n"
+             "enqueue_to_apply_ms,proposal_to_apply_ms,enqueue_to_ready_ms,scale\n"
           << std::setprecision(16);
 }
 
@@ -134,10 +156,9 @@ AsyncLoopSession::~AsyncLoopSession() noexcept {
   }
 }
 
-double AsyncLoopSession::EnqueueKeyframe(const StereoFrame& frame,
-                                         const StereoFrame* previous_keyframe,
-                                         const StereoImages& images,
-                                         const LocalMapToken& source) {
+double AsyncLoopSession::EnqueueKeyframe(
+    const StereoFrame& frame, const StereoFrame* previous_keyframe,
+    const StereoImages& images, const LocalMapToken& source) {
   const Clock::time_point started = Clock::now();
   AsyncLoopTask task;
   task.frame = frame;
@@ -174,8 +195,21 @@ AsyncLoopPumpResult AsyncLoopSession::Pump(LocalMappingBackend& owner,
     acknowledgement.sequence = proposal->sequence;
     acknowledgement.base_epoch = proposal->base_epoch;
     if (proposal->request_live_poses) {
-      if (proposal->base_epoch == epoch_)
-        acknowledgement.live_poses = CaptureLoopPoses(*proposal, owner.Read());
+      if (proposal->base_epoch == epoch_) {
+        const auto map = owner.Read();
+        acknowledgement.live_poses = CaptureLoopPoses(*proposal, map);
+        if (!acknowledgement.live_poses.empty() && proposal->monocular) {
+          for (size_t i = 0; i < proposal->mono_endpoints.size(); ++i) {
+            const auto& endpoint = proposal->mono_endpoints[i];
+            if (!std::binary_search(proposal->keyframe_ids.begin(),
+                                    proposal->keyframe_ids.end(), endpoint.frame))
+              break;
+            acknowledgement.mono_camera_points[i] =
+                CaptureMonoLoopPoints(endpoint, map, owner.FactorFactory());
+          }
+          acknowledgement.live_source = owner.CurrentToken();
+        }
+      }
       worker_->Acknowledge(std::move(acknowledgement));
       DeliverEvents(event_handler);
       result.statistics = worker_->Statistics();
@@ -190,7 +224,7 @@ AsyncLoopPumpResult AsyncLoopSession::Pump(LocalMappingBackend& owner,
           &result.apply_timing, &acknowledgement.fusion_snapshot,
           [&](const auto& before, const auto& corrected_poses) {
             pending_evidence_.reserve(pending_evidence_.size() + 1);
-            if (defer_fusion_ &&
+            if (defer_fusion_ && !proposal->monocular &&
                 pending_fusions_.size() == pending_fusions_.capacity())
               pending_fusions_.reserve(1 + 2 * pending_fusions_.size());
             auto before_rows = CaptureTrajectoryPoseRows(before);
@@ -223,11 +257,11 @@ AsyncLoopPumpResult AsyncLoopSession::Pump(LocalMappingBackend& owner,
               .count();
     }
     std::exception_ptr fusion_error;
-    if (accepted && defer_fusion_) {
+    if (accepted && defer_fusion_ && !proposal->monocular) {
       pending_fusions_.push_back(
           {std::move(proposal->geometry), proposal->enqueued_at});
       acknowledgement.event.fusion_status = LoopFusionStatus::kDeferred;
-    } else if (accepted) {
+    } else if (accepted && !proposal->monocular) {
       try {
         acknowledgement.event.fusion_status = ApplyAsyncLoopFusion(
             proposal->geometry, owner, fusion_, acknowledgement.fusion_snapshot,
@@ -236,9 +270,13 @@ AsyncLoopPumpResult AsyncLoopSession::Pump(LocalMappingBackend& owner,
         acknowledgement.event.fusion_status = LoopFusionStatus::kFailed;
         fusion_error = std::current_exception();
       }
+    } else if (accepted) {
+      // Monocular online correction is geometry-only: remapping landmark IDs
+      // here would invalidate the live relocalizer/local-map aliases.
+      acknowledgement.event.fusion_status = LoopFusionStatus::kUnchanged;
     }
     acknowledgement.accepted = accepted;
-    if (accepted && !defer_fusion_)
+    if (accepted && (!defer_fusion_ || proposal->monocular))
       acknowledgement.event.enqueue_to_ready_ms =
           std::chrono::duration<double, std::milli>(Clock::now() -
                                                     proposal->enqueued_at)
@@ -399,6 +437,8 @@ void AsyncLoopSession::WriteEvent(const LoopEvent& event) {
   if (event.proposal_to_apply_ms >= 0) events_ << event.proposal_to_apply_ms;
   events_ << ',';
   if (event.enqueue_to_ready_ms >= 0) events_ << event.enqueue_to_ready_ms;
+  events_ << ',';
+  if (event.constraint.accepted) events_ << event.constraint.scale;
   events_ << '\n';
   events_.flush();
   if (!events_)

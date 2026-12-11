@@ -1,6 +1,7 @@
 #include "tiger_vslam/frame_tracker.h"
 
 #include <algorithm>
+#include <opencv2/imgproc.hpp>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -57,6 +58,7 @@ FrameTrackingOutput FrameTracker::Process(
   const auto& images = stereo_flow.images();
   const auto& previous = input.previous;
   const bool raw = config_.image_mode == StereoImageMode::kRawModel;
+  const bool mono = config_.monocular;
   if (id > 0 && !callbacks.prepare)
     throw std::invalid_argument("FrameTracker requires prepare callback");
   FrameTrackingOutput output;
@@ -133,7 +135,7 @@ FrameTrackingOutput FrameTracker::Process(
       work.observations_dropped += last.observations.size() - bounded;
       work.truncated = true;
     }
-    if (config_.stereo_temporal_cycle)
+    if (config_.stereo_temporal_cycle && !mono)
       temporal_cycle = std::make_unique<StereoTemporalCycle>(
           previous.right, images.right, previous_observations, raw,
           gain(previous.right_exposure_seconds, images.right_exposure_seconds));
@@ -145,10 +147,22 @@ FrameTrackingOutput FrameTracker::Process(
           previous.left, images.left, previous_observations,
           gain(previous.left_exposure_seconds, images.left_exposure_seconds));
     });
-    measure(Stage::kStereo, [&] {
-      frontend_.MatchStereo(stereo_flow, frame.observations,
-                            !config_.anchor_tracking);
-    });
+    const auto flow_observations = frame.observations.size();
+    if (mono) {
+      for (auto& observation : frame.observations) {
+        observation.right = -1;
+        observation.right_y = -1;
+      }
+      if (!expired())
+        measure(Stage::kLocalMap, [&] {
+          MonoLocalMapSearch(frame, *snapshot, images.left);
+        });
+    }
+    if (!mono)
+      measure(Stage::kStereo, [&] {
+        frontend_.MatchStereo(stereo_flow, frame.observations,
+                              !config_.anchor_tracking);
+      });
     if (temporal_cycle)
       measure(Stage::kTemporalCycle,
               [&] { temporal_cycle->Filter(frame.observations); });
@@ -157,9 +171,30 @@ FrameTrackingOutput FrameTracker::Process(
       diagnostics.candidates = frame.observations;
     if (!measure(Stage::kPose, [&] {
           cohort = CaptureTrackingCohort(frame);
-          return optimizer_.TrackWithPointLookup(
-              frame, [&](int point) { return snapshot->Point(point); },
-              &diagnostics.pose);
+          const auto lookup = [&](int point) { return snapshot->Point(point); };
+          // Ambiguous projected patches can outnumber temporal tracks. Fit
+          // the trusted cohort first, then verify each added observation.
+          const bool can_retry_flow = mono && flow_observations >= 15 &&
+                                      flow_observations < frame.observations.size();
+          const bool prefer_flow = can_retry_flow &&
+                                   frame.observations.size() > 2 * flow_observations;
+          const auto track_flow = [&] {
+            StereoFrame flowed = frame;
+            flowed.observations.resize(flow_observations);
+            if (!optimizer_.TrackWithPointLookup(flowed, lookup,
+                                                &diagnostics.pose))
+              return false;
+            for (size_t i = flow_observations; i < frame.observations.size(); ++i) {
+              const auto& added = frame.observations[i];
+              if (factory_->Inlier(flowed.pose, added, {lookup(added.point)}, 2.5))
+                flowed.observations.push_back(added);
+            }
+            frame = std::move(flowed);
+            return true;
+          };
+          return (prefer_flow && track_flow()) ||
+                 optimizer_.TrackWithPointLookup(frame, lookup, &diagnostics.pose) ||
+                 (can_retry_flow && !prefer_flow && track_flow());
         })) {
       if (!measure(Stage::kRelocalization, [&] {
             return relocalizer_.Recover(images.left, frame, *snapshot,
@@ -169,6 +204,11 @@ FrameTrackingOutput FrameTracker::Process(
         output.failure = FrameTrackingFailure::kTrackingAndRecovery;
         output.error =
             "Tracking and relocalization failed at frame " + std::to_string(id);
+        if (mono)
+          output.error += " (previous=" + std::to_string(previous_observations.size()) +
+                          ", optical_flow=" + std::to_string(flow_observations) +
+                          ", pose_inputs=" + std::to_string(diagnostics.pose.inputs) +
+                          ", pnp_inliers=" + std::to_string(diagnostics.pose.ransac_inliers) + ")";
         output.tracking = describe(false, output.error);
         return output;
       }
@@ -176,8 +216,9 @@ FrameTrackingOutput FrameTracker::Process(
         if (callbacks.canonicalize_recovery)
           callbacks.canonicalize_recovery(frame);
       });
-      measure(Stage::kStereo,
-              [&] { frontend_.MatchStereo(stereo_flow, frame.observations); });
+      if (!mono)
+        measure(Stage::kStereo,
+                [&] { frontend_.MatchStereo(stereo_flow, frame.observations); });
       if (temporal_cycle)
         measure(Stage::kTemporalCycle, [&] {
           if (raw)
@@ -201,7 +242,25 @@ FrameTrackingOutput FrameTracker::Process(
       }
     }
   }
-  if (id > 0 && config_.anchor_tracking && !expired()) {
+  if (mono && id > 0 && frame.observations.size() < 50 && !expired()) {
+    StereoFrame recovered = frame;
+    if (measure(Stage::kRelocalization, [&] {
+          return relocalizer_.Recover(images.left, recovered, *snapshot,
+                                      optimizer_, stamp,
+                                      budget.max_recovery_entries);
+          }) && recovered.observations.size() > frame.observations.size()) {
+      frame = std::move(recovered);
+      if (callbacks.canonicalize_recovery)
+        callbacks.canonicalize_recovery(frame);
+      cohort = CaptureTrackingCohort(frame);
+    }
+  }
+  if (mono && id > 0) {
+    frontend_.TrackMonoCandidates(previous, images, frame.observations);
+    frontend_.RefillMonoCandidates(images.left, frame.observations,
+                                    EffectiveFeatureTarget(config_));
+  }
+  if (id > 0 && config_.anchor_tracking && !mono && !expired()) {
     const auto original = frame;
     const auto original_diagnostics = diagnostics.pose;
     const auto original_cohort = cohort;
@@ -228,7 +287,7 @@ FrameTrackingOutput FrameTracker::Process(
       cohort = original_cohort;
     }
   }
-  if (config_.local_map_tracking && id > 0 && !expired())
+  if (config_.local_map_tracking && !mono && id > 0 && !expired())
     output.local_map_observations += measure(Stage::kLocalMap, [&] {
       return local_map_.Refine(images, frame, *snapshot, frontend_, optimizer_,
                                stamp, &work);
@@ -270,7 +329,10 @@ SnapshotRequirements FrameTracker::Requirements(
 void FrameTracker::RememberTrackingCaches(const StereoImages& images,
                                           const StereoFrame& frame,
                                           FrontendTelemetry& telemetry) {
-  if (config_.anchor_tracking)
+  if (config_.monocular)
+    telemetry.Measure(FrontendStage::kPatchCache,
+                      [&] { RememberMonoAnchors(images.left, frame); });
+  if (config_.anchor_tracking && !config_.monocular)
     telemetry.Measure(FrontendStage::kPatchCache,
                       [&] { anchors_.Remember(images.left, frame); });
   if (config_.local_map_tracking)
@@ -284,6 +346,98 @@ void FrameTracker::RememberRelocalizer(const StereoImages& images,
     telemetry.Measure(FrontendStage::kRelocalizerIndex,
                       [&] { relocalizer_.Remember(images.left, frame); });
 }
+void FrameTracker::RememberMonoAnchors(const cv::Mat& image,
+                                      const StereoFrame& frame) {
+  constexpr int kRadius = 5;
+  const cv::Size patch_size(2 * kRadius + 1, 2 * kRadius + 1);
+  for (const auto& observation : frame.observations) {
+    if (observation.point < 0) continue;
+    if (!std::isfinite(observation.pixel.x) ||
+        !std::isfinite(observation.pixel.y) ||
+        observation.pixel.x < kRadius + 2 || observation.pixel.y < kRadius + 2 ||
+        observation.pixel.x >= image.cols - kRadius - 2 ||
+        observation.pixel.y >= image.rows - kRadius - 2)
+      continue;
+    cv::Mat patch8;
+    cv::getRectSubPix(image, patch_size, observation.pixel, patch8);
+    cv::Mat patch;
+    patch8.convertTo(patch, CV_32F);
+    mono_anchors_[observation.point] = {observation.pixel, std::move(patch)};
+  }
+  while (mono_anchors_.size() > 4000) mono_anchors_.erase(mono_anchors_.begin());
+}
+
+void FrameTracker::MonoLocalMapSearch(StereoFrame& frame,
+                                      const LocalMapSnapshot& snapshot,
+                                      const cv::Mat& image) const {
+  if (mono_anchors_.empty()) return;
+  std::unordered_set<int> present;
+  for (const auto& observation : frame.observations)
+    present.insert(observation.point);
+  constexpr int kRadius = 5;
+  const int patch_w = 2 * kRadius + 1, patch_h = 2 * kRadius + 1;
+  const int search = 8;
+  const auto& budget = config_.tracking_budget;
+  const auto& model = factory_->geometry()->workingModel()->rig().left();
+  const bool raw = factory_->kind() == StereoFactorKind::kModelPixel;
+  int added = 0, tested = 0;
+  for (const auto& entry : mono_anchors_) {
+    if (added >= budget.max_local_additions ||
+        tested >= budget.max_local_candidates ||
+        frame.observations.size() >= static_cast<size_t>(budget.max_observations))
+      break;
+    const int point = entry.first;
+    if (present.count(point)) continue;
+    const auto* selected = snapshot.FindPoint(point);
+    if (!selected) continue;
+    ++tested;
+    const auto& world = selected->position;
+    if (!world.allFinite()) continue;
+    const Vector3 local = frame.pose.Transform(world);
+    const double range = raw ? local.norm() : local.z();
+    Eigen::Vector2d projected;
+    if (!(range >= .3 && range <= 60) || !model.project(local, projected) ||
+        projected.x() < 0 || projected.y() < 0 || projected.x() >= image.cols ||
+        projected.y() >= image.rows)
+      continue;
+    const int cx = cvRound(projected.x()), cy = cvRound(projected.y());
+    const int left = cx - search - patch_w / 2;
+    const int top = cy - search - patch_h / 2;
+    if (left < 0 || top < 0 || left + patch_w + 2 * search > image.cols ||
+        top + patch_h + 2 * search > image.rows)
+      continue;
+    const cv::Rect roi(left, top, patch_w + 2 * search, patch_h + 2 * search);
+    cv::Mat search_image;
+    image(roi).convertTo(search_image, CV_32F);
+    cv::Mat result;
+    cv::matchTemplate(search_image, entry.second.patch, result,
+                      cv::TM_CCOEFF_NORMED);
+    double min_value = 0, max_value = 0;
+    cv::Point min_loc, max_loc;
+    cv::minMaxLoc(result, &min_value, &max_value, &min_loc, &max_loc);
+    if (max_value < 0.60) continue;
+    const cv::Point2f pixel(static_cast<float>(left + max_loc.x + patch_w / 2),
+                            static_cast<float>(top + max_loc.y + patch_h / 2));
+    bool duplicate = false;
+    for (const auto& observation : frame.observations)
+      if (std::abs(observation.pixel.x - pixel.x) < 3 &&
+          std::abs(observation.pixel.y - pixel.y) < 3) {
+        duplicate = true;
+        break;
+      }
+    if (duplicate) continue;
+    Observation observation;
+    observation.point = point;
+    observation.pixel = pixel;
+    observation.right = -1;
+    observation.right_y = -1;
+    observation.weight = 1;
+    frame.observations.push_back(observation);
+    present.insert(point);
+    ++added;
+  }
+}
+
 int FrameTracker::RefineReplayMap(const StereoImages& images,
                                   StereoFrame& frame,
                                   const std::vector<StereoFrame>& history,

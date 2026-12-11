@@ -35,6 +35,18 @@ struct FrameDiagnostics {
   std::string tracking_reason;
   std::optional<RuntimeBackendDiagnostics> backend;
 };
+struct DisplayMapSample {
+  std::vector<StereoFrame> frames;
+  std::vector<int> keyframe_slots;
+  std::vector<LandmarkDisplaySample> landmarks;
+};
+struct DisplayFrame {
+  StereoImages images;
+  std::shared_ptr<const StereoFrame> frame, previous;
+  FrameDiagnostics diagnostics;
+  std::shared_ptr<const DisplayMapSample> map;
+  size_t keyframe_count = 0, landmark_count = 0;
+};
 // Callbacks run synchronously at the relevant pipeline boundary, including the
 // mapping worker for some events. References are valid only during the call.
 struct PipelineHooks {
@@ -48,6 +60,10 @@ struct PipelineHooks {
   std::function<void(const StereoImages&, const StereoFrame&,
                      const FrameDiagnostics&)>
       frame_images;
+  // Live observers receive an owned packet for the latest committed frame.
+  // Map samples are bounded and produced during the existing commit.
+  std::function<bool(int)> display_map_requested;
+  std::function<void(DisplayFrame)> display_frame;
   // If provided, limits expensive full-map snapshots to selected frames.
   std::function<bool(int)> frame_snapshot_requested;
   std::function<void(const StereoImages&, const std::vector<StereoFrame>&,

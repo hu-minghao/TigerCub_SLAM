@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "tiger_vslam/euroc.h"
+#include "tiger_vslam/sim3.h"
 
 namespace keyframe {
 struct StereoGraphGeometry {
@@ -16,7 +17,12 @@ struct StereoGraphGeometry {
 StereoGraphGeometry PrepareStereoGraphGeometry(
     const std::vector<int>& keyframes, const std::vector<CameraPose>& corrected,
     const std::vector<StereoFrame>& frames, const std::vector<Landmark>& points,
-    const std::vector<int>& archived_hosts = {});
+    const std::vector<int>& archived_hosts = {}, bool monocular = false);
+
+StereoGraphGeometry PrepareMonocularGraphGeometry(
+    const std::vector<int>& keyframes, const std::vector<Sim3>& corrections,
+    const std::vector<StereoFrame>& frames, const std::vector<Landmark>& points,
+    int active_start_frame = -1);
 
 void InstallStereoGraphGeometry(const StereoGraphGeometry& geometry,
                                 std::vector<StereoFrame>& frames,
@@ -26,7 +32,8 @@ void InstallStereoGraphGeometry(const StereoGraphGeometry& geometry,
 void ApplyStereoPoseGraphCorrection(const std::vector<int>& keyframes,
                                     const std::vector<CameraPose>& corrected,
                                     std::vector<StereoFrame>& frames,
-                                    std::vector<Landmark>& points);
+                                    std::vector<Landmark>& points,
+                                    bool monocular = false);
 }  // namespace keyframe
 
 #endif

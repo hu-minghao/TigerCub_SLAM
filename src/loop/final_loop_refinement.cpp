@@ -1,6 +1,8 @@
 #include "tiger_vslam/final_loop_refinement.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -14,7 +16,16 @@
 #include "tiger_vslam/final_loop_detection.h"
 #include "tiger_vslam/final_loop_optimization.h"
 #include "tiger_vslam/stereo.h"
+#include "tiger_vslam/stereo_pipeline_config.h"
+#include "tiger_vslam/stereo_factor_factory.h"
 #include "tiger_vslam/stereo_graph_correction.h"
+#include "tiger_vslam/loop_features.h"
+#include "tiger_vslam/mono_loop_geometry.h"
+#include "tiger_vslam/global_loop_detector.h"
+#include "tiger_vslam/sim3.h"
+#include "tiger_vslam/sim3_segment_correction.h"
+#include "tiger_vslam/sim3_pose_graph.h"
+#include <unordered_map>
 
 namespace keyframe {
 namespace {
@@ -158,9 +169,170 @@ void WriteReport(const EurocPipelineFinishContext& c,
 }
 }  // namespace
 
+
+namespace {
+bool RefineMonoFinalLoopMap(const EurocPipelineFinishContext& c) {
+  const auto map = c.backend.Read();
+  const auto source = c.backend.CurrentToken();
+  const auto& keyframes = map.keyframes;
+  const auto& checkpoint = c.hooks.optimization_checkpoint
+                               ? c.hooks.optimization_checkpoint
+                               : c.hooks.cancel_checkpoint;
+  const auto raw = c.config.image_mode == StereoImageMode::kRawModel
+                       ? c.reader.model() : nullptr;
+  GlobalLoopDetector detector(c.reader.camera(), c.config.loop_vocabulary,
+                              nullptr, c.config.loop_features, raw);
+  detector.SetMonocular(true);
+  LoopGeometryResult best;
+  int best_reference = -1, best_current = -1, pairs = 0;
+  if (c.hooks.stage)
+    c.hooks.stage("final_loop_detection", 0, static_cast<int>(keyframes.size()));
+  for (size_t i = 0; i < keyframes.size(); ++i) {
+    if (checkpoint) checkpoint();
+    const int id = keyframes[i];
+    const auto candidates = detector.QueryAndRemember(
+        c.reader.Read(id), map.frames[id], static_cast<int>(i), 1, nullptr,
+        &map.points);
+    for (const auto& candidate : candidates) {
+      if (checkpoint) checkpoint();
+      auto geometry = VerifyMonoSim3Loop(detector.Features(candidate.frame),
+                                         detector.Features(id), .05, 200, 15,
+                                         raw ? &raw->rig().left() : nullptr);
+      ++pairs;
+      if (!geometry.accepted || geometry.inliers <= best.inliers) continue;
+      best = std::move(geometry);
+      best_reference = candidate.ordinal;
+      best_current = static_cast<int>(i);
+    }
+    if (c.hooks.stage && ((i + 1) % 32 == 0 || i + 1 == keyframes.size()))
+      c.hooks.stage("final_loop_detection", static_cast<int>(i + 1),
+                    static_cast<int>(keyframes.size()));
+  }
+  std::ofstream report(c.output / "mono_sim3_loop.json");
+  if (!report) throw std::runtime_error("Cannot write monocular loop report");
+  if (!best.accepted) {
+    report << "{\"accepted\":false,\"pairs\":" << pairs
+           << ",\"reason\":\"no_verified_loop\"}\n";
+    if (c.hooks.final_loop_comparison)
+      c.hooks.final_loop_comparison(FinalLoopStatus::kNoNewLoop, {}, {});
+    return false;
+  }
+  if (c.hooks.stage) c.hooks.stage("final_loop_optimization", 0, 1);
+  Sim3 measurement;
+  measurement.scale = best.constraint.scale;
+  measurement.rotation = best.current_from_reference.rotation;
+  measurement.translation = best.current_from_reference.translation;
+  // Sim3 pose graph over keyframes: odometry edges (scale 1) + loop edge.
+  std::vector<Sim3> initial;
+  initial.reserve(keyframes.size());
+  std::unordered_map<int, Sim3> old_poses;
+  for (int id : keyframes) {
+    Sim3 pose;
+    pose.scale = 1.0;
+    pose.rotation = map.frames[id].pose.rotation.transpose();
+    pose.translation = map.frames[id].pose.Center();
+    old_poses.emplace(id, pose);
+    initial.push_back(pose);
+  }
+  std::vector<Sim3PoseGraphEdge> edges;
+  for (size_t i = 0; i + 1 < initial.size(); ++i) {
+    Sim3PoseGraphEdge edge;
+    edge.from = static_cast<int>(i);
+    edge.to = static_cast<int>(i + 1);
+    edge.measurement = Sim3::Compose(initial[i + 1].inverse(), initial[i]);
+    edge.translation_sigma = 0.05;
+    edge.rotation_sigma = 0.02;
+    edge.scale_sigma = 0.02;
+    edges.push_back(edge);
+  }
+  Sim3PoseGraphEdge loop_edge;
+  loop_edge.from = best_reference;
+  loop_edge.to = best_current;
+  loop_edge.measurement = measurement;
+  loop_edge.translation_sigma = 0.2;
+  loop_edge.rotation_sigma = 0.05;
+  loop_edge.scale_sigma = 0.1;
+  loop_edge.loop = true;
+  edges.push_back(loop_edge);
+  const auto graph = OptimizeSim3PoseGraph(initial, edges, 30);
+  bool changed = false;
+  const auto residual_ok = [&](const Sim3PoseGraphEdge& edge) {
+    const auto relative = Sim3::Compose(graph.poses[edge.to].inverse(),
+                                       graph.poses[edge.from]);
+    const auto residual = Sim3::Compose(edge.measurement.inverse(), relative);
+    const double angle = Eigen::AngleAxisd(residual.rotation).angle();
+    return residual.translation.allFinite() && std::isfinite(angle) &&
+           std::isfinite(residual.scale) && residual.scale > 0 &&
+           residual.translation.norm() <= 3 * edge.translation_sigma &&
+           angle <= 3 * edge.rotation_sigma &&
+           std::abs(std::log(residual.scale)) <= 3 * edge.scale_sigma;
+  };
+  if (graph.usable && graph.poses.size() == keyframes.size() &&
+      std::isfinite(graph.final_cost) &&
+      std::all_of(edges.begin(), edges.end(), residual_ok)) {
+    std::unordered_map<int, Sim3> new_poses;
+    for (size_t i = 0; i < keyframes.size(); ++i)
+      new_poses.emplace(keyframes[i], graph.poses[i]);
+    auto frames = map.frames;
+    auto writable_keyframes = keyframes;
+    auto points = map.points;
+    const auto& factory = c.backend.FactorFactory();
+    const auto inliers = [&](const StereoFrame& frame,
+                             const std::vector<Landmark>& geometry) {
+      return std::count_if(frame.observations.begin(), frame.observations.end(),
+                           [&](const Observation& obs) {
+        return obs.point >= 0 && factory.Inlier(
+                   frame.pose, obs, geometry.at(obs.point), 3.5);
+      });
+    };
+    if (ApplySim3PoseGraphCorrection({frames, points, writable_keyframes}, old_poses,
+                                     new_poses)) {
+      bool supported = true;
+      for (size_t i = 0; i < frames.size() && supported; ++i) {
+        if (checkpoint) checkpoint();
+        const auto before = inliers(map.frames[i], map.points);
+        const auto after = inliers(frames[i], points);
+        supported = after + std::max<ptrdiff_t>(5, before / 5) >= before;
+      }
+      if (supported) {
+        auto poses = c.relocalizer.PreparePoses(frames);
+        changed = c.backend.CommitGlobalCorrection(source, frames, points);
+        if (changed) {
+          c.relocalizer.CommitPoses(poses);
+          if (c.hooks.final_loop_comparison)
+            c.hooks.final_loop_comparison(FinalLoopStatus::kCommitted, frames,
+                                          c.backend.Read().frames);
+        }
+      }
+    }
+  }
+  report << "{\"accepted\":true,\"reference\":" << keyframes[best_reference]
+         << ",\"current\":" << keyframes[best_current]
+         << ",\"inliers\":" << best.inliers
+         << ",\"scale\":" << measurement.scale << ",\"graph_usable\":"
+         << (graph.usable ? "true" : "false") << ",\"graph_cost\":";
+  if (std::isfinite(graph.final_cost))
+    report << graph.final_cost;
+  else
+    report << "null";
+  report << ",\"changed\":" << (changed ? "true" : "false") << "}\n";
+  if (!changed && c.hooks.final_loop_comparison)
+    c.hooks.final_loop_comparison(FinalLoopStatus::kRejected, {}, {});
+  return changed;
+}
+}  // namespace
 bool RefineFinalLoopMap(const EurocPipelineFinishContext& c) {
-  if (!c.async_session || !c.async_session->HasDetectionBackend() ||
-      c.config.photometric_bundle || c.config.inertial_adjustment) {
+  if (c.config.monocular) {
+    const char* requested = std::getenv("VSLAM_ENABLE_MONO_SIM3_LOOP");
+    const bool enabled = requested && std::string(requested) == "1";
+    if (enabled) return RefineMonoFinalLoopMap(c);
+    if (c.hooks.final_loop_comparison)
+      c.hooks.final_loop_comparison(FinalLoopStatus::kUnavailable, {}, {});
+    return false;
+  }
+  if (!c.async_session ||
+      !c.async_session->HasDetectionBackend() || c.config.photometric_bundle ||
+      c.config.inertial_adjustment) {
     if (c.hooks.final_loop_comparison)
       c.hooks.final_loop_comparison(FinalLoopStatus::kUnavailable, {}, {});
     return false;

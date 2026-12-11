@@ -1,39 +1,11 @@
-#include <ceres/ceres.h>
-
 #include <algorithm>
 #include <cmath>
 #include <opencv2/calib3d.hpp>
 
 #include "tiger_vslam/bundle_solver_internal.h"
+#include "tiger_vslam/pose_refinement_internal.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 namespace keyframe {
-namespace {
-bool OptimizePose(const StereoFactorFactory& costs, StereoFrame& frame,
-                  const std::vector<Landmark>& points, int iterations) {
-  Variables variables(frame.pose);
-  ceres::Problem problem;
-  for (const auto& observation : frame.observations) {
-    double* point =
-        const_cast<double*>(points.at(observation.point).position.data());
-    problem.AddResidualBlock(costs.MakeCost(observation).release(),
-                             new ceres::HuberLoss(1.0), variables.data.data(),
-                             point);
-    problem.SetParameterBlockConstant(point);
-  }
-  ceres::Solver::Options options;
-  options.max_num_iterations = iterations;
-  options.linear_solver_type = ceres::DENSE_QR;
-  options.num_threads = 1;
-  ceres::Solver::Summary summary;
-  ceres::Solve(options, &problem, &summary);
-  if (!summary.IsSolutionUsable()) return false;
-  CameraPose candidate = variables.Pose();
-  if (!candidate.rotation.allFinite() || !candidate.translation.allFinite())
-    return false;
-  frame.pose = candidate;
-  return true;
-}
-}  // namespace
 bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
                       const std::vector<Landmark>& points, const Camera&,
                       PoseDiagnostics* diagnostics, TrackingBudget budget) {
@@ -42,6 +14,8 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
     diagnostics->inputs = static_cast<int>(frame.observations.size());
   }
   if (frame.observations.size() < 15) return false;
+  const auto& model = *costs.geometry()->workingModel();
+  const bool monocular = model.monocular();
   std::vector<cv::Point3d> object;
   std::vector<cv::Point2d> pixels;
   for (const auto& feature : frame.observations) {
@@ -51,27 +25,33 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
         !points[feature.point].position.allFinite() ||
         !costs.ValidateMeasurement(feature, &bearing))
       return false;
-    if (bearing.z() <= 1e-6) continue;
+    // Very oblique bearings have an ill-conditioned perspective projection.
+    // They still contribute to native-pixel refinement and verification.
+    if (bearing.z() <= (monocular ? .2 : 1e-6)) continue;
     const auto& point = points.at(feature.point).position;
     object.emplace_back(point.x(), point.y(), point.z());
     pixels.emplace_back(bearing.x() / bearing.z(), bearing.y() / bearing.z());
   }
-  StereoFrame staged = frame;
+  auto pose = frame.pose;
   bool solved = false;
   cv::Mat rotation, translation, vector, inliers;
   if (object.size() >= 15) {
-    const Camera& camera = costs.geometry()->workingModel()->nominalCamera();
+    const Camera& camera = model.nominalCamera();
     solved = cv::solvePnPRansac(object, pixels, cv::Mat::eye(3, 3, CV_64F),
                                 cv::Mat(), vector, translation, false, 200,
-                                1.5 / std::max(camera.fx, camera.fy), .999,
+                                (monocular ? 2.5 : 1.5) /
+                                    std::max(camera.fx, camera.fy), .999,
                                 inliers, cv::SOLVEPNP_EPNP);
     if (diagnostics) diagnostics->ransac_inliers = inliers.rows;
   }
-  auto accepted = [&](const CameraPose& pose) {
+  const auto inlier = [&](const CameraPose& candidate, const Observation& obs) {
+    return costs.InlierForValidatedMeasurement(candidate, obs, points[obs.point],
+                                               2.5);
+  };
+  const auto accepted = [&](const CameraPose& candidate) {
     std::vector<Observation> out;
-    for (const auto& o : frame.observations)
-      if (costs.InlierForValidatedMeasurement(pose, o, points.at(o.point), 2.5))
-        out.push_back(o);
+    for (const auto& obs : frame.observations)
+      if (inlier(candidate, obs)) out.push_back(obs);
     return out;
   };
   auto best = accepted(frame.pose);
@@ -85,7 +65,7 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
     }
     auto candidate = accepted(hypothesis);
     if (candidate.size() > best.size()) {
-      staged.pose = hypothesis;
+      pose = hypothesis;
       best = std::move(candidate);
     }
   }
@@ -111,7 +91,7 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
             std::abs(hypothesis.rotation.determinant() - 1) <= 1e-6) {
           auto candidate = accepted(hypothesis);
           if (candidate.size() >= 15) {
-            staged.pose = hypothesis;
+            pose = hypothesis;
             best = std::move(candidate);
           }
         }
@@ -121,19 +101,30 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
       return false;
     }
   }
-  if (best.size() < 15) return false;
-  staged.observations = std::move(best);
-  if (!OptimizePose(costs, staged, points, budget.pose_iterations))
+  if (best.size() < 15 && monocular) {
+    // Motion prediction can be just outside the normal pixel gate while
+    // still providing a useful starting pose. Keep the same strict inlier
+    // check after the robust fit.
+    pose = frame.pose;
+    const Variables variables(pose);
+    const double gate = 4 * costs.noise()->ChiSquareThreshold(2);
+    best.clear();
+    for (const auto& obs : frame.observations) {
+      double squared = 0;
+      if (costs.TrackingResidualSquared(pose, variables, obs,
+                                        points[obs.point].position, squared) &&
+          squared < gate)
+        best.push_back(obs);
+    }
+  }
+  if (best.size() < 15 ||
+      !RefineTrackingPose(costs, pose, best, frame.observations, points, budget,
+                          inlier))
     return false;
-  staged.observations = accepted(staged.pose);
   if (diagnostics)
-    diagnostics->refined_inliers = static_cast<int>(staged.observations.size());
-  if (staged.observations.size() < 15 ||
-      !OptimizePose(costs, staged, points, budget.pose_refine_iterations))
-    return false;
-  staged.observations = accepted(staged.pose);
-  if (staged.observations.size() < 15) return false;
-  frame = std::move(staged);
+    diagnostics->refined_inliers = static_cast<int>(best.size());
+  frame.pose = pose;
+  frame.observations.swap(best);
   return true;
 }
 }  // namespace keyframe

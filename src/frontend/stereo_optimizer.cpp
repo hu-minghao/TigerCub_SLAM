@@ -11,6 +11,7 @@
 
 #include "tiger_vslam/bundle_solver.h"
 #include "tiger_vslam/bundle_solver_internal.h"
+#include "tiger_vslam/pose_refinement_internal.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 
 namespace keyframe {
@@ -35,6 +36,7 @@ bool HasPnPSupport(const Camera& camera, const CameraPose& pose,
   if (!pose.rotation.allFinite() || !pose.translation.allFinite()) return false;
   int support = 0;
   for (const auto& observation : consensus) {
+    if (observation.point < 0) continue;
     const Vector3 local = pose.Transform(points.at(observation.point).position);
     if (!local.allFinite() || local.z() <= 0) continue;
     const double u = camera.fx * local.x() / local.z() + camera.cx;
@@ -60,7 +62,8 @@ bool HasPriorSupport(const StereoFactorFactory& factory, const CameraPose& pose,
   if (!IsRigidPose(pose)) return false;
   int support = 0;
   for (const auto& observation : consensus)
-    if (factory.Inlier(pose, observation, points.at(observation.point), 2.5) &&
+    if (observation.point >= 0 &&
+        factory.Inlier(pose, observation, points.at(observation.point), 2.5) &&
         ++support >= 15)
       return true;
   return false;
@@ -82,6 +85,7 @@ bool OptimizePoseImpl(const StereoFactorFactory& factory, CameraPose& pose,
   Variables variables(pose);
   ceres::Problem problem;
   for (const auto& observation : observations) {
+    if (observation.point < 0) continue;
     // Ceres holds these blocks constant; it never modifies the shared map.
     double* point =
         const_cast<double*>(points.at(observation.point).position.data());
@@ -97,10 +101,44 @@ bool OptimizePoseImpl(const StereoFactorFactory& factory, CameraPose& pose,
   ceres::Solver::Summary summary;
   ceres::Solve(options, &problem, &summary);
   if (!summary.IsSolutionUsable()) return false;
-  pose = variables.Pose();
+  const auto candidate = variables.Pose();
+  if (!IsRigidPose(candidate)) return false;
+  pose = candidate;
   return true;
 }
 }  // namespace
+
+bool RefineTrackingPose(
+    const StereoFactorFactory& factory, CameraPose& pose,
+    std::vector<Observation>& inliers,
+    const std::vector<Observation>& measurements,
+    const std::vector<Landmark>& points, const TrackingBudget& budget,
+    const std::function<bool(const CameraPose&, const Observation&)>& inlier) {
+  if (!OptimizePoseImpl(factory, pose, inliers, points, budget.pose_iterations))
+    return false;
+  const auto collect = [&](const CameraPose& candidate,
+                           std::vector<Observation>& accepted) {
+    accepted.clear();
+    for (const auto& observation : measurements)
+      if (inlier(candidate, observation)) accepted.push_back(observation);
+  };
+  collect(pose, inliers);
+  if (inliers.size() < 15) return false;
+
+  auto candidate = pose;
+  if (OptimizePoseImpl(factory, candidate, inliers, points,
+                       budget.pose_refine_iterations)) {
+    std::vector<Observation> polished;
+    polished.reserve(inliers.size());
+    collect(candidate, polished);
+    // Keep the first pose when refinement reduces verified tracking support.
+    if (polished.size() >= inliers.size()) {
+      pose = candidate;
+      inliers = std::move(polished);
+    }
+  }
+  return true;
+}
 
 bool StereoOptimizer::TryRefineTrackedPose(StereoFrame& frame,
                                            const std::vector<Landmark>& points,
@@ -163,14 +201,21 @@ bool StereoOptimizer::Track(StereoFrame& frame,
   }
   if (frame.observations.size() < 15) return false;
   const CameraPose original_pose = frame.pose;
-  const auto original_observations = frame.observations;
   std::vector<cv::Point3d> object;
   std::vector<cv::Point2d> pixels;
-  for (const auto& feature : frame.observations) {
-    const auto& point = points.at(feature.point).position;
+  std::vector<int> mapped_indices;
+  std::vector<Observation> candidates;
+  for (size_t i = 0; i < frame.observations.size(); ++i) {
+    const auto& feature = frame.observations[i];
+    if (feature.point < 0) { candidates.push_back(feature); continue; }
+    if (static_cast<size_t>(feature.point) >= points.size()) return false;
+    const auto& point = points[feature.point].position;
+    if (!point.allFinite()) return false;
     object.emplace_back(point.x(), point.y(), point.z());
     pixels.emplace_back(feature.pixel.x, feature.pixel.y);
+    mapped_indices.push_back(static_cast<int>(i));
   }
+  if (object.size() < 15) return false;
   cv::Mat translation(3, 1, CV_64F), vector, inliers;
   // Initialize each RANSAC hypothesis independently. OpenCV's iterative
   // extrinsic-guess path can return a pose inconsistent with its own inliers
@@ -180,13 +225,14 @@ bool StereoOptimizer::Track(StereoFrame& frame,
       200, 1.5, .999, inliers, cv::SOLVEPNP_EPNP);
   if (diagnostics) diagnostics->ransac_inliers = inliers.rows;
   if (!solved || inliers.rows < 15) return false;
-  frame.pose = PnPPose(vector, translation);
+  auto pose = PnPPose(vector, translation);
   std::vector<Observation> accepted;
   for (int row = 0; row < inliers.rows; ++row)
-    accepted.push_back(frame.observations[inliers.at<int>(row)]);
-  if (!HasPnPSupport(camera_, frame.pose, accepted, points)) {
+    accepted.push_back(
+        frame.observations[mapped_indices[inliers.at<int>(row)]]);
+  if (!HasPnPSupport(camera_, pose, accepted, points)) {
     if (HasPriorSupport(*factory_, original_pose, accepted, points)) {
-      frame.pose = original_pose;
+      pose = original_pose;
     } else {
       // One independent fit on the identical reported consensus is the only
       // fallback when the caller's input pose is unusable or unsupported.
@@ -200,26 +246,23 @@ bool StereoOptimizer::Track(StereoFrame& frame,
       if (!cv::solvePnP(object, pixels, camera_.Matrix(), cv::Mat(), vector,
                         translation, false, cv::SOLVEPNP_ITERATIVE))
         return false;
-      frame.pose = PnPPose(vector, translation);
-      if (!HasPnPSupport(camera_, frame.pose, accepted, points)) return false;
+      pose = PnPPose(vector, translation);
+      if (!HasPnPSupport(camera_, pose, accepted, points)) return false;
     }
   }
-  frame.observations = std::move(accepted);
-  OptimizePoseImpl(*factory_, frame.pose, frame.observations, points,
-                   budget_.pose_iterations);
-  accepted.clear();
-  for (const auto& observation : original_observations)
-    if (factory_->Inlier(frame.pose, observation, points[observation.point],
-                         2.5))
-      accepted.push_back(observation);
-  frame.observations = std::move(accepted);
-  const auto& features = frame.observations;
+  const auto inlier = [&](const CameraPose& candidate, const Observation& obs) {
+    return obs.point >= 0 && factory_->InlierForValidatedMeasurement(
+                                 candidate, obs, points[obs.point], 2.5);
+  };
+  if (!RefineTrackingPose(*factory_, pose, accepted, frame.observations, points,
+                          budget_, inlier))
+    return false;
   if (diagnostics)
-    diagnostics->refined_inliers = static_cast<int>(features.size());
-  if (features.size() < 15) return false;
-  OptimizePoseImpl(*factory_, frame.pose, frame.observations, points,
-                   budget_.pose_refine_iterations);
-  return frame.pose.rotation.allFinite() && frame.pose.translation.allFinite();
+    diagnostics->refined_inliers = static_cast<int>(accepted.size());
+  accepted.insert(accepted.end(), candidates.begin(), candidates.end());
+  frame.pose = pose;
+  frame.observations.swap(accepted);
+  return true;
 }
 
 bool StereoOptimizer::Bundle(
@@ -252,6 +295,7 @@ bool StereoOptimizer::Bundle(
     if (budget_expired()) return false;
     const auto& frame = frames[keyframes[i]];
     for (const auto& feature : frame.observations) {
+      if (feature.point < 0) continue;
       const auto [it, inserted] = slot_of_point.emplace(
           feature.point, static_cast<int>(positions.size()));
       if (inserted) {
@@ -266,6 +310,7 @@ bool StereoOptimizer::Bundle(
     if (budget_expired()) return false;
     const auto& frame = frames[keyframes[i]];
     for (const auto& feature : frame.observations) {
+      if (feature.point < 0) continue;
       const auto it = slot_of_point.find(feature.point);
       if (it == slot_of_point.end()) continue;
       features[i].emplace_back(it->second, feature);
@@ -276,7 +321,13 @@ bool StereoOptimizer::Bundle(
   for (int keyframe : keyframes) data.poses.push_back(frames[keyframe].pose);
   data.features = std::move(features);
   data.positions = std::move(positions);
-  data.fixed_count = begin + 1;
+  bool any_stereo = false;
+  for (size_t i = begin; i < keyframes.size() && !any_stereo; ++i)
+    for (const auto& observation : frames[keyframes[i]].observations)
+      if (observation.right >= 0) { any_stereo = true; break; }
+  data.deterministic = !any_stereo;
+  data.fixed_count =
+      any_stereo ? begin + 1 : std::max(2, begin + 1);
   const double window_build_ms = timing ? elapsed_ms(build_started) : 0;
   const auto result =
       SolveWindowBundle(*factory_, data, iterations, checkpoint, deadline);

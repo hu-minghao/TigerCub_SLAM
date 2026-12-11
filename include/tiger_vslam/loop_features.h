@@ -2,6 +2,7 @@
 #define TIGER_VSLAM_LOOP_FEATURES_H_
 
 #include <opencv2/features2d.hpp>
+#include <functional>
 #include <vector>
 
 #include "tiger_vslam/euroc.h"
@@ -29,6 +30,13 @@ LoopFeatures ExtractLoopFeatures(
     int ordinal, FeatureParallelExecutor* parallel = nullptr,
     int feature_count = 2000,
     std::shared_ptr<const StereoModelContext> raw = {});
+
+// Monocular loop features: no right image; 3D points come from associated map
+// landmarks (point_lookup returns the world position for a landmark id).
+LoopFeatures ExtractMonoLoopFeatures(
+    const CameraModel* camera, const cv::Mat& left, const StereoFrame& frame,
+    int ordinal, const std::function<Vector3(int)>& point_lookup,
+    int feature_count = 2000);
 
 }  // namespace keyframe
 

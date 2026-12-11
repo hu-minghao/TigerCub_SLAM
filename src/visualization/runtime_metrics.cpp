@@ -107,7 +107,7 @@ std::optional<RuntimeEvaluator::TruthPose> RuntimeEvaluator::Interpolate(
 }
 RuntimeMetrics RuntimeEvaluator::Evaluate(
     const std::vector<RuntimePose>& estimates,
-    bool restrict_to_reference_segments) const {
+    bool restrict_to_reference_segments, bool scale_align) const {
   RuntimeMetrics result;
   result.truth_status = status_;
   std::vector<RuntimePose> selected;
@@ -132,6 +132,41 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     }
   }
   result.covered = static_cast<int>(truth.size());
+  double scale = 1.0;
+  Matrix3 alignment = Matrix3::Identity();
+  Vector3 em = Vector3::Zero(), gm = Vector3::Zero();
+  bool have_alignment = false;
+  if (truth.size() >= 3) {
+    for (size_t i = 0; i < truth.size(); ++i) {
+      em += selected[i].pose.Center();
+      gm += truth[i].position;
+    }
+    em /= static_cast<double>(truth.size());
+    gm /= static_cast<double>(truth.size());
+    Matrix3 covariance = Matrix3::Zero();
+    double source_variance = 0;
+    for (size_t i = 0; i < truth.size(); ++i) {
+      const Vector3 a = selected[i].pose.Center() - em;
+      const Vector3 b = truth[i].position - gm;
+      covariance += a * b.transpose();
+      source_variance += a.squaredNorm();
+    }
+    covariance /= static_cast<double>(truth.size());
+    source_variance /= static_cast<double>(truth.size());
+    const Eigen::JacobiSVD<Matrix3> svd(
+        covariance, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    Matrix3 sign = Matrix3::Identity();
+    sign(2, 2) = (svd.matrixU() * svd.matrixV().transpose()).determinant();
+    alignment = svd.matrixV() * sign * svd.matrixU().transpose();
+    if (scale_align && source_variance > 1e-12) {
+      double trace = 0;
+      for (int i = 0; i < 3; ++i)
+        trace += svd.singularValues()[i] * sign(i, i);
+      const double candidate = trace / source_variance;
+      if (candidate > 0 && std::isfinite(candidate)) scale = candidate;
+    }
+    have_alignment = true;
+  }
   double translation_squared = 0, rotation_squared = 0;
   for (size_t i = 0; i < selected.size(); ++i) {
     const auto target = selected[i].timestamp + kRpeIntervalNs;
@@ -153,7 +188,7 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     const Vector3 de = ra.transpose() *
                        (selected[j].pose.Center() - selected[i].pose.Center());
     const Vector3 dg = ga.transpose() * (truth[j].position - truth[i].position);
-    const double t = (de - dg).norm() * 100;
+    const double t = (scale * de - dg).norm() * 100;
     const double r = Eigen::AngleAxisd((ga.transpose() * gb).transpose() *
                                        (ra.transpose() * rb))
                          .angle() *
@@ -175,29 +210,15 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     result.translation_cm = std::sqrt(translation_squared / result.pairs);
     result.rotation_deg = std::sqrt(rotation_squared / result.pairs);
   }
-  if (truth.size() < 3) return result;
-  Vector3 em = Vector3::Zero(), gm = Vector3::Zero();
-  for (size_t i = 0; i < truth.size(); ++i) {
-    em += selected[i].pose.Center();
-    gm += truth[i].position;
-  }
-  em /= truth.size();
-  gm /= truth.size();
-  Matrix3 covariance = Matrix3::Zero();
-  for (size_t i = 0; i < truth.size(); ++i)
-    covariance +=
-        (selected[i].pose.Center() - em) * (truth[i].position - gm).transpose();
-  const Eigen::JacobiSVD<Matrix3> svd(
-      covariance, Eigen::ComputeFullU | Eigen::ComputeFullV);
-  Matrix3 sign = Matrix3::Identity();
-  sign(2, 2) = (svd.matrixU() * svd.matrixV().transpose()).determinant();
-  const Matrix3 alignment = svd.matrixV() * sign * svd.matrixU().transpose();
+  if (!have_alignment) return result;
   double ate_squared = 0;
   for (size_t i = 0; i < truth.size(); ++i) {
-    ate_squared += (alignment * (selected[i].pose.Center() - em) -
+    ate_squared += (scale * alignment * (selected[i].pose.Center() - em) -
                     (truth[i].position - gm))
                        .squaredNorm();
-    result.truth.push_back(alignment.transpose() * (truth[i].position - gm) +
+    result.truth.push_back((1.0 / scale) *
+                               (alignment.transpose() *
+                                (truth[i].position - gm)) +
                            em);
   }
   result.ate_cm = std::sqrt(ate_squared / truth.size()) * 100;

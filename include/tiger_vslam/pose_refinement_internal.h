@@ -1,0 +1,17 @@
+#ifndef TIGER_VSLAM_POSE_REFINEMENT_INTERNAL_H_
+#define TIGER_VSLAM_POSE_REFINEMENT_INTERNAL_H_
+
+#include "tiger_vslam/euroc.h"
+
+namespace keyframe {
+// Hypothesis generation and measurement validation belong to the caller.
+// The final pose and inliers are selected together after each robust solve.
+bool RefineTrackingPose(
+    const StereoFactorFactory& factory, CameraPose& pose,
+    std::vector<Observation>& inliers,
+    const std::vector<Observation>& measurements,
+    const std::vector<Landmark>& points, const TrackingBudget& budget,
+    const std::function<bool(const CameraPose&, const Observation&)>& inlier);
+}  // namespace keyframe
+
+#endif  // TIGER_VSLAM_POSE_REFINEMENT_INTERNAL_H_

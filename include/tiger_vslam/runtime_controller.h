@@ -24,6 +24,7 @@ class RuntimeController {
                     int pose_every = kDefaultPoseInterval);
   ~RuntimeController();
   StereoImageMode imageMode() const { return config_.image_mode; }
+  bool monocular() const { return config_.monocular; }
   void Run();
   void Pause();
   void Step();
@@ -39,8 +40,8 @@ class RuntimeController {
   void Worker();
   void WaitFrame(const std::function<void()>& capture = {});
   void Checkpoint(bool allow_pause);
-  void Publish(std::shared_ptr<RuntimeSnapshot> snapshot);
-  void Stage(const std::string& phase, int progress, int total);
+  void Publish(std::shared_ptr<RuntimeSnapshot> snapshot, int generation);
+  void Stage(const std::string& phase, int progress, int total, int generation);
   const std::filesystem::path dataset_, output_;
   const StereoConfig config_;
   const std::shared_ptr<const StereoSequence> sequence_;
@@ -54,7 +55,7 @@ class RuntimeController {
   std::exception_ptr map_capture_failure_;
   std::condition_variable map_capture_done_cv_;
   int steps_ = 0;
-  double speed_ = 1, period_ = .05;
+  double speed_ = 0, period_ = .05;
   RuntimeControlState state_;
   std::shared_ptr<const RuntimeSnapshot> latest_;
   std::shared_ptr<const MapBundle> map_bundle_;

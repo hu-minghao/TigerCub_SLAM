@@ -8,8 +8,13 @@
 #include "tiger_vslam/stereo_support.h"
 namespace keyframe {
 class LocalMapSnapshot;
+struct StereoKeyframeSeedRequest {
+  int target;
+  bool require_near_supply;
+};
 struct FrameCommitDecision {
   std::optional<KeyframeProposal> keyframe;
+  std::optional<StereoKeyframeSeedRequest> stereo_seed_request;
   StereoFrame ordinary;
   LocalMapToken source;
   KeyframeDemand demand;
@@ -21,23 +26,15 @@ FrameCommitDecision PrepareFrameCommit(
     const LocalMapSnapshot& snapshot,
     const std::optional<StereoFrame>& last_keyframe,
     const BackendResources& resources, const KeyframePolicy& policy,
-    StereoFrontend& frontend, StereoLkPyramids& stereo_flow,
+    const StereoFrontend& frontend, const StereoImages& images,
     const TrackingResult& tracked, const StereoConfig& config,
-    FrontendTelemetry& telemetry,
     std::optional<std::chrono::steady_clock::time_point> deadline);
-inline FrameCommitDecision PrepareFrameCommit(
-    const LocalMapSnapshot& snapshot,
-    const std::optional<StereoFrame>& last_keyframe,
-    const BackendResources& resources, const KeyframePolicy& policy,
-    StereoFrontend& frontend, const StereoImages& images,
-    const TrackingResult& tracked, const StereoConfig& config,
-    FrontendTelemetry& telemetry,
-    std::optional<std::chrono::steady_clock::time_point> deadline) {
-  StereoLkPyramids stereo_flow(images);
-  return PrepareFrameCommit(snapshot, last_keyframe, resources, policy,
-                            frontend, stereo_flow, tracked, config, telemetry,
-                            deadline);
-}
+bool PrepareStereoKeyframeSeeds(KeyframeProposal& proposal,
+                                const StereoKeyframeSeedRequest& request,
+                                const KeyframePolicy& policy,
+                                const StereoFrontend& frontend,
+                                StereoLkPyramids& stereo_flow,
+                                FrontendTelemetry& telemetry);
 TrackingResult CommitTrackedFrame(
     LocalMappingBackend& backend, KeyframeEventStream& events,
     const KeyframePolicy& policy, StereoFrontend& frontend,

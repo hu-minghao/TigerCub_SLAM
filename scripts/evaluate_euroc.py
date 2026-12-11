@@ -99,7 +99,8 @@ def summarize(errors):
 
 
 def relative_errors(times, positions, rotations, truth_positions, truth_rotations,
-                    interval_ns=1_000_000_000, tolerance_ns=1_000_000):
+                    interval_ns=1_000_000_000, tolerance_ns=1_000_000,
+                    scale=1.0):
     ends = np.searchsorted(times, times + interval_ns)
     previous = np.maximum(ends - 1, 0)
     ends = np.minimum(ends, len(times) - 1)
@@ -113,48 +114,78 @@ def relative_errors(times, positions, rotations, truth_positions, truth_rotation
     re = np.swapaxes(rotations[starts], 1, 2)
     truth_delta = np.einsum("nij,nj->ni", rt, truth_positions[ends] - truth_positions[starts])
     estimate_delta = np.einsum("nij,nj->ni", re, positions[ends] - positions[starts])
-    translation = np.linalg.norm(estimate_delta - truth_delta, axis=1)
+    translation = np.linalg.norm(scale * estimate_delta - truth_delta, axis=1)
     rotation = np.swapaxes(rt @ truth_rotations[ends], 1, 2) @ (re @ rotations[ends])
     angles = np.rad2deg(np.linalg.norm(rotation_from_matrix(rotation).as_rotvec(), axis=1))
     return translation, angles
 
 
-def evaluate(dataset, trajectory, *, rpe_interval_ns=1_000_000_000):
+def trajectory_alignment(estimate, truth, mono):
+    a = estimate - estimate.mean(axis=0)
+    b = truth - truth.mean(axis=0)
+    u, singular_values, vt = np.linalg.svd(a.T @ b)
+    correction = np.eye(3)
+    correction[2, 2] = np.linalg.det(u @ vt)
+    scale = 1.0
+    if mono:
+        variance = float(np.sum(a * a))
+        if variance <= 1e-12:
+            raise ValueError("Cannot align the scale of a stationary trajectory")
+        scale = float(np.sum(singular_values * np.diag(correction))) / variance
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError("Invalid monocular alignment scale")
+    return scale * (a @ (u @ correction @ vt)) + truth.mean(axis=0), scale
+
+
+def evaluate(dataset, trajectory, *, rpe_interval_ns=1_000_000_000, mono=False,
+             max_frames=None):
     expected = read_camera_times(dataset)
+    if max_frames is not None:
+        if max_frames <= 0:
+            raise ValueError("Maximum frame count must be positive")
+        expected = expected[:max_frames]
     times, positions, rotations, valid, statuses = read_estimates(trajectory)
-    coverage = len(times) == len(expected) and np.array_equal(times, expected) and bool(valid.all())
     manifest = Path(trajectory).parent / "run.json"
-    completed = not manifest.exists() or json.loads(manifest.read_text()).get("completed", False)
+    metadata = json.loads(manifest.read_text()) if manifest.exists() else {}
+    completed = metadata.get("completed", not manifest.exists())
+    bootstrap_unposed = 0
+    required_times = expected
+    if mono and metadata.get("mode") == "monocular" and len(times) >= 2:
+        second = np.searchsorted(expected, times[1])
+        if (times[0] == expected[0] and statuses[:2] == ["mono_initialized"] * 2
+                and 0 < second < len(expected) and times[1] == expected[second]):
+            bootstrap_unposed = int(second) - 1
+            required_times = np.concatenate((expected[:1], expected[second:]))
+    coverage = np.array_equal(times, required_times) and bool(valid.all())
     overlap, truth_positions, truth_rotations = read_truth(dataset, times)
     selected = overlap & valid
     # Do not remove invalid interior frames and then form misleading frame-index pairs.
     if not np.array_equal(selected, overlap):
         raise ValueError("Invalid trajectory poses in the truth-covered interval")
+    aligned, scale = trajectory_alignment(positions[selected], truth_positions, mono)
     t, r = relative_errors(times[selected], positions[selected], rotations[selected],
-                           truth_positions, truth_rotations, rpe_interval_ns)
+                           truth_positions, truth_rotations, rpe_interval_ns,
+                           scale=scale)
     t_frame, r_frame = relative_errors(times[selected], positions[selected], rotations[selected],
-                                       truth_positions, truth_rotations, 50_000_000)
-    estimate = positions[selected]
-    a = estimate - estimate.mean(axis=0)
-    b = truth_positions - truth_positions.mean(axis=0)
-    u, _, vt = np.linalg.svd(a.T @ b)
-    correction = np.eye(3)
-    correction[2, 2] = np.linalg.det(u @ vt)
-    alignment = u @ correction @ vt
-    ate = np.linalg.norm(a @ alignment - b, axis=1)
+                                       truth_positions, truth_rotations, 50_000_000,
+                                       scale=scale)
+    ate = np.linalg.norm(aligned - truth_positions, axis=1)
     result = {
-        "passed": bool(completed) and coverage and float(np.sqrt(np.mean(t ** 2))) < .02 and
-        float(np.sqrt(np.mean(r ** 2))) < 2,
+        "passed": bool(completed) and coverage and
+        (mono or (float(np.sqrt(np.mean(t ** 2))) < .02 and
+                  float(np.sqrt(np.mean(r ** 2))) < 2)),
+        "quality_threshold_applied": not mono, "bootstrap_unposed_frames": bootstrap_unposed,
         "complete": coverage, "run_completed": bool(completed),
         "expected_frames": len(expected), "output_frames": len(times),
         "valid_frames": int(valid.sum()), "truth_covered_frames": int(selected.sum()),
         "unscored_frames": int((~overlap).sum()),
         "max_output_gap_s": float(np.max(np.diff(times)) * 1e-9) if len(times) > 1 else None,
         "statuses": {status: statuses.count(status) for status in sorted(set(statuses))},
-        "rpe_interval_s": rpe_interval_ns / 1_000_000_000, "scale_alignment": False,
+        "rpe_interval_s": rpe_interval_ns / 1_000_000_000,
+        "scale_alignment": bool(mono), "scale": scale,
         "translation_rpe_m": summarize(t), "rotation_rpe_deg": summarize(r),
         "adjacent_translation_rpe_m": summarize(t_frame),
-        "adjacent_rotation_rpe_deg": summarize(r_frame), "ate_se3_m": summarize(ate),
+        "adjacent_rotation_rpe_deg": summarize(r_frame), ("ate_sim3_m" if mono else "ate_se3_m"): summarize(ate),
     }
     return result
 
@@ -170,7 +201,7 @@ def export_truth(dataset, trajectory, path):
             stream.write(f"{seconds}.{nanos:09d} {values}\n")
 
 
-def plot_report(dataset, trajectory, path):
+def plot_report(dataset, trajectory, path, *, mono=False):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -178,16 +209,13 @@ def plot_report(dataset, trajectory, path):
     times, positions, rotations, _, _ = read_estimates(trajectory)
     selected, truth, truth_rotations = read_truth(dataset, times)
     estimate = positions[selected]
-    a, b = estimate - estimate.mean(axis=0), truth - truth.mean(axis=0)
-    u, _, vt = np.linalg.svd(a.T @ b)
-    sign = np.eye(3)
-    sign[2, 2] = np.linalg.det(u @ vt)
-    aligned = a @ (u @ sign @ vt) + truth.mean(axis=0)
+    aligned, scale = trajectory_alignment(estimate, truth, mono)
     translation, rotation = relative_errors(times[selected], estimate, rotations[selected],
-                                             truth, truth_rotations)
+                                             truth, truth_rotations, scale=scale)
+    alignment_name = "Sim3" if mono else "SE3"
     figure, axes = plt.subplots(1, 3, figsize=(15, 4.5), constrained_layout=True)
     axes[0].plot(truth[:, 0], truth[:, 1], label="Ground truth", color="black", linewidth=1.4)
-    axes[0].plot(aligned[:, 0], aligned[:, 1], label="Estimate (SE3 aligned)", linewidth=1)
+    axes[0].plot(aligned[:, 0], aligned[:, 1], label=f"Estimate ({alignment_name} aligned)", linewidth=1)
     axes[0].set(xlabel="World x (m)", ylabel="World y (m)", title="Trajectory, XY view")
     axes[0].set_aspect("equal", adjustable="datalim")
     axes[0].legend(fontsize=8)
@@ -195,12 +223,13 @@ def plot_report(dataset, trajectory, path):
                                                [2, 2], ["cm", "degrees"], ["Translation", "Rotation"]):
         rmse = np.sqrt(np.mean(errors ** 2))
         axis.plot(errors, linewidth=.6)
-        axis.axhline(limit, color="tab:red", linestyle="--", label="RMSE acceptance threshold")
+        if not mono:
+            axis.axhline(limit, color="tab:red", linestyle="--", label="RMSE acceptance threshold")
         axis.set(xlabel="Overlapping 1-second pair index", ylabel=f"RPE ({unit})",
                  title=f"{title} RPE: RMSE {rmse:.4f} {unit}")
         axis.grid(alpha=.25)
         axis.legend(fontsize=7)
-    figure.suptitle("EuRoC MH_01_easy — full stereo keyframe trajectory; no scale fitting")
+    figure.suptitle(f"EuRoC trajectory · {alignment_name} alignment")
     figure.savefig(path, dpi=170)
     plt.close(figure)
 
@@ -209,18 +238,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="EuRoC mav0 directory")
     parser.add_argument("trajectory", type=Path, help="trajectory.csv from the keyframe executable")
+    parser.add_argument("--mono", action="store_true",
+                        help="Sim3 (scale) alignment for monocular trajectories")
+    parser.add_argument("--max-frames", type=int,
+                        help="Check coverage of the requested input prefix")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--export-truth", type=Path, help="Export camera-frame truth at scored timestamps for independent tools")
     parser.add_argument("--plot", type=Path, help="Save trajectory and RPE plots")
     args = parser.parse_args()
-    result = evaluate(args.dataset, args.trajectory)
+    result = evaluate(args.dataset, args.trajectory, mono=args.mono,
+                      max_frames=args.max_frames)
     report = json.dumps(result, indent=2, allow_nan=False)
     if args.output:
         args.output.write_text(report + "\n")
     if args.export_truth:
         export_truth(args.dataset, args.trajectory, args.export_truth)
     if args.plot:
-        plot_report(args.dataset, args.trajectory, args.plot)
+        plot_report(args.dataset, args.trajectory, args.plot, mono=args.mono)
     print(report)
     return 0 if result["passed"] else 1
 

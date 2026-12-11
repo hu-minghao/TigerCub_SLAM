@@ -125,9 +125,34 @@ CameraPose Inverse(const CameraPose& pose) {
   return {pose.rotation.transpose(), pose.Center()};
 }
 StereoSequence::StereoSequence(const std::filesystem::path& directory,
-                               StereoImageMode mode)
+                               StereoImageMode mode, bool monocular)
     : image_mode_(mode) {
   const auto left = ImageList(directory / "cam0/data.csv");
+  if (monocular) {
+    if (left.empty()) throw std::runtime_error("Monocular image list is empty");
+    const auto calibration = ReadCalibration(directory / "cam0/sensor.yaml");
+    Configure({PhysicalCalibration(calibration), {},
+               calibration.body_from_camera, Eigen::Matrix4d::Identity(),
+               mode, true});
+    const bool raw = mode == StereoImageMode::kRawModel;
+    std::vector<std::string> names;
+    for (const auto& [timestamp, name] : left) {
+      timestamps_.push_back(timestamp);
+      names.push_back(name);
+    }
+    auto exposures = raw ? ReadRawExposures(directory / "cam0/exposure.csv",
+                                            timestamps_)
+                         : std::vector<double>{};
+    loader_ = [directory, raw, size = calibration.size, names = std::move(names),
+               exposures = std::move(exposures)](int index) {
+      const auto path = directory / "cam0/data" / names.at(index);
+      if (raw)
+        return StereoImages{ReadRawImage(path, size), {},
+                            exposures.empty() ? 0 : exposures.at(index), 0};
+      return StereoImages{cv::imread(path.string(), cv::IMREAD_GRAYSCALE), {}};
+    };
+    return;
+  }
   const auto right = ImageList(directory / "cam1/data.csv");
   if (left.empty() || right.empty())
     throw std::runtime_error("Stereo image lists are empty");
@@ -202,16 +227,47 @@ void StereoSequence::Configure(const StereoRigCalibration& calibration) {
     throw std::invalid_argument("Invalid stereo image mode");
   const auto& a = calibration.left;
   const auto& b = calibration.right;
-  if (a.width != b.width || a.height != b.height)
+  if (!calibration.monocular && (a.width != b.width || a.height != b.height))
     throw std::runtime_error("Stereo image sizes differ");
   if (image_mode_ == StereoImageMode::kRectified &&
       (a.projection == CameraProjection::kKannalaBrandt4 ||
-       b.projection == CameraProjection::kKannalaBrandt4))
+       (!calibration.monocular && b.projection == CameraProjection::kKannalaBrandt4)))
     throw std::runtime_error(
-        "Rectified image mode is unavailable for fisheye cameras; use raw");
+        "Rectified image mode is unavailable for fisheye cameras; use --image-mode raw");
+  physical_model_is_mono_ = calibration.monocular;
   body_from_camera_ = calibration.body_from_left;
-  physical_model_ = std::make_shared<StereoModelContext>(
-      a, b, calibration.body_from_left, calibration.body_from_right);
+  physical_model_ = calibration.monocular
+      ? std::make_shared<StereoModelContext>(a, body_from_camera_)
+      : std::make_shared<StereoModelContext>(a, b, body_from_camera_,
+                                             calibration.body_from_right);
+  if (calibration.monocular && image_mode_ == StereoImageMode::kRectified) {
+    camera_ = physical_model_->nominalCamera();
+    rectification_.setIdentity();
+    const cv::Size size(a.width, a.height);
+    const auto matrix = camera_.Matrix();
+    cv::initUndistortRectifyMap(matrix, cv::Mat(a.distortion), cv::Mat(),
+                                matrix, size, CV_32FC1, left_x_, left_y_);
+    auto pinhole = a;
+    pinhole.projection = CameraProjection::kPinhole;
+    pinhole.distortion.clear();
+    rectified_model_ =
+        std::make_shared<StereoModelContext>(pinhole, body_from_camera_);
+    const auto image_geometry = [&](int camera) {
+      ImageGeometrySpec spec;
+      spec.camera_id = camera + 2;
+      spec.source_camera_id = camera;
+      spec.domain = MeasurementDomain::kRectifiedPixel;
+      spec.source_model = MakeCameraModel(a);
+      spec.working_model = MakeCameraModel(pinhole);
+      spec.calibration_version = physical_model_->fingerprint();
+      spec.working_calibration_version = rectified_model_->fingerprint();
+      spec.processing_version = "opencv-" CV_VERSION ";mono-undistort";
+      return std::make_shared<const ImageGeometry>(std::move(spec));
+    };
+    left_geometry_ = image_geometry(0);
+    right_geometry_ = image_geometry(1);
+    return;
+  }
   if (image_mode_ == StereoImageMode::kRawModel) {
     camera_ = physical_model_->nominalCamera();
     rectification_ = Matrix3::Identity();
@@ -313,11 +369,12 @@ StereoImages StereoSequence::Read(int index) const {
   auto input = loader_(index);
   const cv::Size size(physical_model_->width(), physical_model_->height());
   input.left = NormalizeSensorImage(input.left, size);
-  input.right = NormalizeSensorImage(input.right, size);
+  if (!monocular()) input.right = NormalizeSensorImage(input.right, size);
   if (image_mode_ == StereoImageMode::kRawModel) return input;
   StereoImages result;
   cv::remap(input.left, result.left, left_x_, left_y_, cv::INTER_LINEAR);
-  cv::remap(input.right, result.right, right_x_, right_y_, cv::INTER_LINEAR);
+  if (!monocular())
+    cv::remap(input.right, result.right, right_x_, right_y_, cv::INTER_LINEAR);
   result.left_exposure_seconds = input.left_exposure_seconds;
   result.right_exposure_seconds = input.right_exposure_seconds;
   return result;

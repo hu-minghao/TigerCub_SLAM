@@ -43,11 +43,14 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       c.async_session ? c.async_session->applied_corrections() : 0;
   const AsyncLoopStatistics async_stats =
       c.async_session ? c.async_session->Statistics() : AsyncLoopStatistics{};
-  summary << "{\"image_processing\":\"" << (raw ? "raw" : "rectified")
+  summary << "{\"mode\":\"" << (config.monocular ? "monocular" : "stereo")
+          << "\",\"metric_scale\":" << (config.monocular ? "false" : "true")
+          << ",\"image_processing\":\"" << (raw ? "raw" : "rectified")
           << "\",\"pose_frame\":\"physical_cam0\",\"state_pose_frame\":\""
           << (raw ? "physical_cam0" : "rectified_cam0")
           << "\",\"factor_kind\":\""
-          << (raw ? "model_pixel" : "rectified_stereo")
+          << (config.monocular ? "monocular_left"
+                               : (raw ? "model_pixel" : "rectified_stereo"))
           << "\",\"noise_version\":\"" << noise.version() << "\""
           << ",\"session_id\":" << c.session;
   summary << ",\"pixel_noise\":{\"domain\":\"" << noise.domain()

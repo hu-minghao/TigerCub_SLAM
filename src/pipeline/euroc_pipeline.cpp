@@ -11,6 +11,7 @@
 #include "tiger_vslam/bundle_worker.h"
 #include "tiger_vslam/cross_keyframe_landmarks.h"
 #include "tiger_vslam/euroc_keyframe_mapping.h"
+#include "tiger_vslam/mono_initializer.h"
 #include "tiger_vslam/euroc_long_term_pipeline.h"
 #include "tiger_vslam/euroc_pipeline_finish.h"
 #include "tiger_vslam/euroc_pipeline_updates.h"
@@ -174,9 +175,12 @@ static void ProcessStereo(const StereoSequence& reader,
   });
   const int feature_target = std::min(EffectiveFeatureTarget(config),
                                       config.tracking_budget.max_observations);
-  KeyframePolicy keyframe_policy(
-      reader.camera(), raw_context,
-      config.realtime_priority.value_or(false) ? feature_target : 1200);
+  const int policy_target =
+      config.monocular
+          ? feature_target
+          : (config.realtime_priority.value_or(false) ? feature_target : 1200);
+  KeyframePolicy keyframe_policy(reader.camera(), raw_context, policy_target,
+                                 config.monocular);
   std::unique_ptr<CrossKeyframeTracker> cross_keyframe;
   if (config.cross_keyframe_landmarks.value_or(false) ||
       config.cross_keyframe_association)
@@ -269,8 +273,123 @@ static void ProcessStereo(const StereoSequence& reader,
                   keyframes_copy, {});
     }
   }
-  const int first_frame =
-      static_cast<int>(read_map(ReadMapMessage{}).frame_count);
+  if (config.monocular && config.map_input.empty()) {
+    const auto first = reader.Read(0);
+    const auto calibration = reader.model()->rig().left().calibration();
+    MonoInitializerConfig init_config;
+    MonoInitialization init;
+    int init_frame = -1;
+    size_t verified_tracks = 0;
+    const auto find_initial_pair = [&](int verification_span,
+                                       size_t minimum_verified) {
+      for (int k = 1; k < count && k < 200; ++k) {
+        if (hooks.cancel_checkpoint) hooks.cancel_checkpoint();
+        auto candidate = reader.Read(k);
+        init = InitializeMonocular(first.left, candidate.left, calibration,
+                                   init_config);
+        if (init.success) {
+          std::vector<Landmark> seed_map;
+          StereoFrame verified;
+          verified.pose = {init.rotation, init.translation};
+          for (size_t i = 0; i < init.points3d.size(); ++i) {
+            seed_map.push_back({init.points3d[i]});
+            verified.observations.push_back(
+                {static_cast<int>(i), init.points1[i]});
+          }
+          auto last_image = candidate;
+          const size_t minimum_support =
+              std::max(minimum_verified, seed_map.size() / 2);
+          bool supported = k + verification_span < count;
+          for (int check = k + 1; supported && check <= k + verification_span;
+               ++check) {
+            if (hooks.cancel_checkpoint) hooks.cancel_checkpoint();
+            auto next = reader.Read(check);
+            verified.id = check;
+            verified.timestamp = reader.timestamps()[check];
+            const double gain = raw && last_image.left_exposure_seconds > 0 &&
+                                       next.left_exposure_seconds > 0
+                ? last_image.left_exposure_seconds / next.left_exposure_seconds
+                : 1.;
+            verified.observations = frontend.Track(
+                last_image.left, next.left, verified.observations, gain);
+            publisher.Stamp(verified, next.left_exposure_seconds);
+            supported = verified.observations.size() >= minimum_support &&
+                        optimizer.Track(verified, seed_map) &&
+                        verified.observations.size() >= minimum_support;
+            last_image = std::move(next);
+          }
+          if (!supported) continue;
+          verified_tracks = verified.observations.size();
+          init_frame = k;
+          previous = std::move(candidate);
+          break;
+        }
+      }
+    };
+    find_initial_pair(6, 24);
+    if (init_frame < 0) {
+      // Forward motion may yield small angular parallax even in a trackable
+      // scene. Require more geometrically verified points in this case.
+      init_config.min_parallax_deg = 1.25;
+      init_config.min_triangulated = 65;
+      init_config.calibrated_essential = true;
+      find_initial_pair(4, 30);
+    }
+    if (init_frame < 0)
+      throw std::runtime_error(
+          "Monocular initialization found no pair with sustained tracking support");
+    // Keep input frame IDs without publishing poses for unused images.
+    std::vector<StereoFrame> frames(init_frame + 1);
+    for (int i = 0; i <= init_frame; ++i) {
+      auto& frame = frames[i];
+      frame.id = i;
+      frame.timestamp = reader.timestamps()[i];
+      frame.anchor = 0;
+      frame.status = "placeholder";
+    }
+    auto& anchor = frames.front();
+    auto& current = frames.back();
+    anchor.keyframe = current.keyframe = true;
+    anchor.status = current.status = "mono_initialized";
+    current.anchor = init_frame;
+    current.pose = {init.rotation, init.translation};
+    std::vector<Landmark> points;
+    points.reserve(init.points3d.size());
+    for (size_t i = 0; i < init.points3d.size(); ++i) {
+      points.push_back({init.points3d[i]});
+      Observation observation;
+      observation.point = static_cast<int>(i);
+      observation.pixel = init.points0[i];
+      anchor.observations.push_back(observation);
+      observation.pixel = init.points1[i];
+      current.observations.push_back(observation);
+    }
+    mapping_worker.Run([&](LocalMappingBackend& backend) {
+      backend.Import(std::move(frames), std::move(points), {0, init_frame});
+      const auto map = backend.Read();
+      tracker.RememberRelocalizer(first, map.frames.front(), telemetry);
+      tracker.RememberRelocalizer(previous, map.frames.back(), telemetry);
+      tracker.RememberTrackingCaches(previous, map.frames.back(), telemetry);
+      if (auto* loop = mapping_worker.async_session()) {
+        const auto source = backend.CurrentToken();
+        loop->EnqueueKeyframe(map.frames.front(), nullptr, first, source);
+        loop->EnqueueKeyframe(map.frames.back(), &map.frames.front(), previous,
+                              source);
+      }
+    });
+    std::ofstream initialization(output / "monocular_initialization.json");
+    initialization << "{\"anchor_frame\":0,\"second_frame\":" << init_frame
+                   << ",\"model\":\"" << init.model << "\""
+                   << ",\"parallax_deg\":" << init.parallax_deg
+                   << ",\"triangulated\":" << init.triangulated
+                   << ",\"verified_tracks\":" << verified_tracks << "}\n";
+    initialization.close();
+    if (!initialization)
+      throw std::runtime_error("Cannot write monocular initialization report");
+    std::cout << "[mono] initialized at frame " << init_frame
+              << " points=" << init.triangulated << "\n";
+  }
+  const int first_frame = static_cast<int>(read_map(ReadMapMessage{}).frame_count);
   const size_t capacity =
       std::max(size_t{1},
                std::min(StereoImagePrefetcher::CapacityForDimensions(
@@ -292,6 +411,8 @@ static void ProcessStereo(const StereoSequence& reader,
     if (!waits) throw std::runtime_error("Cannot write frontend wait profile");
     waits << "frame,boundary_ms,snapshot_ms,commit_ms,history_ms\n";
   }
+  std::shared_ptr<const DisplayMapSample> display_map;
+  std::shared_ptr<const StereoFrame> previous_display_frame;
   for (int id = first_frame; id < count; ++id) {
     const auto capture_map = [&] {
       if (!hooks.map_ready) return;
@@ -349,8 +470,10 @@ static void ProcessStereo(const StereoSequence& reader,
     callbacks.prepare = stamp;
     const bool publish_map =
         hooks.frame &&
-        (!hooks.frame_snapshot_requested || hooks.frame_snapshot_requested(id));
-    callbacks.capture_candidates = publish_map || bool(hooks.frame_images);
+        (id + 1 == count || !hooks.frame_snapshot_requested ||
+         hooks.frame_snapshot_requested(id));
+    callbacks.capture_candidates =
+        publish_map || hooks.frame_images || hooks.display_frame;
     callbacks.deadline = MakeFrontendDeadline(
         frame_started, config.tracking_budget.soft_time_ms);
     BundleSubmitMetrics snapshot_feedback;
@@ -438,21 +561,30 @@ static void ProcessStereo(const StereoSequence& reader,
     }
     local_map_observations += tracked.local_map_observations;
     auto diagnostics = std::move(tracked.diagnostics);
-    FrameCommitDecision decision;
+    auto decision = PrepareFrameCommit(
+        *snapshot, snapshot_value->last_keyframe, snapshot_value->resources,
+        keyframe_policy, frontend, images, tracked.tracking, config,
+        callbacks.deadline);
     BundleSubmitMetrics commit_feedback;
     CommitFrameMessage message;
-    message.prepare = [&](CommitFrameMessage& request) {
-      decision = PrepareFrameCommit(*snapshot, snapshot_value->last_keyframe,
-                                    snapshot_value->resources, keyframe_policy,
-                                    frontend, stereo_flow, tracked.tracking,
-                                    config, telemetry, callbacks.deadline);
-      request.keyframe = std::move(decision.keyframe);
-      request.ordinary = std::move(decision.ordinary);
-      request.source = decision.source;
-      request.fallback_eligible = decision.fallback_eligible;
-    };
+    message.keyframe = std::move(decision.keyframe);
+    message.ordinary = std::move(decision.ordinary);
+    message.source = decision.source;
+    message.fallback_eligible = decision.fallback_eligible;
+    if (decision.stereo_seed_request) {
+      message.prepare_keyframe = [&](KeyframeProposal& proposal) {
+        const bool keep = PrepareStereoKeyframeSeeds(
+            proposal, *decision.stereo_seed_request, keyframe_policy, frontend,
+            stereo_flow, telemetry);
+        decision.demand = proposal.demand;
+        return keep;
+      };
+    }
     message.capture_points =
         bool(support_log) || tracked.tracking.frame.id == 0;
+    message.capture_display_map = hooks.display_frame &&
+        (id == first_frame || id + 1 == count || !hooks.display_map_requested ||
+         hooks.display_map_requested(id));
     message.after_admission = [&] {
       if (hooks.cancel_checkpoint) hooks.cancel_checkpoint();
     };
@@ -535,12 +667,12 @@ static void ProcessStereo(const StereoSequence& reader,
       ReadMapMessage summary_request;
       summary_request.frames = true;
       summary_request.points = summary_request.keyframes = publish_map;
-      summary_request.landmark_display = bool(hooks.landmark_display);
+      summary_request.landmark_display = publish_map && bool(hooks.landmark_display);
       auto summary = read_map(std::move(summary_request));
       frames_copy = std::move(summary.frames);
       points_copy = std::move(summary.points);
       keyframes = std::move(summary.keyframes);
-      if (hooks.landmark_display)
+      if (publish_map && hooks.landmark_display)
         hooks.landmark_display(std::move(summary.landmark_display));
       history_wait_ms = elapsed_ms(history_started);
     }
@@ -556,7 +688,7 @@ static void ProcessStereo(const StereoSequence& reader,
           std::chrono::duration<double, std::milli>(
               std::chrono::steady_clock::now() - frame_started)
               .count();
-      if (publish_map || hooks.frame_summary || hooks.frame_images) {
+      if (publish_map || hooks.frame_summary || hooks.frame_images || hooks.display_frame) {
         diagnostics.backend =
             RuntimeBackendDiagnostics{snapshot_wait_ms, commit_wait_ms,
                                       snapshot_value->resources.optimization};
@@ -566,6 +698,17 @@ static void ProcessStereo(const StereoSequence& reader,
           hooks.frame_images(images, result.committed, diagnostics);
         if (publish_map)
           hooks.frame(images, frames_copy, points_copy, keyframes, diagnostics);
+        if (hooks.display_frame) {
+          if (result.display_map) display_map = std::move(result.display_map);
+          result.committed.pose = result.published_row.pose;
+          auto display_frame = std::make_shared<const StereoFrame>(
+              std::move(result.committed));
+          hooks.display_frame({images, display_frame,
+                               std::move(previous_display_frame),
+                               std::move(diagnostics), display_map,
+                               result.keyframe_count, result.point_count});
+          previous_display_frame = std::move(display_frame);
+        }
       }
     });
     cycle_stats += tracked.cycle_statistics;
@@ -646,7 +789,7 @@ void ProcessEuroc(const std::filesystem::path& dataset,
                   const std::filesystem::path& output,
                   const StereoConfig& requested, const PipelineHooks& hooks) {
   const auto config = ValidateStereoPipelineConfig(requested);
-  const StereoSequence sequence(dataset, config.image_mode);
+  const StereoSequence sequence(dataset, config.image_mode, config.monocular);
   ProcessStereo(sequence, dataset, output, config, hooks);
 }
 
@@ -655,6 +798,9 @@ void RunStereo(const StereoSequence& sequence,
                const StereoConfig& requested, const PipelineHooks& hooks) {
   auto config = requested;
   config.image_mode = sequence.imageMode();
+  if (config.monocular && !sequence.monocular())
+    throw std::invalid_argument("A monocular run requires a monocular sequence");
+  config.monocular = sequence.monocular();
   if (config.inertial_adjustment || config.inertial_initialization ||
       config.inertial_stationary)
     throw std::invalid_argument("Inertial input requires the EuRoC adapter");

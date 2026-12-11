@@ -10,20 +10,20 @@
   <img src="https://img.shields.io/badge/build-CMake-064F8C.svg" alt="CMake">
 </p>
 
-TigerCub SLAM 是一个基于传统多视图几何方法构建的双目视觉 SLAM 系统，采用异步前后端架构：
+TigerCub SLAM 是一个基于传统多视图几何的视觉 SLAM 框架，支持矫正针孔和原始鱼眼相机的单目、双目建图，采用异步前后端架构：
 
-- **前端**使用光流进行特征点追踪，支持矫正针孔双目与原始鱼眼双目两套成像模型。
+- **前端**使用光流进行特征点追踪，并用图像观测估计相机位姿。
 - **后端**异步执行局部 BA 与回环检测；序列结束后补检回环，只有在新增约束通过几何验证时才尝试联合优化关键帧位姿与地图点。
 
 程序提供 Qt 桌面界面、无界面批处理、旧版仿真入口和可选 ROS1 定位入口。
 
-本仓库面向希望学习、评估或集成双目 VSLAM 的开发者。提交反馈或改进前可查看[贡献指南](CONTRIBUTING.md)。
+本仓库面向希望学习、评估或集成视觉 SLAM 的开发者。提交反馈或改进前可查看[贡献指南](CONTRIBUTING.md)。
 
 ## 快速开始
 
 观看 [TigerCub SLAM 项目解说视频（哔哩哔哩）](https://www.bilibili.com/video/BV1MXkYzNEXS/?vd_source=2fef83441356049d855bb45b76cbf3a4)。
 
-克隆后从仓库根目录执行以下命令。示例使用 Ubuntu 22.04（x86-64）和本地生成的双目序列。
+克隆后从仓库根目录执行以下命令。示例使用 Ubuntu 22.04（x86-64）和仓库随附的 EuRoC 双目短序列。
 
 ### 1. 安装依赖并编译
 
@@ -85,25 +85,7 @@ cmake --build build-headless --target tiger_vslam -j2
 
 ### 3. 运行完整真实数据
 
-按[数据准备说明](data/README.md#euroc-mh_01_easy)下载并解压完整的 EuRoC MH_01_easy。
-
-**桌面实时。** 用桌面构建观看整段序列：
-
-```bash
-MH01="$PWD/results/datasets/MH_01_easy/mav0"
-./build/extras/tiger_vslam \
-  --euroc-dir "$MH01" --output results/mh01 \
-  --image-mode rectified --stereo-cycle --gui
-```
-
-**无界面批处理。** 用 `build-headless` 处理，显示终端进度与位姿，并在 `results/mh01_smoke/trajectory.tum` 保存轨迹。去掉 `--max-frames 120` 可运行全序列。
-
-```bash
-MH01="$PWD/results/datasets/MH_01_easy/mav0"
-./build-headless/extras/tiger_vslam \
-  --euroc-dir "$MH01" --output results/mh01_smoke \
-  --image-mode rectified --stereo-cycle --max-frames 120 --no-gui
-```
+按[数据准备说明](data/README.md)下载并解压完整序列，再到[数据集与 GUI](#数据集与-gui)选择 EuRoC MH_01_easy、KITTI 00 或 TUM VI corridor4 的单目或双目命令。单目初始化需要相机运动产生足够视差，建议使用完整序列。
 
 ## 运行演示
 
@@ -132,40 +114,121 @@ MH01="$PWD/results/datasets/MH_01_easy/mav0"
 
 ## 数据集与 GUI
 
-以下命令从本工程根目录运行。EuRoC 直接读取外部 `mav0`。KITTI 00 和 corridor4 使用工程内的适配元数据，图像目录需自行准备并通过链接接入。更换数据位置时，按[数据与词典说明](data/README.md)更新路径或链接。
+以下命令从本工程根目录运行。EuRoC 直接读取解压后的 `mav0`。KITTI 00 和 TUM VI corridor4 使用仓库内的适配元数据，需先按[数据准备说明](data/README.md)接入图像目录。
 
-Qt 界面使用[桌面构建](#桌面构建)，需要 Qt 5.12+ Widgets 和带 FreeType 的 OpenCV。
+`--monocular` 只读取 `cam0` 的图像与标定，双目命令同时读取 `cam0` 和 `cam1`。算法结果写入各命令的 `--output` 目录，轨迹文件为 `trajectory.tum` 和 `trajectory.csv`。示例使用同一个[桌面构建](#桌面构建)运行两种界面模式。使用[无界面构建](#无界面构建)时，把无界面命令中的 `./build/extras/tiger_vslam` 改成 `./build-headless/extras/tiger_vslam`。
 
 旧版仿真可通过 `-DVSLAM_ENABLE_LEGACY=ON` 构建，需要另装 Pangolin 和 OpenGL。任何自定义依赖前缀都可以通过 `CMAKE_PREFIX_PATH` 传给 CMake。常规双目建图需要 FBoW 0.0.1，且该包须导出 `fbow::fbow` 目标。安装脚本固定使用 [OpenVSLAM-Community/FBoW](https://github.com/OpenVSLAM-Community/FBoW)。
 
 ### EuRoC MH_01 · 矫正针孔
 
+按实际解压位置设置 `MH01`。下面使用[数据准备说明](data/README.md#euroc-mh_01_easy)中的示例目录。
+
 ```bash
-MH01=/path/to/MH_01_easy/mav0
+MH01="$PWD/results/datasets/MH_01_easy/mav0"
+```
+
+**无界面批处理**
+
+```bash
+# 单目
 ./build/extras/tiger_vslam \
-  --euroc-dir "$MH01" --output results/mh01 \
-  --image-mode rectified --stereo-cycle --gui
+  --euroc-dir "$MH01" --monocular --image-mode rectified \
+  --output results/mh01_mono --no-gui
+
+# 双目
+./build/extras/tiger_vslam \
+  --euroc-dir "$MH01" --image-mode rectified --stereo-cycle \
+  --output results/mh01_stereo --no-gui
+```
+
+**Qt 实时可视化**
+
+```bash
+# 单目
+./build/extras/tiger_vslam \
+  --euroc-dir "$MH01" --monocular --image-mode rectified \
+  --output results/mh01_mono_gui --gui --autoplay
+
+# 双目
+./build/extras/tiger_vslam \
+  --euroc-dir "$MH01" --image-mode rectified --stereo-cycle \
+  --output results/mh01_stereo_gui --gui --autoplay
 ```
 
 ### KITTI 00 · 矫正针孔
 
-```bash
-./build/extras/tiger_vslam \
-  --euroc-dir data/adapters/kitti00/mav0 --output results/kitti00 \
-  --image-mode rectified --stereo-cycle --gui
-```
-
-### TUM VI corridor4 · 原始双目鱼眼
+**无界面批处理**
 
 ```bash
+# 单目
 ./build/extras/tiger_vslam \
-  --euroc-dir data/adapters/tumvi_corridor4/mav0 --output results/corridor4 \
-  --image-mode raw --anchor-tracking --stereo-cycle --gui
+  --euroc-dir data/adapters/kitti00/mav0 --monocular --image-mode rectified \
+  --output results/kitti00_mono --no-gui
+
+# 双目
+./build/extras/tiger_vslam \
+  --euroc-dir data/adapters/kitti00/mav0 --image-mode rectified --stereo-cycle \
+  --output results/kitti00_stereo --no-gui
 ```
 
-GUI 默认暂停。点击「运行」或按空格开始，空格也可暂停和继续。添加 `--autoplay` 可在窗口打开时自动播放。三维面板左侧的「参考」开关控制真值轨迹显示，右上角「适配视图」会退出跟随模式并适配整段轨迹。右栏显示位姿质量、局部 BA 负载、前端等待和收尾回环优化前后的精度变化。真值只用于可视化和评估。
+**Qt 实时可视化**
 
-将 `--gui` 改为 `--no-gui` 可直接运行。追加 `--max-frames 120` 可做短序列检查，追加 `--profile-frontend` 可记录分阶段耗时。常规双目建图启动时按 `--loop-vocabulary FILE`、环境变量 `VSLAM_LOOP_VOCABULARY`、相对路径 `data/vocabulary/orb_vocab.fbow` 的顺序查找词典。从其他工作目录启动时，可显式传入词典的绝对路径。
+```bash
+# 单目
+./build/extras/tiger_vslam \
+  --euroc-dir data/adapters/kitti00/mav0 --monocular --image-mode rectified \
+  --output results/kitti00_mono_gui --gui --autoplay
+
+# 双目
+./build/extras/tiger_vslam \
+  --euroc-dir data/adapters/kitti00/mav0 --image-mode rectified --stereo-cycle \
+  --output results/kitti00_stereo_gui --gui --autoplay
+```
+
+### TUM VI corridor4 · 原始鱼眼
+
+`--image-mode raw` 使用原始鱼眼图像。标定中的 `distortion_model: equidistant` 和四个畸变系数用于 KB4 投影与反投影。
+
+**无界面批处理**
+
+```bash
+# 单目
+./build/extras/tiger_vslam \
+  --euroc-dir data/adapters/tumvi_corridor4/mav0 --monocular --image-mode raw \
+  --output results/corridor4_mono --no-gui
+
+# 双目
+./build/extras/tiger_vslam \
+  --euroc-dir data/adapters/tumvi_corridor4/mav0 --image-mode raw \
+  --anchor-tracking --stereo-cycle --output results/corridor4_stereo --no-gui
+```
+
+**Qt 实时可视化**
+
+```bash
+# 单目
+./build/extras/tiger_vslam \
+  --euroc-dir data/adapters/tumvi_corridor4/mav0 --monocular --image-mode raw \
+  --output results/corridor4_mono_gui --gui --autoplay
+
+# 双目
+./build/extras/tiger_vslam \
+  --euroc-dir data/adapters/tumvi_corridor4/mav0 --image-mode raw \
+  --anchor-tracking --stereo-cycle --output results/corridor4_stereo_gui --gui --autoplay
+```
+
+### 播放与评估
+
+桌面命令使用 `--autoplay` 打开窗口后自动播放。按空格可暂停和继续。去掉 `--autoplay` 可在窗口打开后手动开始。三维面板的「参考」开关控制真值轨迹显示，右上角「适配视图」会退出跟随模式并适配整段轨迹。右栏显示位姿质量、局部 BA 负载、前端等待和收尾回环优化前后的精度变化。真值只用于可视化和评估。
+
+双目可加 `--max-frames 120` 检查安装和数据路径。单目短测建议从 `--max-frames 600` 开始，以给初始化留出足够视差。追加 `--profile-frontend` 可记录分阶段耗时。常规双目建图启动时按 `--loop-vocabulary FILE`、环境变量 `VSLAM_LOOP_VOCABULARY`、相对路径 `data/vocabulary/orb_vocab.fbow` 的顺序查找词典。从其他工作目录启动时，可显式传入词典的绝对路径。
+
+单目轨迹使用相对尺度，初始化前没有位姿的帧不会写入轨迹。单目默认启用在线 Sim3 回环，`global_loop_events.csv` 记录候选拒绝原因、接受的尺度和在线写回帧号。下面以 EuRoC 单目为例做 Sim3 对齐评估。若运行时限制了帧数，评估也加上相同的 `--max-frames`。详见[单目与双目共用架构评估](docs/design/monocular-adaptation.md)。
+
+```bash
+python3 scripts/evaluate_euroc.py "$MH01" results/mh01_mono/trajectory.csv --mono
+```
 
 ## 运行自己的双目数据
 

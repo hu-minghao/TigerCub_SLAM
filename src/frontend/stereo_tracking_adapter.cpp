@@ -56,9 +56,10 @@ bool StereoOptimizer::TrackUsingPointLookup(
   const bool tracked = (refine_tracked_pose &&
                         TryRefineTrackedPose(staged, points, diagnostics)) ||
                        Track(staged, points, diagnostics);
+  if (!tracked) return false;
   for (auto& observation : staged.observations)
     observation.point = point_ids[observation.point];
   frame = std::move(staged);
-  return tracked;
+  return true;
 }
 }  // namespace keyframe

@@ -1,6 +1,7 @@
 #include "tiger_vslam/euroc_keyframe_mapping.h"
 
 #include <algorithm>
+#include <opencv2/imgproc.hpp>
 #include <stdexcept>
 
 #include "tiger_vslam/stereo_pipeline_config.h"
@@ -10,11 +11,9 @@ FrameCommitDecision PrepareFrameCommit(
     const LocalMapSnapshot& snapshot,
     const std::optional<StereoFrame>& last_keyframe,
     const BackendResources& resources, const KeyframePolicy& policy,
-    StereoFrontend& frontend, StereoLkPyramids& stereo_flow,
+    const StereoFrontend& frontend, const StereoImages& images,
     const TrackingResult& tracked, const StereoConfig& config,
-    FrontendTelemetry& telemetry,
     std::optional<std::chrono::steady_clock::time_point> deadline) {
-  const auto& images = stereo_flow.images();
   FrameCommitDecision decision;
   decision.source = tracked.source_token.value_or(snapshot.token());
   const StereoFrame* last = last_keyframe ? &*last_keyframe : nullptr;
@@ -24,12 +23,11 @@ FrameCommitDecision PrepareFrameCommit(
       policy.Evaluate(tracked, last, config.keyframe_gap, {}, false, resources);
   const int feature_target = std::min(EffectiveFeatureTarget(config),
                                       config.tracking_budget.max_observations);
-  std::vector<StereoSeed> seeds;
   const bool probe =
       !(config.tracking_budget.soft_time_ms > 0 && deadline &&
         std::chrono::steady_clock::now() >= *deadline) &&
       policy.NeedsNearProbe(tracked, last, decision.demand, feature_target);
-  if (decision.demand.requested || probe) {
+  if (!config.monocular && (decision.demand.requested || probe)) {
     // Seed the relocalizer more densely once, then use the realtime target for
     // subsequent frames. A large jump can occur before the second keyframe.
     const int seed_target =
@@ -38,27 +36,40 @@ FrameCommitDecision PrepareFrameCommit(
             ? std::min(config.tracking_budget.max_observations,
                        std::max(400, feature_target))
             : feature_target;
-    seeds = telemetry.Measure(FrontendStage::kKeyframeMapping, [&] {
-      return frontend.PrepareSeeds(stereo_flow, tracked.frame, seed_target);
-    });
-    if (probe) policy.AddNearSupply(decision.demand, seeds);
+    decision.stereo_seed_request = StereoKeyframeSeedRequest{seed_target, probe};
   }
   decision.fallback_eligible = last && tracked.frame.id > 0 &&
                                tracked.pose_valid &&
                                tracked.state != TrackingState::kInitializing &&
                                tracked.frame.observations.size() >= 15;
-  if (decision.demand.requested) {
-    decision.keyframe = KeyframeProposal{
+  if (decision.demand.requested || probe) {
+    KeyframeProposal proposal{
         tracked.frame,
-        std::move(seeds),
+        {},
         decision.source,
         decision.demand,
         {images.left_exposure_seconds, images.right_exposure_seconds}};
+    if (config.monocular) proposal.candidates = frontend.monoCandidates();
+    decision.keyframe = std::move(proposal);
   }
   // A requested promotion can still fail after stereo seed validation.
   if (!decision.demand.requested || decision.fallback_eligible)
     decision.ordinary = tracked.frame;
   return decision;
+}
+
+bool PrepareStereoKeyframeSeeds(KeyframeProposal& proposal,
+                                const StereoKeyframeSeedRequest& request,
+                                const KeyframePolicy& policy,
+                                const StereoFrontend& frontend,
+                                StereoLkPyramids& stereo_flow,
+                                FrontendTelemetry& telemetry) {
+  proposal.seeds = telemetry.Measure(FrontendStage::kKeyframeMapping, [&] {
+    return frontend.PrepareSeeds(stereo_flow, proposal.frame, request.target);
+  });
+  if (request.require_near_supply)
+    policy.AddNearSupply(proposal.demand, proposal.seeds);
+  return proposal.demand.requested;
 }
 TrackingResult CommitTrackedFrame(
     LocalMappingBackend& backend, KeyframeEventStream& events,
@@ -113,6 +124,7 @@ TrackingResult CommitTrackedFrame(
         policy.NeedsNearProbe(tracked, last, demand, feature_target);
     if (demand.requested || probe) {
       seeds = telemetry.Measure(FrontendStage::kKeyframeMapping, [&] {
+        if (config.monocular) return std::vector<StereoSeed>{};
         return frontend.PrepareSeeds(images, tracked.frame, feature_target);
       });
       if (probe) policy.AddNearSupply(demand, seeds);
@@ -124,6 +136,7 @@ TrackingResult CommitTrackedFrame(
           source,
           demand,
           {images.left_exposure_seconds, images.right_exposure_seconds}};
+      if (config.monocular) proposal.candidates = frontend.monoCandidates();
       const auto admission =
           backend.Admit(std::move(proposal), allow_ancestor_source);
       events.Flush();
