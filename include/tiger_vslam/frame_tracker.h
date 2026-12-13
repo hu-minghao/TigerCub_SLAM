@@ -55,8 +55,8 @@ class FrameTracker {
                               FrontendTelemetry& telemetry);
   void RememberRelocalizer(const StereoImages& images, const StereoFrame& frame,
                            FrontendTelemetry& telemetry);
-  void RememberMonoAnchors(const cv::Mat& image, const StereoFrame& frame);
-  void MonoLocalMapSearch(StereoFrame& frame,
+  void RememberMapPatches(const cv::Mat& image, const StereoFrame& frame);
+  void RecoverMapObservations(StereoFrame& frame,
                           const LocalMapSnapshot& snapshot,
                           const cv::Mat& image) const;
   int RefineReplayMap(const StereoImages& images, StereoFrame& frame,
@@ -74,11 +74,12 @@ class FrameTracker {
   AnchorPatchTracker anchors_;
   RecentMapTracker local_map_;
   Relocalizer relocalizer_;
-  struct MonoAnchor {
+  TemporalOrbAppearance temporal_appearance_;
+  struct MapPatch {
     cv::Point2f pixel;
     cv::Mat patch;
   };
-  std::unordered_map<int, MonoAnchor> mono_anchors_;
+  std::unordered_map<int, MapPatch> map_patches_;
 };
 }  // namespace keyframe
 #endif

@@ -140,6 +140,41 @@ bool RefineTrackingPose(
   return true;
 }
 
+bool RecoverTrackingPose(
+    const StereoFactorFactory& factory, const StereoFrame& frame,
+    const CameraPose* pnp, const std::vector<Landmark>& points,
+    const TrackingBudget& budget,
+    const std::function<bool(const CameraPose&, const Observation&)>& inlier,
+    CameraPose& pose, std::vector<Observation>& inliers) {
+  if (!factory.geometry()) return false;
+  const int stereo_dimension = factory.kind() == StereoFactorKind::kModelPixel
+                                   ? 4 : 3;
+  for (const auto* seed : {&frame.pose, pnp}) {
+    if (!seed || !IsRigidPose(*seed)) continue;
+    auto refined = *seed;
+    const Variables variables(refined);
+    std::vector<Observation> cohort;
+    for (const auto& obs : frame.observations) {
+      if (obs.point < 0) continue;
+      const int dimension = obs.right < 0 ? 2 : stereo_dimension;
+      const double gate = 4 * factory.noise()->ChiSquareThreshold(dimension);
+      double squared;
+      if (factory.TrackingResidualSquared(refined, variables, obs,
+                                          points[obs.point].position, squared) &&
+          squared < gate)
+        cohort.push_back(obs);
+    }
+    if (cohort.size() < 15 ||
+        !RefineTrackingPose(factory, refined, cohort, frame.observations, points,
+                            budget, inlier))
+      continue;
+    pose = refined;
+    inliers = std::move(cohort);
+    return true;
+  }
+  return false;
+}
+
 bool StereoOptimizer::TryRefineTrackedPose(StereoFrame& frame,
                                            const std::vector<Landmark>& points,
                                            PoseDiagnostics* diagnostics) const {
@@ -224,38 +259,41 @@ bool StereoOptimizer::Track(StereoFrame& frame,
       object, pixels, camera_.Matrix(), cv::Mat(), vector, translation, false,
       200, 1.5, .999, inliers, cv::SOLVEPNP_EPNP);
   if (diagnostics) diagnostics->ransac_inliers = inliers.rows;
-  if (!solved || inliers.rows < 15) return false;
-  auto pose = PnPPose(vector, translation);
+  const auto ransac_pose = solved ? PnPPose(vector, translation) : original_pose;
+  auto pose = ransac_pose;
   std::vector<Observation> accepted;
-  for (int row = 0; row < inliers.rows; ++row)
-    accepted.push_back(
-        frame.observations[mapped_indices[inliers.at<int>(row)]]);
-  if (!HasPnPSupport(camera_, pose, accepted, points)) {
-    if (HasPriorSupport(*factory_, original_pose, accepted, points)) {
-      pose = original_pose;
-    } else {
-      // One independent fit on the identical reported consensus is the only
-      // fallback when the caller's input pose is unusable or unsupported.
-      object.clear();
-      pixels.clear();
-      for (const auto& observation : accepted) {
-        const auto& point = points.at(observation.point).position;
-        object.emplace_back(point.x(), point.y(), point.z());
-        pixels.emplace_back(observation.pixel.x, observation.pixel.y);
-      }
-      if (!cv::solvePnP(object, pixels, camera_.Matrix(), cv::Mat(), vector,
-                        translation, false, cv::SOLVEPNP_ITERATIVE))
-        return false;
-      pose = PnPPose(vector, translation);
-      if (!HasPnPSupport(camera_, pose, accepted, points)) return false;
-    }
-  }
   const auto inlier = [&](const CameraPose& candidate, const Observation& obs) {
     return obs.point >= 0 && factory_->InlierForValidatedMeasurement(
                                  candidate, obs, points[obs.point], 2.5);
   };
-  if (!RefineTrackingPose(*factory_, pose, accepted, frame.observations, points,
-                          budget_, inlier))
+  const auto try_consensus = [&] {
+    if (!solved || inliers.rows < 15) return false;
+    for (int row = 0; row < inliers.rows; ++row)
+      accepted.push_back(frame.observations[mapped_indices[inliers.at<int>(row)]]);
+    if (!HasPnPSupport(camera_, pose, accepted, points)) {
+      if (HasPriorSupport(*factory_, original_pose, accepted, points)) {
+        pose = original_pose;
+      } else {
+        object.clear();
+        pixels.clear();
+        for (const auto& observation : accepted) {
+          const auto& point = points.at(observation.point).position;
+          object.emplace_back(point.x(), point.y(), point.z());
+          pixels.emplace_back(observation.pixel.x, observation.pixel.y);
+        }
+        if (!cv::solvePnP(object, pixels, camera_.Matrix(), cv::Mat(), vector,
+                          translation, false, cv::SOLVEPNP_ITERATIVE))
+          return false;
+        pose = PnPPose(vector, translation);
+        if (!HasPnPSupport(camera_, pose, accepted, points)) return false;
+      }
+    }
+    return RefineTrackingPose(*factory_, pose, accepted, frame.observations,
+                              points, budget_, inlier);
+  };
+  if (!try_consensus() &&
+      !RecoverTrackingPose(*factory_, frame, solved ? &ransac_pose : nullptr,
+                           points, budget_, inlier, pose, accepted))
     return false;
   if (diagnostics)
     diagnostics->refined_inliers = static_cast<int>(accepted.size());

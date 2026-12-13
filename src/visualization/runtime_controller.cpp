@@ -118,6 +118,7 @@ void WriteMetrics(const std::filesystem::path& output,
          << ",\"expected_frames\":" << s.input_total
          << ",\"complete\":" << (s.total == s.input_total ? "true" : "false")
          << ",\"truth_covered_frames\":" << s.metrics.covered
+         << ",\"scale_alignment\":" << (s.relative_scale ? "true" : "false")
          << ",\"rpe_interval_s\":" << kRuntimeRpeIntervalSeconds
          << ",\"pairs\":" << s.metrics.pairs << ",\"translation_rpe_cm\":";
   if (s.metrics.pairs)

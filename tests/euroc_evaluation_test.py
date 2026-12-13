@@ -114,6 +114,22 @@ class EvaluationTest(unittest.TestCase):
             mono=True)
         self.assertFalse(result["passed"])
 
+    def test_segmented_truth_excludes_missing_coverage(self):
+        coverage = self.dataset / "state_groundtruth_estimate0/coverage.csv"
+        coverage.write_text(f"start_ns,end_ns\n{self.times[0]},{self.times[24]}\n"
+                            f"{self.times[35]},{self.times[-1]}\n")
+        positions = self.positions.copy()
+        positions[25:35] += 30
+        result = EVALUATOR.evaluate(
+            self.dataset, self.trajectory(positions=positions), mono=True)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["truth_covered_frames"], 55)
+        self.assertEqual(result["translation_rpe_m"]["samples"], 15)
+        self.assertLess(result["ate_sim3_m"]["rmse"], 1e-12)
+        self.assertEqual(len(result["scale_by_reference_segment"]), 2)
+        for segment in result["scale_by_reference_segment"]:
+            self.assertAlmostEqual(segment["scale"], 1)
+
     def test_failed_final_optimization_cannot_pass(self):
         (self.dataset / "run.json").write_text('{"completed":false}')
         result = EVALUATOR.evaluate(self.dataset, self.trajectory())

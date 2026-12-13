@@ -28,8 +28,17 @@ std::optional<std::chrono::steady_clock::time_point> MakeFrontendDeadline(
   return started + std::chrono::duration_cast<Clock::duration>(
                        std::chrono::duration<double, std::milli>(soft_time_ms));
 }
+int EffectiveLocalBaIterations(const StereoConfig& config) {
+  const bool raw_monocular =
+      config.monocular && config.image_mode == StereoImageMode::kRawModel;
+  return config.ba_iterations.value_or(raw_monocular ? 16 : 8);
+}
 StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   StereoConfig config = requested;
+  config.ba_iterations = EffectiveLocalBaIterations(config);
+  if (config.temporal_orb_max_hamming < 0 ||
+      config.temporal_orb_max_hamming > kTemporalOrbDescriptorBits)
+    throw std::invalid_argument("--lk-orb-threshold must be between 0 and 256");
   const bool live = IsLiveStereoMapping(config);
   if (config.monocular) {
     if (!live ||

@@ -17,6 +17,8 @@ TigerCub SLAM 是一个基于传统多视图几何的视觉 SLAM 框架，支持
 
 程序提供 Qt 桌面界面、无界面批处理、旧版仿真入口和可选 ROS1 定位入口。
 
+当前版本为 **v0.0.2 · South China Tiger（华南虎）**。单目和双目共用弱帧补点与位姿恢复流程。EuRoC MH_01_easy、KITTI 00 和 TUM VI corridor4 的六组全序列结果见[版本评估报告](docs/benchmarks/v0.0.2-south-china-tiger/report.md)。
+
 本仓库面向希望学习、评估或集成视觉 SLAM 的开发者。提交反馈或改进前可查看[贡献指南](CONTRIBUTING.md)。
 
 ## 快速开始
@@ -225,6 +227,8 @@ MH01="$PWD/results/datasets/MH_01_easy/mav0"
 双目可加 `--max-frames 120` 检查安装和数据路径。单目短测建议从 `--max-frames 600` 开始，以给初始化留出足够视差。追加 `--profile-frontend` 可记录分阶段耗时。常规双目建图启动时按 `--loop-vocabulary FILE`、环境变量 `VSLAM_LOOP_VOCABULARY`、相对路径 `data/vocabulary/orb_vocab.fbow` 的顺序查找词典。从其他工作目录启动时，可显式传入词典的绝对路径。
 
 单目轨迹使用相对尺度，初始化前没有位姿的帧不会写入轨迹。单目默认启用在线 Sim3 回环，`global_loop_events.csv` 记录候选拒绝原因、接受的尺度和在线写回帧号。下面以 EuRoC 单目为例做 Sim3 对齐评估。若运行时限制了帧数，评估也加上相同的 `--max-frames`。详见[单目与双目共用架构评估](docs/design/monocular-adaptation.md)。
+
+TUM VI corridor4 的评估只使用 `coverage.csv` 标出的真值区间。`scale_by_reference_segment` 报告各区间的拟合尺度，可用于检查相对尺度是否随轨迹发生变化。
 
 ```bash
 python3 scripts/evaluate_euroc.py "$MH01" results/mh01_mono/trajectory.csv --mono

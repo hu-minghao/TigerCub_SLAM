@@ -105,11 +105,17 @@ void MissingTracks(const std::filesystem::path& root, StereoImageMode mode,
     exposure_images.left_exposure_seconds = .005;
     const auto original_pixels = exposure_images.left.clone();
     auto exposure_frame = before;
-    local.Refine(exposure_images, exposure_frame, *snapshot, frontend,
-                 optimizer,
-                 [&](StereoFrame& f) { publisher.Stamp(f, .005, .02); });
+    for (auto& observation : exposure_frame.observations)
+      observation.binding.reset();
+    publisher.Stamp(exposure_frame, .005, .02);
+    const int exposure_added = local.Refine(
+        exposure_images, exposure_frame, *snapshot, frontend, optimizer,
+        [&](StereoFrame& f) { publisher.Stamp(f, .005, .02); });
+    Check(exposure_added == added &&
+              exposure_frame.observations.size() == current.observations.size(),
+          "local map recovery must not depend on exposure metadata");
     Check(cv::norm(exposure_images.left, original_pixels, cv::NORM_INF) == 0,
-          "local exposure compensation mutated input pixels");
+          "local photometric matching mutated input pixels");
   }
   auto limited_budget = budget;
   limited_budget.max_local_candidates = 5;

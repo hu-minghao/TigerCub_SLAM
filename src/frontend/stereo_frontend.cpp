@@ -32,10 +32,11 @@ void StereoLkPyramids::BuildIfNeeded() {
 
 std::vector<Observation> StereoFrontend::Track(
     const cv::Mat& previous, const cv::Mat& current,
-    const std::vector<Observation>& features, double exposure_gain) const {
+    const std::vector<Observation>& features, double exposure_gain,
+    const std::vector<cv::Point2f>& predictions) const {
   if (raw_context_)
     return RawStereoFrontend(raw_context_, photometric_stereo_, parallel_)
-        .Track(previous, current, features, exposure_gain);
+        .Track(previous, current, features, exposure_gain, predictions);
   if (features.empty()) return {};
   std::vector<cv::Point2f> before, after, reverse;
   for (const auto& feature : features) before.push_back(feature.pixel);
@@ -141,19 +142,19 @@ void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
 
 void StereoFrontend::TrackMonoCandidates(
     const StereoImages& previous, const StereoImages& current,
-    const std::vector<Observation>& mapped) {
+    const std::vector<Observation>& mapped, OrbAppearanceChecks* appearance,
+    std::vector<cv::Point2f>* drifted, int max_hamming) {
   if (mono_candidates_.empty()) return;
   std::vector<cv::Point2f> before;
   before.reserve(mono_candidates_.size());
   for (const auto& c : mono_candidates_) before.push_back(c.pixel);
-  const double gain = raw_context_ && previous.left_exposure_seconds > 0 &&
-                              current.left_exposure_seconds > 0
-                          ? previous.left_exposure_seconds / current.left_exposure_seconds
-                          : 1.;
-  const auto flow = ExposureTemporalFlow(previous.left, current.left, before,
-                                         false, gain, .7);
+  const auto flow = raw_context_
+      ? ImageTemporalFlow(previous.left, current.left, before, false, {}, .7)
+      : ExposureTemporalFlow(previous.left, current.left, before, false, 1., .7);
   std::vector<MonoCandidate> kept;
+  std::vector<TemporalAppearanceObservation> matches;
   kept.reserve(mono_candidates_.size());
+  if (appearance) matches.reserve(mono_candidates_.size());
   for (size_t i = 0; i < mono_candidates_.size(); ++i) {
     if (!flow.valid[i]) continue;
     const cv::Point2f p = flow.forward[i];
@@ -166,15 +167,60 @@ void StereoFrontend::TrackMonoCandidates(
       }
     if (duplicate) continue;
     MonoCandidate c = mono_candidates_[i];
+    if (appearance) matches.push_back({c.track, c.pixel, p});
     c.pixel = p;
     kept.push_back(c);
+  }
+  if (appearance) {
+    const auto checks = mono_candidate_appearance_.Check(previous.left, current.left,
+                                                         matches, *appearance, max_hamming);
+    size_t index = 0;
+    kept.erase(std::remove_if(kept.begin(), kept.end(), [&](const auto& candidate) {
+                 const bool reject = checks[index++] == OrbAppearance::kAbruptChange;
+                 if (reject) {
+                   ++appearance->rejected;
+                   mono_candidate_appearance_.Forget(candidate.track);
+                   if (drifted) drifted->push_back(candidate.pixel);
+                 }
+                 return reject;
+               }),
+               kept.end());
   }
   mono_candidates_ = std::move(kept);
 }
 
+size_t StereoFrontend::RedetectDriftedCorners(
+    const cv::Mat& image, const std::vector<Observation>& mapped,
+    const std::vector<cv::Point2f>& drifted, size_t candidate_limit) {
+  if (drifted.empty() || mono_candidates_.size() >= candidate_limit ||
+      image.cols <= 32 || image.rows <= 32)
+    return 0;
+  cv::Mat mask = cv::Mat::zeros(image.size(), CV_8UC1);
+  auto interior = mask(cv::Rect(16, 16, image.cols - 32, image.rows - 32));
+  for (const auto& pixel : drifted)
+    cv::circle(interior, pixel - cv::Point2f(16, 16), 24, 255, cv::FILLED);
+  for (const auto& observation : mapped)
+    cv::circle(mask, observation.pixel, 9, 0, cv::FILLED);
+  for (const auto& candidate : mono_candidates_)
+    cv::circle(mask, candidate.pixel, 9, 0, cv::FILLED);
+  const auto count = std::min({drifted.size(), candidate_limit - mono_candidates_.size(),
+                               size_t{64}});
+  std::vector<cv::Point2f> corners;
+  cv::goodFeaturesToTrack(image, corners, static_cast<int>(count), .01, 9, mask);
+  for (const auto& corner : corners)
+    mono_candidates_.push_back({next_mono_candidate_++, corner});
+  return corners.size();
+}
+
 void StereoFrontend::RefillMonoCandidates(
     const cv::Mat& image, const std::vector<Observation>& mapped, int target) {
-  const size_t limit = static_cast<size_t>(std::max(target, 400));
+  RefillTemporalCandidates(image, mapped, std::max(target, 400));
+}
+
+void StereoFrontend::RefillTemporalCandidates(
+    const cv::Mat& image, const std::vector<Observation>& mapped, int capacity) {
+  if (capacity <= 0 || image.rows <= 32 || image.cols <= 32) return;
+  const auto limit = static_cast<size_t>(capacity);
   if (mono_candidates_.size() >= limit) return;
   cv::Mat mask(image.size(), CV_8UC1, cv::Scalar(255));
   for (const auto& observation : mapped)
@@ -186,6 +232,19 @@ void StereoFrontend::RefillMonoCandidates(
   cv::goodFeaturesToTrack(image, corners, needed, .01, 8, mask);
   if (corners.size() < static_cast<size_t>(std::min(needed / 2, 100)))
     cv::goodFeaturesToTrack(image, corners, needed, .0025, 8, mask);
+  if (mapped.size() < kWeakTrackingObservations) {
+    StereoFrame reserved;
+    reserved.observations = mapped;
+    for (const auto& candidate : mono_candidates_)
+      reserved.observations.push_back({-1, candidate.pixel});
+    const auto original = corners.size();
+    const auto extra_limit = std::min(needed, 64);
+    AppendContrastCorners(image, reserved, extra_limit, corners);
+    const auto excess = static_cast<int>(corners.size()) - needed;
+    if (excess > 0)
+      corners.erase(corners.begin() + original - excess,
+                    corners.begin() + original);
+  }
   for (const auto& corner : corners)
     mono_candidates_.push_back(MonoCandidate{next_mono_candidate_++, corner});
 }
@@ -200,16 +259,13 @@ std::vector<StereoSeed> StereoFrontend::PrepareSeeds(
     StereoLkPyramids& stereo_flow, const StereoFrame& frame, int target) const {
   if (raw_context_)
     return RawStereoFrontend(raw_context_, photometric_stereo_, parallel_)
-        .PrepareSeeds(stereo_flow, frame, target);
+        .PrepareSeeds(stereo_flow, frame, target, mono_candidates_);
   const int needed = target - static_cast<int>(frame.observations.size());
   if (needed <= 0) return {};
   const auto& images = stereo_flow.images();
-  cv::Mat mask(images.left.size(), CV_8U, cv::Scalar(0));
-  mask(cv::Rect(15, 15, mask.cols - 30, mask.rows - 30)).setTo(255);
-  for (const auto& feature : frame.observations)
-    cv::circle(mask, feature.pixel, 9, cv::Scalar(0), -1);
-  std::vector<cv::Point2f> corners;
-  cv::goodFeaturesToTrack(images.left, corners, needed, .008, 10, mask, 5);
+  auto corners = DetectStereoSeedCorners(images.left, frame, needed, mono_candidates_);
+  if (frame.id > 0 && frame.observations.size() < kWeakTrackingObservations)
+    AppendContrastCorners(images.left, frame, 2 * needed, corners);
   if (corners.empty()) return {};
   cv::cornerSubPix(images.left, corners, {4, 4}, {-1, -1}, kCriteria);
   std::vector<Observation> added;
@@ -217,6 +273,7 @@ std::vector<StereoSeed> StereoFrontend::PrepareSeeds(
   MatchStereo(stereo_flow, added);
   std::vector<StereoSeed> seeds;
   for (const auto& feature : added) {
+    if (static_cast<int>(seeds.size()) == needed) break;
     if (feature.right < 0) continue;
     const double depth =
         camera_.fx * camera_.baseline / (feature.pixel.x - feature.right);
@@ -227,6 +284,42 @@ std::vector<StereoSeed> StereoFrontend::PrepareSeeds(
     seeds.push_back({feature, local});
   }
   return seeds;
+}
+
+std::vector<cv::Point2f> DetectStereoSeedCorners(
+    const cv::Mat& image, const StereoFrame& frame, int needed,
+    const std::vector<MonoCandidate>& priority) {
+  if (needed <= 0 || image.cols <= 30 || image.rows <= 30) return {};
+  cv::Mat mask(image.size(), CV_8UC1, cv::Scalar(0));
+  mask(cv::Rect(15, 15, mask.cols - 30, mask.rows - 30)).setTo(255);
+  for (const auto& feature : frame.observations)
+    cv::circle(mask, feature.pixel, 9, 0, cv::FILLED);
+  std::vector<cv::Point2f> corners;
+  for (const auto& candidate : priority) {
+    if (static_cast<int>(corners.size()) >= needed) break;
+    if (!Inside(candidate.pixel, image, 16) ||
+        !mask.at<unsigned char>(cvRound(candidate.pixel.y), cvRound(candidate.pixel.x)))
+      continue;
+    corners.push_back(candidate.pixel);
+    cv::circle(mask, candidate.pixel, 9, 0, cv::FILLED);
+  }
+  // Try the usual supply as well, in case a replacement has no valid depth.
+  std::vector<cv::Point2f> fresh;
+  cv::goodFeaturesToTrack(image, fresh, needed, .008, 10, mask, 5);
+  corners.insert(corners.end(), fresh.begin(), fresh.end());
+  return corners;
+}
+
+void AppendContrastCorners(const cv::Mat& image, const StereoFrame& reserved,
+                           int limit, std::vector<cv::Point2f>& corners) {
+  cv::Mat enhanced;
+  cv::createCLAHE(3., {8, 8})->apply(image, enhanced);
+  StereoFrame occupied;
+  occupied.observations = reserved.observations;
+  for (const auto& corner : corners)
+    occupied.observations.push_back({-1, corner});
+  const auto extra = DetectStereoSeedCorners(enhanced, occupied, limit, {});
+  corners.insert(corners.end(), extra.begin(), extra.end());
 }
 
 }  // namespace keyframe

@@ -197,10 +197,11 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   motion_->setProperty("sectionTitle", true);
   motion_->setToolTip(
       "按图像时间戳计算最近2秒。位移为首尾距离，速度为窗口内路程 / 2，"
-      "转角为首尾相对旋转主角度。满量程依次为 2 m、1.5 m/s、30°。");
+      "转角为首尾相对旋转主角度。单目位移和速度使用地图相对单位。");
   motion_layout->addWidget(motion_);
-  displacement_bar_ = new MetricBar("位移", "m", QColor("#4da3ff"));
-  speed_bar_ = new MetricBar("速度", "m/s", QColor("#2ee6df"));
+  const QString distance_unit = controller_.monocular() ? "地图单位" : "m";
+  displacement_bar_ = new MetricBar("位移", distance_unit, QColor("#4da3ff"));
+  speed_bar_ = new MetricBar("速度", distance_unit + "/s", QColor("#2ee6df"));
   rotation_bar_ = new MetricBar("转角", "°", QColor("#ff9f43"));
   motion_layout->addWidget(displacement_bar_);
   motion_layout->addWidget(speed_bar_);

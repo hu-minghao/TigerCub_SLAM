@@ -25,6 +25,8 @@ void Metrics(const std::filesystem::path& directory) {
   std::filesystem::create_directories(directory / "cam0");
   std::filesystem::create_directories(directory /
                                       "state_groundtruth_estimate0");
+  const auto coverage = directory / "state_groundtruth_estimate0/coverage.csv";
+  std::filesystem::remove(coverage);
   const Matrix3 bc = Eigen::AngleAxisd(.3, Vector3::UnitX()).toRotationMatrix();
   const Vector3 lever(.1, .2, .05);
   std::ofstream calibration(directory / "cam0/sensor.yaml");
@@ -148,7 +150,6 @@ void Metrics(const std::filesystem::path& directory) {
   Check(rotated.rotation_deg > 5, "Rotation RPE must expose orientation drift");
   Check(RuntimeEvaluator(directory / "missing").Evaluate(poses).covered == 0,
         "Missing truth must stay N/A");
-  const auto coverage = directory / "state_groundtruth_estimate0/coverage.csv";
   {
     std::ofstream ranges(coverage);
     ranges << "start_ns,end_ns\n1000000000,1500000000\n3000000000,3500000000\n";
@@ -157,6 +158,11 @@ void Metrics(const std::filesystem::path& directory) {
   Check(
       segmented.covered == 22 && segmented.ate_valid && segmented.pairs == 0,
       "Final loop metrics exclude uncovered times and cross-segment RPE pairs");
+  RuntimeRecorder segmented_recording(directory, true);
+  const auto recorded = segmented_recording.Finish(corrected, {}, {});
+  Check(recorded->metrics.covered == 22 && recorded->metrics.pairs == 0 &&
+            recorded->metrics.truth_segment_starts == std::vector<size_t>{0, 11},
+        "Runtime monocular accuracy must only score covered segments");
   std::filesystem::remove(coverage);
 }
 RuntimePose PoseAt(double seconds, const Vector3& center,

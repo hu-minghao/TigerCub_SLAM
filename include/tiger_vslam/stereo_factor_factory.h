@@ -39,6 +39,11 @@ class StereoFactorFactory {
   friend bool TrackModelPixels(const StereoFactorFactory&, StereoFrame&,
                                const std::vector<Landmark>&, const Camera&,
                                PoseDiagnostics*, TrackingBudget);
+  friend bool RecoverTrackingPose(
+      const StereoFactorFactory&, const StereoFrame&, const CameraPose*,
+      const std::vector<Landmark>&, const TrackingBudget&,
+      const std::function<bool(const CameraPose&, const Observation&)>&,
+      CameraPose&, std::vector<Observation>&);
   friend TrackingResult DescribeTrackingWithPointLookup(
       const StereoFrame&, const std::vector<ObservationGroupId>&,
       const std::function<Vector3(int)>&, const StereoFactorFactory&, bool,

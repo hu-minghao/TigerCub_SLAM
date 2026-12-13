@@ -16,6 +16,7 @@ inline bool IsLiveStereoMapping(const StereoConfig& config) {
 }
 StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested);
 int EffectiveFeatureTarget(const StereoConfig& config);
+int EffectiveLocalBaIterations(const StereoConfig& config);
 
 }  // namespace keyframe
 

@@ -78,7 +78,7 @@ RuntimeEvaluator::RuntimeEvaluator(const std::filesystem::path& dataset) {
     if (truth_.size() < 2) throw std::runtime_error("真值不足两帧");
     const auto coverage = file.parent_path() / "coverage.csv";
     if (std::filesystem::exists(coverage)) coverage_ = ReadCoverage(coverage);
-    status_ = "参考仅用于评价；无尺度拟合";
+    status_ = "参考仅用于评价";
   } catch (const std::exception& error) {
     truth_.clear();
     status_ = std::string("真值不可用：") + error.what();
@@ -110,6 +110,8 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     bool restrict_to_reference_segments, bool scale_align) const {
   RuntimeMetrics result;
   result.truth_status = status_;
+  if (!truth_.empty())
+    result.truth_status += scale_align ? " · Sim3 对齐" : " · SE3 对齐";
   std::vector<RuntimePose> selected;
   std::vector<TruthPose> truth;
   const auto* coverage =
@@ -213,6 +215,8 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
   if (!have_alignment) return result;
   double ate_squared = 0;
   for (size_t i = 0; i < truth.size(); ++i) {
+    if (i == 0 || (coverage && segments[i] != segments[i - 1]))
+      result.truth_segment_starts.push_back(i);
     ate_squared += (scale * alignment * (selected[i].pose.Center() - em) -
                     (truth[i].position - gm))
                        .squaredNorm();

@@ -65,6 +65,7 @@ struct RuntimeMetrics {
   int covered = 0, pairs = 0;
   bool ate_valid = false;
   std::vector<Vector3> truth;  // Aligned into the estimated map; display only.
+  std::vector<size_t> truth_segment_starts;
   std::vector<PlotSample> translation_errors, rotation_errors;
   std::vector<PlotSample> translation_rmse, rotation_rmse, ate;
   std::string truth_status;
@@ -89,7 +90,7 @@ struct RuntimeSnapshot {
   int64_t timestamp = 0;
   double seconds = 0, frame_ms = 0, compute_fps = 0;
   std::string phase = "ready", tracking_status;
-  bool final = false;
+  bool final = false, relative_scale = false;
   StereoImages images;
   std::vector<RuntimeFeature> features;
   std::vector<RuntimePose> trajectory, before_refinement;

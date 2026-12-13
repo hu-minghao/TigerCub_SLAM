@@ -182,12 +182,44 @@ void Link() {
         "supplement link budget/statistics inconsistent");
 }
 
+void TrackedCandidatesUseMeasuredThirdView() {
+  const auto factory = Factory(false);
+  const cv::Mat image(480, 640, CV_8U, cv::Scalar(100));
+  std::vector<StereoFrame> frames(3);
+  std::vector<cv::Point2f> pixels;
+  for (int i = 0; i < 3; ++i) {
+    auto& frame = frames[i];
+    frame.id = i;
+    frame.timestamp = 1000000000 + i * 200000000;
+    frame.keyframe = true;
+    frame.pose.translation.x() = -.3 * i;
+    pixels.push_back(Pixel(factory, frame.pose, Vector3(.1, .2, 4.)));
+  }
+  CrossKeyframeTracker tracker;
+  tracker.Remember(image, frames[0], {}, true, {{17, pixels[0]}});
+  tracker.Remember(image, frames[1], {}, true, {{17, pixels[1]}});
+  tracker.Remember(image, frames[2], {}, true, {{17, pixels[2]}});
+  auto work = tracker.CaptureWork(frames.back(), frames, {});
+  const auto matches = work.tracker.Propose(
+      image, work.frames.back(), work.frames, {}, factory, {}, work.candidates);
+  Check(matches.size() == 1 && matches.front().support_pixel == pixels[1] &&
+            matches.front().current_pixel == pixels[2],
+        "three measured temporal observations must seed stereo map growth");
+  const auto different = tracker.Propose(image, frames.back(), frames, {},
+                                         factory, {}, {{91, pixels[2]}});
+  Check(different.empty(), "unrelated track IDs cannot support a new point");
+  const auto bad = tracker.Propose(image, frames.back(), frames, {}, factory,
+                                   {}, {{17, pixels[2] + cv::Point2f(0, 15)}});
+  Check(bad.empty(), "a shared track ID cannot override geometric rejection");
+}
+
 }  // namespace
 
 int main() {
   try {
     cv::setNumThreads(1);
     Geometry(false);
+    TrackedCandidatesUseMeasuredThirdView();
     Geometry(true);
     Match();
     Link();

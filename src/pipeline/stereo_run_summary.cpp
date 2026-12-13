@@ -157,7 +157,9 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << (config.support_diagnostics ? "true" : "false")
       << ",\"keyframe_gap\":" << config.keyframe_gap
       << ",\"ba_window\":" << config.ba_window
-      << ",\"ba_iterations\":" << config.ba_iterations
+      << ",\"ba_iterations\":" << EffectiveLocalBaIterations(config)
+      << ",\"temporal_orb_check\":" << (config.temporal_orb_check ? "true" : "false")
+      << ",\"temporal_orb_max_hamming\":" << config.temporal_orb_max_hamming
       << ",\"global_iterations\":" << config.global_iterations
       << ",\"ordinary_refine_ms\":" << c.ordinary_refine_ms
       << ",\"final_loop_refinement_committed\":"

@@ -131,6 +131,13 @@ std::vector<KeyframeEvent> LocalMappingBackend::TakeEvents() {
   events_.clear();
   return result;
 }
+const std::vector<MonoCandidate>& LocalMappingBackend::TemporalCandidates(
+    int keyframe) const {
+  CheckAvailable();
+  static const std::vector<MonoCandidate> empty;
+  const auto found = mono_candidates_.find(keyframe);
+  return found == mono_candidates_.end() ? empty : found->second;
+}
 const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
   CheckAvailable();
   if (!Matches(ticket))
@@ -205,8 +212,11 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
         promoted_tracks.insert(candidate.track);
       }
       for (auto& [id, host] : hosts) Stamp(host);
-      mono_candidates_.reserve(mono_candidates_.size() + next_candidates.size());
+    } else if (!proposal.candidates.empty()) {
+      next_candidates.emplace(frame.id, proposal.candidates);
     }
+    if (!next_candidates.empty())
+      mono_candidates_.reserve(mono_candidates_.size() + next_candidates.size());
     std::vector<Landmark> promoted;
     if (all_seeds.size() >
         static_cast<size_t>(std::numeric_limits<int>::max()) - points_.size())

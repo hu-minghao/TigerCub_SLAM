@@ -3,6 +3,7 @@
 #include <Eigen/Cholesky>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <opencv2/features2d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
@@ -233,12 +234,14 @@ bool CheckCrossKeyframeSupport(const StereoFactorFactory& factory,
 void CrossKeyframeTracker::Remember(const cv::Mat& gray,
                                     const StereoFrame& committed,
                                     const std::vector<cv::Point2f>& deferred,
-                                    bool defer_detection) {
+                                    bool defer_detection,
+                                    const std::vector<MonoCandidate>& candidates) {
   if (!committed.keyframe || !ValidImage(gray)) return;
   if (!cache_.empty() && committed.id <= cache_.back().id) return;
   auto corners = std::make_shared<CachedCorners>();
   corners->deferred = deferred;
-  CachedKeyframe cached{committed.id, gray.clone(), std::move(corners)};
+  CachedKeyframe cached{committed.id, gray.clone(), std::move(corners),
+                        candidates};
   if (!defer_detection) Corners(cached, committed);
   if (cache_.size() == kCachedKeyframes) cache_.pop_front();
   cache_.push_back(std::move(cached));
@@ -289,6 +292,7 @@ CrossKeyframeTracker::Work CrossKeyframeTracker::CaptureWork(
     }
   };
   for (const auto& cached : cache_) {
+    if (cached.id == current.id) out.candidates = cached.candidates;
     if (cached.id >= current.id) break;
     append(frames.at(cached.id));
     out.tracker.cache_.push_back(cached);
@@ -344,7 +348,8 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::Propose(
     const cv::Mat& current_gray, const StereoFrame& current,
     const std::vector<StereoFrame>& frames, const std::vector<Landmark>& points,
     const StereoFactorFactory& factory,
-    const std::vector<cv::Point2f>& deferred) {
+    const std::vector<cv::Point2f>& deferred,
+    const std::vector<MonoCandidate>& tracked) {
   statistics_ = {};
   if (!ValidImage(current_gray) || !factory.geometry() || !factory.noise())
     return {};
@@ -356,6 +361,53 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::Propose(
   std::unordered_map<int, cv::Mat> masks;
   const auto& available = UnmappedPixels(masks, current_gray, current);
   std::vector<CrossKeyframeMatch> result, supplemental;
+  // A persistent frontend track supplies measured pixels even when a new
+  // keyframe-to-keyframe search fails. Use the same three-view geometry.
+  if (!tracked.empty()) {
+    std::unordered_map<uint64_t, std::vector<std::pair<int, cv::Point2f>>> history;
+    for (int id : ranked) {
+      const auto& cached = Cached(id);
+      const auto& mask = UnmappedPixels(masks, cached.gray, frames[id]);
+      for (const auto& candidate : cached.candidates)
+        if (CanUse(mask, candidate.pixel))
+          history[candidate.track].emplace_back(id, candidate.pixel);
+    }
+    for (const auto& candidate : tracked) {
+      if (result.size() >= kCrossKeyframeBirthLimit ||
+          statistics_.attempted >= kAttemptLimit)
+        break;
+      const auto found = history.find(candidate.track);
+      if (found == history.end() || found->second.size() < 2 ||
+          !CanUse(available, candidate.pixel))
+        continue;
+      ++statistics_.attempted;
+      ++statistics_.matched;
+      std::optional<CrossKeyframeMatch> best;
+      double sigma = std::numeric_limits<double>::infinity();
+      for (const auto& [host, start] : found->second) {
+        const auto geometry = TriangulateCrossKeyframe(
+            factory, frames[host].pose, current.pose, start, candidate.pixel);
+        if (!geometry || geometry->relative_sigma >= sigma) continue;
+        ++statistics_.triangulated;
+        for (const auto& [support, middle] : found->second) {
+          if (support <= host || !CanUse(masks.at(support), middle)) continue;
+          ++statistics_.support_attempted;
+          if (!CheckCrossKeyframeSupport(factory, frames[host].pose, current.pose,
+                                         frames[support].pose, geometry->world,
+                                         middle))
+            continue;
+          best = CrossKeyframeMatch{host, start, candidate.pixel, support, middle};
+          sigma = geometry->relative_sigma;
+          break;
+        }
+      }
+      if (!best) continue;
+      if (!deferred.empty() && !NearDeferred(candidate.pixel, deferred))
+        supplemental.push_back(*best);
+      else if (ReserveCrossPixels(masks, current.id, *best))
+        result.push_back(*best);
+    }
+  }
   const cv::TermCriteria criteria(
       cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 25, .01);
   const cv::Size window(21, 21);

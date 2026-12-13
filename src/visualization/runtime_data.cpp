@@ -142,12 +142,13 @@ void RuntimeRecorder::Geometry(
     const std::vector<LandmarkDisplaySample>& display, bool refresh_metrics) {
   s.total = total_;
   s.input_total = input_total_;
+  s.relative_scale = scale_align_;
   s.keyframes = static_cast<int>(keyframes.size());
   s.landmarks = static_cast<int>(points.size());
   s.trajectory = DisplayTrajectory(frames, rectification_);
   s.map = DisplayLandmarks(points, display, frames.back().observations);
   if (refresh_metrics || !last_) {
-    s.metrics = evaluator_->Evaluate(s.trajectory, false, scale_align_);
+    s.metrics = evaluator_->Evaluate(s.trajectory, true, scale_align_);
     if (s.metrics.ate_valid) {
       const PlotSample sample{s.seconds, s.metrics.ate_cm};
       if (s.final && !ate_history_.empty())

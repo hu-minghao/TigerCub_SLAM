@@ -48,8 +48,9 @@ FrameCommitDecision PrepareFrameCommit(
         {},
         decision.source,
         decision.demand,
-        {images.left_exposure_seconds, images.right_exposure_seconds}};
-    if (config.monocular) proposal.candidates = frontend.monoCandidates();
+        {images.left_exposure_seconds, images.right_exposure_seconds}, {}};
+    if (config.monocular || config.cross_keyframe_landmarks.value_or(false))
+      proposal.candidates = frontend.monoCandidates();
     decision.keyframe = std::move(proposal);
   }
   // A requested promotion can still fail after stereo seed validation.
@@ -135,8 +136,9 @@ TrackingResult CommitTrackedFrame(
           std::move(seeds),
           source,
           demand,
-          {images.left_exposure_seconds, images.right_exposure_seconds}};
-      if (config.monocular) proposal.candidates = frontend.monoCandidates();
+          {images.left_exposure_seconds, images.right_exposure_seconds}, {}};
+      if (config.monocular || config.cross_keyframe_landmarks.value_or(false))
+        proposal.candidates = frontend.monoCandidates();
       const auto admission =
           backend.Admit(std::move(proposal), allow_ancestor_source);
       events.Flush();

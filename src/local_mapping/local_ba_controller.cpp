@@ -7,6 +7,7 @@
 #include "tiger_vslam/local_mapping_backend.h"
 #include "tiger_vslam/runtime_data.h"
 #include "tiger_vslam/stereo_joint.h"
+#include "tiger_vslam/stereo_pipeline_config.h"
 
 namespace keyframe {
 LocalBaController::LocalBaController(
@@ -15,7 +16,7 @@ LocalBaController::LocalBaController(
     std::filesystem::path output) {
   if (config.bundle_adjustment && !config.dense_local_adjustment)
     owned_worker_ = std::make_unique<BundleWorker>(
-        camera, config.ba_window, config.ba_iterations, factory,
+        camera, config.ba_window, EffectiveLocalBaIterations(config), factory,
         config.local_ba_budget);
   if (config.defer_local_ba)
     owned_scheduler_ =
@@ -113,12 +114,12 @@ void LocalBaController::ScheduleKeyframe(LocalMappingBackend& backend,
             telemetry.Measure(FrontendStage::kLocalBa, [&] {
               return optimizer.BundleLocal(
                   map.frames, map.points, map.keyframes, config.ba_window,
-                  config.ba_iterations, config.local_ba_budget,
+                  EffectiveLocalBaIterations(config), config.local_ba_budget,
                   config.dense_local_adjustment ? &joint_optimizer : nullptr,
                   hooks.cancel_checkpoint, &metrics.timing, &metrics.selection);
             });
         metrics.applied_previous =
-            !metrics.selection.skipped && config.ba_iterations > 0;
+            !metrics.selection.skipped && EffectiveLocalBaIterations(config) > 0;
         return metrics.geometry_changed;
       });
   telemetry.AddBundle(metrics.timing);

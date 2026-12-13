@@ -261,7 +261,7 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
         };
         update_geometry(reference, live.mono_camera_points[0]);
         update_geometry(current, live.mono_camera_points[1]);
-        geometry = VerifyMonoSim3Loop(reference, current, .08, 300, 15,
+        geometry = VerifyMonoSim3Loop(reference, current, .05, 300, 15,
                                       &reader_.model()->rig().left());
       } else {
         geometry = VerifyStereoLoop(

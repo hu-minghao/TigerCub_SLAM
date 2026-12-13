@@ -68,8 +68,10 @@ StereoTemporalCycle::StereoTemporalCycle(
   if (before.empty()) return;
   statistics_.right_tracks_attempted = before.size();
   if (raw_mode_) {
-    auto flow = ExposureTemporalFlow(previous_right, current_right, before,
-                                     true, exposure_gain);
+    auto flow = exposure_gain == 1.
+                    ? ImageTemporalFlow(previous_right, current_right, before, true)
+                    : ExposureTemporalFlow(previous_right, current_right, before,
+                                           true, exposure_gain);
     for (size_t i = 0; i < before.size(); ++i)
       if (flow.valid[i]) {
         auto& track = tracks_.at(ids[i]);

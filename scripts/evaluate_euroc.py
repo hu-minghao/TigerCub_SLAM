@@ -74,12 +74,29 @@ def validate_tum(path, times, positions, quaternions):
         raise ValueError("TUM export and CSV poses differ")
 
 
+def reference_segments(dataset, times):
+    coverage = dataset / "state_groundtruth_estimate0/coverage.csv"
+    if not coverage.exists():
+        return np.zeros(len(times), dtype=int)
+    with coverage.open() as stream:
+        ranges = [(int(row["start_ns"]), int(row["end_ns"]))
+                  for row in csv.DictReader(stream)]
+    if (not ranges or any(start > end for start, end in ranges) or
+            any(before[1] >= after[0] for before, after in zip(ranges, ranges[1:]))):
+        raise ValueError("Invalid ground-truth coverage intervals")
+    segments = np.full(len(times), -1, dtype=int)
+    for i, (start, end) in enumerate(ranges):
+        segments[(times >= start) & (times <= end)] = i
+    return segments
+
+
 def read_truth(dataset, times):
     with (dataset / "state_groundtruth_estimate0/data.csv").open() as stream:
         rows = [row for row in csv.reader(stream) if row and not row[0].startswith("#")]
     stamps = np.array([int(row[0]) for row in rows], dtype=np.int64)
     values = np.array([[float(value) for value in row[1:8]] for row in rows])
-    selected = (times >= stamps[0]) & (times <= stamps[-1])
+    selected = (times >= stamps[0]) & (times <= stamps[-1]) & (
+        reference_segments(dataset, times) >= 0)
     query = (times[selected] - stamps[0]).astype(float) * 1e-9
     source = (stamps - stamps[0]).astype(float) * 1e-9
     positions = np.column_stack([np.interp(query, source, values[:, i]) for i in range(3)])
@@ -100,7 +117,7 @@ def summarize(errors):
 
 def relative_errors(times, positions, rotations, truth_positions, truth_rotations,
                     interval_ns=1_000_000_000, tolerance_ns=1_000_000,
-                    scale=1.0):
+                    scale=1.0, segments=None):
     ends = np.searchsorted(times, times + interval_ns)
     previous = np.maximum(ends - 1, 0)
     ends = np.minimum(ends, len(times) - 1)
@@ -109,6 +126,8 @@ def relative_errors(times, positions, rotations, truth_positions, truth_rotation
     ends[use_previous] = previous[use_previous]
     starts = np.flatnonzero((ends > np.arange(len(times))) &
                            (abs(times[ends] - times - interval_ns) <= tolerance_ns))
+    if segments is not None:
+        starts = starts[segments[starts] == segments[ends[starts]]]
     ends = ends[starts]
     rt = np.swapaxes(truth_rotations[starts], 1, 2)
     re = np.swapaxes(rotations[starts], 1, 2)
@@ -163,12 +182,13 @@ def evaluate(dataset, trajectory, *, rpe_interval_ns=1_000_000_000, mono=False,
     if not np.array_equal(selected, overlap):
         raise ValueError("Invalid trajectory poses in the truth-covered interval")
     aligned, scale = trajectory_alignment(positions[selected], truth_positions, mono)
+    segments = reference_segments(dataset, times[selected])
     t, r = relative_errors(times[selected], positions[selected], rotations[selected],
                            truth_positions, truth_rotations, rpe_interval_ns,
-                           scale=scale)
+                           scale=scale, segments=segments)
     t_frame, r_frame = relative_errors(times[selected], positions[selected], rotations[selected],
                                        truth_positions, truth_rotations, 50_000_000,
-                                       scale=scale)
+                                       scale=scale, segments=segments)
     ate = np.linalg.norm(aligned - truth_positions, axis=1)
     result = {
         "passed": bool(completed) and coverage and
@@ -187,6 +207,22 @@ def evaluate(dataset, trajectory, *, rpe_interval_ns=1_000_000_000, mono=False,
         "adjacent_translation_rpe_m": summarize(t_frame),
         "adjacent_rotation_rpe_deg": summarize(r_frame), ("ate_sim3_m" if mono else "ate_se3_m"): summarize(ate),
     }
+    if mono and (dataset / "state_groundtruth_estimate0/coverage.csv").exists():
+        local_scales = []
+        scored_times = times[selected]
+        estimate = positions[selected]
+        for segment in np.unique(segments):
+            mask = segments == segment
+            if mask.sum() < 3:
+                continue
+            try:
+                _, local_scale = trajectory_alignment(estimate[mask], truth_positions[mask], True)
+            except ValueError:
+                continue
+            local_scales.append({"start_ns": int(scored_times[mask][0]),
+                                 "end_ns": int(scored_times[mask][-1]),
+                                 "frames": int(mask.sum()), "scale": local_scale})
+        result["scale_by_reference_segment"] = local_scales
     return result
 
 
@@ -210,12 +246,18 @@ def plot_report(dataset, trajectory, path, *, mono=False):
     selected, truth, truth_rotations = read_truth(dataset, times)
     estimate = positions[selected]
     aligned, scale = trajectory_alignment(estimate, truth, mono)
+    segments = reference_segments(dataset, times[selected])
     translation, rotation = relative_errors(times[selected], estimate, rotations[selected],
-                                             truth, truth_rotations, scale=scale)
+                                             truth, truth_rotations, scale=scale,
+                                             segments=segments)
     alignment_name = "Sim3" if mono else "SE3"
     figure, axes = plt.subplots(1, 3, figsize=(15, 4.5), constrained_layout=True)
-    axes[0].plot(truth[:, 0], truth[:, 1], label="Ground truth", color="black", linewidth=1.4)
-    axes[0].plot(aligned[:, 0], aligned[:, 1], label=f"Estimate ({alignment_name} aligned)", linewidth=1)
+    for i, segment in enumerate(np.unique(segments)):
+        mask = segments == segment
+        axes[0].plot(truth[mask, 0], truth[mask, 1], color="black", linewidth=1.4,
+                     label="Ground truth" if i == 0 else None)
+        axes[0].plot(aligned[mask, 0], aligned[mask, 1], color="C0", linewidth=1,
+                     label=f"Estimate ({alignment_name} aligned)" if i == 0 else None)
     axes[0].set(xlabel="World x (m)", ylabel="World y (m)", title="Trajectory, XY view")
     axes[0].set_aspect("equal", adjustable="datalim")
     axes[0].legend(fontsize=8)

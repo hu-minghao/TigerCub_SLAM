@@ -158,6 +158,44 @@ void ContextOverridesInvalidNominal() {
   Check(StereoKeyframeInserter(Camera{}, context).CountNear({o}) == 1,
         "valid rig must override invalid nominal camera");
 }
+void WeakFrameFindsStereoSeedsOutsideBrightRegion() {
+  using namespace keyframe;
+  const Camera camera{300, 300, 160, 120, .1};
+  const auto model = std::make_shared<StereoModelContext>(camera, 320, 240);
+  cv::Mat left(240, 320, CV_8U, cv::Scalar(87));
+  cv::RNG random(114);
+  for (int y = 42; y <= 194; y += 25)
+    for (int x = 120; x <= 278; x += 25) {
+      cv::Mat patch(15, 15, CV_8U);
+      random.fill(patch, cv::RNG::UNIFORM, 82, 94);
+      patch.copyTo(left(cv::Rect(x - 7, y - 7, 15, 15)));
+    }
+  cv::Mat bright(35, 35, CV_8U);
+  random.fill(bright, cv::RNG::UNIFORM, 20, 240);
+  bright.copyTo(left(cv::Rect(42, 96, 35, 35)));
+  cv::Mat right;
+  const cv::Mat warp = (cv::Mat_<double>(2, 3) << 1, 0, -12, 0, 1, 0);
+  cv::warpAffine(left, right, warp, left.size());
+  StereoFrame weak;
+  weak.id = 1;
+  const auto seeds = StereoFrontend(camera, false, nullptr, model)
+                         .PrepareSeeds({left, right}, weak, 150);
+  size_t dark_support = 0;
+  for (const auto& seed : seeds)
+    if (seed.measurement.pixel.x > 110 &&
+        std::abs(seed.position.z() - 2.5) < .2)
+      ++dark_support;
+  Check(dark_support >= 12,
+        "weak stereo frames need geometrically verified seeds in dark areas");
+
+  StereoFrontend monocular(camera, false, nullptr, model);
+  monocular.RefillMonoCandidates(left, {}, 150);
+  const auto& tracked = monocular.monoCandidates();
+  Check(std::count_if(tracked.begin(), tracked.end(), [](const auto& candidate) {
+          return candidate.pixel.x > 110;
+        }) >= 20,
+        "weak monocular frames need temporal corner candidates in dark areas");
+}
 void InvalidLeftPixelsAreExcluded() {
   using namespace keyframe;
   CameraCalibration c{CameraProjection::kRadTan,
@@ -239,6 +277,7 @@ int main() {
     RearBearingGeometry();
     ModelGeometry();
     ModelFeatureAddition();
+    WeakFrameFindsStereoSeedsOutsideBrightRegion();
     ContextOverridesInvalidNominal();
     InvalidLeftPixelsAreExcluded();
     return 0;

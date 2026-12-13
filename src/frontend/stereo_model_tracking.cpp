@@ -34,7 +34,7 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
   }
   auto pose = frame.pose;
   bool solved = false;
-  cv::Mat rotation, translation, vector, inliers;
+  cv::Mat translation, vector, inliers;
   if (object.size() >= 15) {
     const Camera& camera = model.nominalCamera();
     solved = cv::solvePnPRansac(object, pixels, cv::Mat::eye(3, 3, CV_64F),
@@ -54,8 +54,8 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
       if (inlier(candidate, obs)) out.push_back(obs);
     return out;
   };
-  auto best = accepted(frame.pose);
-  if (solved && inliers.rows >= 15) {
+  const auto pnp_pose = [&] {
+    cv::Mat rotation;
     cv::Rodrigues(vector, rotation);
     CameraPose hypothesis;
     for (int row = 0; row < 3; ++row) {
@@ -63,9 +63,14 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
       for (int col = 0; col < 3; ++col)
         hypothesis.rotation(row, col) = rotation.at<double>(row, col);
     }
-    auto candidate = accepted(hypothesis);
+    return hypothesis;
+  };
+  const auto ransac_pose = solved ? pnp_pose() : frame.pose;
+  auto best = accepted(frame.pose);
+  if (solved && inliers.rows >= 15) {
+    auto candidate = accepted(ransac_pose);
     if (candidate.size() > best.size()) {
-      pose = hypothesis;
+      pose = ransac_pose;
       best = std::move(candidate);
     }
   }
@@ -76,13 +81,7 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
     try {
       if (cv::solvePnP(object, pixels, cv::Mat::eye(3, 3, CV_64F), cv::Mat(),
                        vector, translation, false, cv::SOLVEPNP_ITERATIVE)) {
-        cv::Rodrigues(vector, rotation);
-        CameraPose hypothesis;
-        for (int row = 0; row < 3; ++row) {
-          hypothesis.translation[row] = translation.at<double>(row);
-          for (int col = 0; col < 3; ++col)
-            hypothesis.rotation(row, col) = rotation.at<double>(row, col);
-        }
+        const auto hypothesis = pnp_pose();
         if (hypothesis.rotation.allFinite() &&
             hypothesis.translation.allFinite() &&
             (hypothesis.rotation.transpose() * hypothesis.rotation -
@@ -97,29 +96,13 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
         }
       }
     } catch (const cv::Exception&) {
-      // Degenerate optional recovery must not change the caller's frame.
-      return false;
+      // An ill-conditioned perspective fit can still have a native-pixel seed.
     }
   }
-  if (best.size() < 15 && monocular) {
-    // Motion prediction can be just outside the normal pixel gate while
-    // still providing a useful starting pose. Keep the same strict inlier
-    // check after the robust fit.
-    pose = frame.pose;
-    const Variables variables(pose);
-    const double gate = 4 * costs.noise()->ChiSquareThreshold(2);
-    best.clear();
-    for (const auto& obs : frame.observations) {
-      double squared = 0;
-      if (costs.TrackingResidualSquared(pose, variables, obs,
-                                        points[obs.point].position, squared) &&
-          squared < gate)
-        best.push_back(obs);
-    }
-  }
-  if (best.size() < 15 ||
-      !RefineTrackingPose(costs, pose, best, frame.observations, points, budget,
-                          inlier))
+  const bool tracked = best.size() >= 15 && RefineTrackingPose(
+      costs, pose, best, frame.observations, points, budget, inlier);
+  if (!tracked && !RecoverTrackingPose(costs, frame, solved ? &ransac_pose : nullptr,
+                                      points, budget, inlier, pose, best))
     return false;
   if (diagnostics)
     diagnostics->refined_inliers = static_cast<int>(best.size());

@@ -12,6 +12,12 @@ bool RefineTrackingPose(
     const std::vector<Observation>& measurements,
     const std::vector<Landmark>& points, const TrackingBudget& budget,
     const std::function<bool(const CameraPose&, const Observation&)>& inlier);
+bool RecoverTrackingPose(
+    const StereoFactorFactory& factory, const StereoFrame& frame,
+    const CameraPose* pnp, const std::vector<Landmark>& points,
+    const TrackingBudget& budget,
+    const std::function<bool(const CameraPose&, const Observation&)>& inlier,
+    CameraPose& pose, std::vector<Observation>& inliers);
 }  // namespace keyframe
 
 #endif  // TIGER_VSLAM_POSE_REFINEMENT_INTERNAL_H_

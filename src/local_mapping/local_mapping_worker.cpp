@@ -104,7 +104,7 @@ void LocalMappingWorker::LaunchLandmarkCreation(
         const auto started = std::chrono::steady_clock::now();
         auto& current = work.frames.back();
         auto lk = work.tracker.Propose(gray, current, work.frames, work.points,
-                                       *factory, deferred);
+                                       *factory, deferred, work.candidates);
         for (const auto& match : lk) {
           work.frames[match.host].observations.push_back(
               {-1, match.host_pixel});
@@ -647,6 +647,7 @@ void UpdateLandmarks(const EurocPipelineUpdates& c, const StereoImages& images,
   CrossKeyframeStatistics cross_stats, orb_stats, link_stats;
   size_t created = 0, orb_created = 0, linked = 0;
   const auto& deferred = c.backend.DeferredStereoPixels();
+  const auto& candidates = c.backend.TemporalCandidates(keyframe);
   const auto first_new_point = c.backend.Read().points.size();
   const bool create_landmarks =
       c.config.cross_keyframe_landmarks.value_or(false);
@@ -664,7 +665,7 @@ void UpdateLandmarks(const EurocPipelineUpdates& c, const StereoImages& images,
     const auto map = c.backend.Read();
     const auto matches =
         c.cross_keyframe->Propose(images.left, map.frames.back(), map.frames,
-                                  map.points, *c.factory, deferred);
+                                  map.points, *c.factory, deferred, candidates);
     cross_stats = c.cross_keyframe->statistics();
     if (!matches.empty())
       created = c.backend.CommitCrossKeyframeLandmarks(token, matches);
@@ -688,7 +689,7 @@ void UpdateLandmarks(const EurocPipelineUpdates& c, const StereoImages& images,
   }
   if (c.cross_keyframe)
     c.cross_keyframe->Remember(images.left, c.backend.Read().frames.back(),
-                               deferred, async_creation);
+                               deferred, async_creation, candidates);
   size_t near_weak_stereo = 0;
   if (!deferred.empty() && created + orb_created > 0) {
     for (const auto& o : c.backend.Read().frames.back().observations) {

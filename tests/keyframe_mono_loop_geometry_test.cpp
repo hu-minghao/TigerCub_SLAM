@@ -102,6 +102,20 @@ int main() {
     std::cerr << "FAIL: valid peripheral rays must support a fisheye Sim3\n";
     return 1;
   }
+  for (int i = 0; i < n; ++i) {
+    cur.camera_points[i] *= 1. + .008 * std::sin(i * 1.25);
+  }
+  const auto noisy = VerifyMonoSim3Loop(ref, cur, .02, 300, 15, fisheye.get());
+  for (auto& point : ref.camera_points) point *= 80;
+  for (auto& point : cur.camera_points) point *= 120;
+  const auto rescaled = VerifyMonoSim3Loop(ref, cur, .02, 300, 15, fisheye.get());
+  if (!noisy.accepted || !rescaled.accepted || noisy.inliers != rescaled.inliers ||
+      std::abs(rescaled.constraint.scale - noisy.constraint.scale * 1.5) > 1e-9 ||
+      (rescaled.current_from_reference.translation -
+       120 * noisy.current_from_reference.translation).norm() > 1e-8) {
+    std::cerr << "FAIL: noisy monocular loop depends on arbitrary map units\n";
+    return 1;
+  }
   std::cout << "mono loop sim3 OK\n";
   return 0;
 }

@@ -55,13 +55,15 @@ int main(int argc, char** argv) {
           "disabled/normal/saturated deadline calculation");
     const std::filesystem::path output = argv[1];
     Check(!std::filesystem::exists(output), "rejection output must not exist");
+    Cli({"tiger_vslam", "--lk-orb-threshold", "257"},
+        "--lk-orb-threshold must be between 0 and 256");
     if (LoopVocabulary::Available() &&
         std::filesystem::is_regular_file(kDefaultMapVocabularyPath)) {
       StereoConfig mono;
       mono.monocular = true;
       const auto resolved_mono = ValidateStereoPipelineConfig(mono);
       Check(resolved_mono.cross_keyframe_landmarks == false &&
-                !resolved_mono.anchor_tracking,
+                !resolved_mono.anchor_tracking && resolved_mono.ba_iterations == 8,
             "monocular defaults must not enable stereo matching");
       auto mono_fallback = mono;
       mono_fallback.long_term_fallback_input = "existing_stereo_map.bin";
@@ -70,8 +72,12 @@ int main(int argc, char** argv) {
       const auto raw_mono = ValidateStereoPipelineConfig(mono);
       Check(raw_mono.monocular && raw_mono.image_mode == StereoImageMode::kRawModel &&
                 raw_mono.cross_keyframe_landmarks == false &&
-                raw_mono.async_loop_keyframe_stride == 1,
+                raw_mono.async_loop_keyframe_stride == 1 &&
+                raw_mono.ba_iterations == 16,
             "raw monocular must use the shared live mapping and loop path");
+      mono.ba_iterations = 8;
+      Check(ValidateStereoPipelineConfig(mono).ba_iterations == 8,
+            "explicit local BA iterations must override the raw mono default");
       for (auto mode :
            {StereoImageMode::kRectified, StereoImageMode::kRawModel}) {
         StereoConfig requested;

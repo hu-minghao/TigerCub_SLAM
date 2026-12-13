@@ -16,6 +16,7 @@
 
 #include "tiger_vslam/camera_model.h"
 #include "tiger_vslam/observation_noise.h"
+#include "tiger_vslam/temporal_orb_appearance.h"
 #include "tiger_vslam/tracking_budget.h"
 
 namespace keyframe {
@@ -80,7 +81,7 @@ struct StereoConfig {
   std::optional<int> features;
   int keyframe_gap = 5;
   int ba_window = 10;
-  int ba_iterations = 8;
+  std::optional<int> ba_iterations;
   int global_iterations = 30;
   int max_frames = 0;
   bool bundle_adjustment = true;
@@ -90,6 +91,8 @@ struct StereoConfig {
   bool save_map = false;
   bool save_long_term_map = false;
   bool anchor_tracking = true;
+  bool temporal_orb_check = false;
+  int temporal_orb_max_hamming = kDefaultTemporalOrbHamming;
   bool multiview_triangulation = false;
   bool photometric_stereo = false;
   bool photometric_bundle = false;
@@ -230,7 +233,8 @@ class StereoFrontend {
   std::vector<Observation> Track(const cv::Mat& previous,
                                  const cv::Mat& current,
                                  const std::vector<Observation>& features,
-                                 double exposure_gain = 1) const;
+                                 double exposure_gain = 1,
+                                 const std::vector<cv::Point2f>& predictions = {}) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;
@@ -248,10 +252,20 @@ class StereoFrontend {
   // handed to local mapping at keyframes for delayed triangulation.
   void TrackMonoCandidates(const StereoImages& previous,
                            const StereoImages& current,
-                           const std::vector<Observation>& mapped);
+                           const std::vector<Observation>& mapped,
+                           OrbAppearanceChecks* appearance = nullptr,
+                           std::vector<cv::Point2f>* drifted = nullptr,
+                           int max_hamming = kDefaultTemporalOrbHamming);
+  size_t RedetectDriftedCorners(const cv::Mat& image,
+                               const std::vector<Observation>& mapped,
+                               const std::vector<cv::Point2f>& drifted,
+                               size_t candidate_limit);
   void RefillMonoCandidates(const cv::Mat& image,
                             const std::vector<Observation>& mapped,
                             int target);
+  void RefillTemporalCandidates(const cv::Mat& image,
+                            const std::vector<Observation>& mapped,
+                            int capacity);
   const std::vector<MonoCandidate>& monoCandidates() const {
     return mono_candidates_;
   }
@@ -261,7 +275,9 @@ class StereoFrontend {
   std::shared_ptr<const StereoModelContext> raw_context_;
   bool photometric_stereo_ = false;
   FeatureParallelExecutor* parallel_ = nullptr;
+  // Also holds replacement tracks awaiting stereo matching when enabled.
   std::vector<MonoCandidate> mono_candidates_;
+  TemporalOrbAppearance mono_candidate_appearance_;
   uint64_t next_mono_candidate_ = 1;
 };
 struct PoseDiagnostics {

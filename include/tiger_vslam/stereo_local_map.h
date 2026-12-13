@@ -1,6 +1,7 @@
 #ifndef TIGER_VSLAM_STEREO_LOCAL_MAP_H_
 #define TIGER_VSLAM_STEREO_LOCAL_MAP_H_
 #include <map>
+#include <unordered_set>
 
 #include "tiger_vslam/local_map_snapshot.h"
 #include "tiger_vslam/stereo_loop.h"
@@ -22,7 +23,9 @@ class RecentMapTracker {
              const LocalMapSnapshot& snapshot, StereoFrontend& frontend,
              const StereoOptimizer& optimizer,
              const std::function<void(StereoFrame&)>& prepare,
-             TrackingWorkStatistics* statistics = nullptr) const;
+             TrackingWorkStatistics* statistics = nullptr,
+             const std::unordered_set<int>& excluded_points = {},
+             PoseDiagnostics* recovery_pose = nullptr) const;
   int Refine(const StereoImages& images, StereoFrame& current,
              const std::vector<StereoFrame>& history,
              const std::vector<Landmark>& points) const;

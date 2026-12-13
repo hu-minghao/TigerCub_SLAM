@@ -4,10 +4,52 @@
 #include "keyframe_frontend_fixture.h"
 #include "keyframe_seed_fixture.h"
 #include "tiger_vslam/frame_tracker.h"
+#include "tiger_vslam/raw_stereo_frontend.h"
+#include "tiger_vslam/temporal_orb_appearance.h"
 
 namespace {
 using namespace keyframe;
 using keyframe_test::Check;
+void AppearanceRejectsDrift() {
+  cv::Mat initial(120, 160, CV_8UC1), different(initial.size(), initial.type());
+  cv::RNG random(17);
+  random.fill(initial, cv::RNG::UNIFORM, 0, 256);
+  random.fill(different, cv::RNG::UNIFORM, 0, 256);
+  const cv::Point2f point(82, 61), border(4, 4);
+  TemporalOrbAppearance appearance;
+  OrbAppearanceChecks counts;
+  const std::vector<TemporalAppearanceObservation> tracks{
+      {4, point, point}, {8, border, border}};
+  const auto same = appearance.Check(initial, initial, tracks, counts);
+  Check(same[0] == OrbAppearance::kConsistent &&
+            same[1] == OrbAppearance::kConsistent && counts.compared == 1,
+        "consistent appearance and unmeasurable border tracks must pass");
+  const auto changed = appearance.Check(different, different, tracks, counts, 112);
+  Check(changed[0] == OrbAppearance::kChanged &&
+            changed[1] == OrbAppearance::kConsistent,
+        "an old appearance mismatch with a consistent recent view must remain trackable");
+  const auto abrupt = appearance.Check(initial, different, tracks, counts, 112);
+  Check(abrupt[0] == OrbAppearance::kAbruptChange,
+        "disagreement with both views must flag an abrupt appearance change");
+  const auto conservative = appearance.Check(initial, different, tracks, counts);
+  Check(conservative[0] == OrbAppearance::kConsistent,
+        "the default Hamming limit must allow borderline differences");
+  appearance.Forget(tracks.front().track);
+  const auto reacquired = appearance.Check(different, different, tracks, counts);
+  Check(reacquired[0] == OrbAppearance::kConsistent,
+        "a restarted track must seed its appearance from the new view");
+  StereoFrontend frontend(Camera{});
+  Check(frontend.RedetectDriftedCorners(different, {{-1, border}}, {point}, 4) == 1,
+        "a rejected temporal match must trigger a new corner in the current image");
+  const auto& replacement = frontend.monoCandidates().front();
+  Check(replacement.track != tracks.front().track &&
+            cv::norm(replacement.pixel - point) <= 25,
+        "replacement must have a fresh ID near the rejected observation");
+  const auto stereo = DetectStereoSeedCorners(different, {}, 4,
+                                               frontend.monoCandidates());
+  Check(stereo.size() > 1 && stereo.front() == replacement.pixel,
+        "stereo seed matching must prioritize replacement corners and retain a fallback");
+}
 std::shared_ptr<const LocalMapSnapshot> Snapshot(
     const FrameTracker& tracker, const std::vector<StereoFrame>& history,
     const std::vector<Landmark>& points, const StereoFactorFactory& factory,
@@ -35,6 +77,8 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
   StereoConfig config;
   config.image_mode = mode;
   config.stereo_temporal_cycle = true;
+  config.temporal_orb_check = true;
+  config.temporal_orb_max_hamming = 112;
   auto geometry = std::make_shared<const StereoObservationGeometry>(
       reader.camera(), reader.physicalModel(), reader.model(),
       reader.leftGeometry(), reader.rightGeometry());
@@ -103,6 +147,9 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
             result.diagnostics.accepted.size() ==
                 result.tracking.frame.observations.size(),
         "tracking diagnostics lost");
+  Check(result.tracking.work.orb_appearance_compared > 0 &&
+            result.tracking.work.orb_appearance_rejected == 0,
+        "temporal ORB must verify repeat observations in both image models");
   Check(history.size() == snapshot.size() &&
             points.size() == point_snapshot.size(),
         "tracking changed map sizes");
@@ -146,8 +193,31 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
   Check(copy.frame.observations.size() >= 30 &&
             history[0].observations.size() == initial.observations.size(),
         "tracking result aliases mutable frame storage");
+  StereoImages changed = images;
+  changed.left = images.left.clone();
+  changed.right = images.right.clone();
+  for (auto* image : {&changed.left, &changed.right}) {
+    auto region = (*image)(cv::Rect(0, 0, image->cols / 2, image->rows));
+    cv::bitwise_not(region, region);
+  }
+  auto changed_history = history;
+  changed_history.push_back(copy.frame);
+  const auto appearance_checked = tracker.Process(
+      {2, copy.frame.timestamp + 50000000, changed, changed},
+      Snapshot(tracker, changed_history, points, *factory, config), callbacks,
+      telemetry);
+  Check(appearance_checked.tracking.pose_valid &&
+            appearance_checked.tracking.work.orb_anchor_changes > 0 &&
+            appearance_checked.tracking.work.orb_geometry_retained > 0,
+        "geometrically consistent observations must survive an appearance change");
   const StereoImages blank{cv::Mat::zeros(images.left.size(), CV_8U),
                            cv::Mat::zeros(images.right.size(), CV_8U)};
+  const auto recovered = tracker.Process(
+      {1, reader.timestamps()[1], images, blank},
+      Snapshot(tracker, history, points, *factory, config), callbacks, telemetry);
+  Check(recovered.tracking.pose_valid && !recovered.tracking.relocalized &&
+            recovered.tracking.frame.observations.size() >= 30,
+        "stereo must recover mapped observations when temporal flow has no image support");
   auto failed =
       tracker.Process({1, reader.timestamps()[1], blank, images},
                       Snapshot(tracker, history, points, *factory, config),
@@ -274,6 +344,7 @@ int main(int argc, char** argv) {
     Check(argc == 2, "root required");
     keyframe_test::Fixture(argv[1]);
     cv::setNumThreads(1);
+    AppearanceRejectsDrift();
     for (auto mode :
          {StereoImageMode::kRawModel, StereoImageMode::kRectified}) {
       cv::setRNGSeed(7);

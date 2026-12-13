@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(tiger_vslam VERSION 0.0.1 LANGUAGES CXX)
+project(tiger_vslam VERSION 0.0.2 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "Use an out-of-source build: cmake -S . -B build")

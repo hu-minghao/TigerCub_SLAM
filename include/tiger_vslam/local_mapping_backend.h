@@ -149,6 +149,7 @@ class LocalMappingBackend {
     CheckAvailable();
     return deferred_stereo_pixels_;
   }
+  const std::vector<MonoCandidate>& TemporalCandidates(int keyframe) const;
   size_t CommitCrossKeyframeLinks(const LocalMapToken& source,
                                   const std::vector<CrossKeyframeLink>& links);
   bool Cancel(KeyframeTicket ticket, const std::string& reason);

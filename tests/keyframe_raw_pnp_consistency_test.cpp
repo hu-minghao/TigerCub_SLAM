@@ -133,7 +133,9 @@ void Normal(const Fixture& f) {
   }
   const StereoOptimizer optimizer(f.context->nominalCamera(), f.factory);
   auto comparison = frame;
+  auto weak_stereo = frame;
   frame.pose = {};
+  weak_stereo.pose = {};
   comparison.pose.rotation *= 2;
   comparison.pose.translation.x() = std::numeric_limits<double>::quiet_NaN();
   PoseDiagnostics first_diagnostics, second_diagnostics;
@@ -160,6 +162,28 @@ void Normal(const Fixture& f) {
             (frame.pose.rotation - Matrix3::Identity()).norm() < 1e-5 &&
             (comparison.pose.rotation - Matrix3::Identity()).norm() < 1e-5,
         "Supported normal EPNP path must remain independent of prior");
+
+  // A left-image consensus can disagree with the right image. The ordinary
+  // seed then has no strict stereo inliers, even when fitting both views can
+  // recover enough support. Gross right-image outliers must still be rejected.
+  for (auto& observation : weak_stereo.observations) {
+    observation.right_y += observation.point < 52 ? 4 : 18;
+    Check(!f.factory->Inlier(weak_stereo.pose, observation,
+                            points.at(observation.point), 2.5),
+          "The initial left PnP solution must fail native stereo verification");
+  }
+  PoseDiagnostics retry_diagnostics;
+  cv::setRNGSeed(7);
+  Check(optimizer.Track(weak_stereo, points, &retry_diagnostics),
+        "Native stereo refinement must recover from a weak PnP seed");
+  Check(retry_diagnostics.ransac_inliers == 60 &&
+            weak_stereo.observations.size() >= 40,
+        "Native recovery must produce strict support from the fitted pose");
+  for (const auto& observation : weak_stereo.observations)
+    Check(observation.point < 52 &&
+              f.factory->Inlier(weak_stereo.pose, observation,
+                                points.at(observation.point), 2.5),
+          "Native recovery must reject gross outliers and keep strict inliers");
 }
 }  // namespace
 int main(int argc, char** argv) {

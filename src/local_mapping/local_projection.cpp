@@ -5,6 +5,7 @@
 #include <unordered_set>
 
 #include "tiger_vslam/keyframe_neighborhood.h"
+#include "tiger_vslam/exposure_temporal_flow.h"
 #include "tiger_vslam/stereo_local_map.h"
 #include "tiger_vslam/stereo_patch_geometry.h"
 namespace keyframe {
@@ -24,12 +25,13 @@ double Sample(const cv::Mat& image, const Eigen::Vector2d& p) {
 bool PatchConsistent(const StereoModelContext& context,
                      const CameraPose& relative, const Vector3& host_point,
                      const cv::Point2f& host_pixel, const cv::Point2f& tracked,
-                     const cv::Mat& host, const cv::Mat& current, double gain) {
+                     const cv::Mat& host, const cv::Mat& current) {
   Eigen::Vector2d center;
   if (!WarpHostPixel(context, relative, host_point,
                      {host_pixel.x, host_pixel.y}, center))
     return false;
-  double sum = 0, sum_squared = 0;
+  double source_sum = 0, target_sum = 0, source_squared = 0,
+         target_squared = 0, cross = 0;
   int count = 0;
   for (int y = -3; y <= 3; ++y)
     for (int x = -3; x <= 3; ++x) {
@@ -40,14 +42,20 @@ bool PatchConsistent(const StereoModelContext& context,
       warped += Eigen::Vector2d(tracked.x, tracked.y) - center;
       const Eigen::Vector2d source(host_pixel.x + x, host_pixel.y + y);
       if (!Inside(warped, current) || !Inside(source, host)) return false;
-      const double residual =
-          gain * Sample(current, warped) - Sample(host, source);
-      sum += residual;
-      sum_squared += residual * residual;
+      const double a = Sample(host, source), b = Sample(current, warped);
+      if (a < 5 || b < 5 || a > 250 || b > 250) continue;
+      source_sum += a;
+      target_sum += b;
+      source_squared += a * a;
+      target_squared += b * b;
+      cross += a * b;
       ++count;
     }
-  return std::sqrt(
-             std::max(0., sum_squared / count - std::pow(sum / count, 2))) < 18;
+  if (count < 25) return false;
+  const double source_var = source_squared - source_sum * source_sum / count;
+  const double target_var = target_squared - target_sum * target_sum / count;
+  return source_var > count * 16 && target_var > count * 16 &&
+         (cross - source_sum * target_sum / count) > .83 * std::sqrt(source_var * target_var);
 }
 }  // namespace
 RecentMapTracker::RecentMapTracker(
@@ -77,7 +85,9 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
                              StereoFrontend& frontend,
                              const StereoOptimizer& optimizer,
                              const std::function<void(StereoFrame&)>& prepare,
-                             TrackingWorkStatistics* statistics) const {
+                             TrackingWorkStatistics* statistics,
+                             const std::unordered_set<int>& excluded_points,
+                             PoseDiagnostics* recovery_pose) const {
   if (!factory_ || !prepare)
     throw std::invalid_argument(
         "Local projection requires preparation and bound factory");
@@ -98,7 +108,8 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
           : budget_.max_observations - current_size;
   const size_t addition_cap =
       std::min(remaining, static_cast<size_t>(budget_.max_local_additions));
-  if (addition_cap < 10) return finish(0);
+  const size_t minimum_added = recovery_pose ? 5 : 10;
+  if (addition_cap < minimum_added) return finish(0);
   const auto& context = *factory_->geometry()->workingModel();
   std::unordered_set<int> present, considered, added;
   for (const auto& observation : current.observations) {
@@ -109,7 +120,7 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
   eligible.reserve(images_.size());
   for (const auto& entry : images_) {
     const auto* host = snapshot.FindFrame(entry.first);
-    if (!host || current.timestamp - host->timestamp < 300000000 ||
+    if (!host || current.timestamp - host->timestamp < (recovery_pose ? 1 : 300000000) ||
         current.timestamp - host->timestamp > 4000000000LL) {
       ++work.skipped_hosts;
       continue;
@@ -142,27 +153,14 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
     const auto* host = snapshot.FindFrame(id);
     const auto& host_image = images_.at(id).image;
     const auto relative = Compose(current.pose, Inverse(host->pose));
-    cv::Mat compensated = images.left;
-    double gain = 1;
-    if (context_ && !host->observations.empty() &&
-        host->observations.front().binding) {
-      const double exposure =
-          host->observations.front().binding->exposure_seconds[0];
-      if (exposure > 0 && images.left_exposure_seconds > 0)
-        gain = exposure / images.left_exposure_seconds;
-      if (gain != 1) {
-        cv::Mat scaled;
-        images.left.convertTo(scaled, CV_8U, gain);
-        compensated = std::move(scaled);
-      }
-    }
     std::vector<cv::Point2f> before, after;
     std::vector<int> ids;
     std::vector<Vector3> host_points;
     for (const auto& observation : host->observations) {
       const auto* point = snapshot.FindPoint(observation.point);
       if (!point || present.count(point->canonical_id) ||
-          !considered.insert(point->canonical_id).second)
+          excluded_points.count(point->canonical_id) ||
+          (!recovery_pose && !considered.insert(point->canonical_id).second))
         continue;
       if (candidates >= static_cast<size_t>(budget_.max_local_candidates)) {
         work.truncated = true;
@@ -188,18 +186,25 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
       std::vector<float> errors;
       const cv::TermCriteria criteria(
           cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 40, .001);
-      cv::calcOpticalFlowPyrLK(host_image, compensated, before, after, valid,
+      cv::calcOpticalFlowPyrLK(host_image, images.left, before, after, valid,
                                errors, {21, 21}, 3, criteria,
                                cv::OPTFLOW_USE_INITIAL_FLOW);
-      cv::calcOpticalFlowPyrLK(compensated, host_image, after, reverse, back,
+      cv::calcOpticalFlowPyrLK(images.left, host_image, after, reverse, back,
                                errors, {21, 21}, 3, criteria,
                                cv::OPTFLOW_USE_INITIAL_FLOW);
       std::vector<Observation> observations;
       for (size_t i = 0; i < ids.size(); ++i) {
         if (!valid[i] || !back[i] || cv::norm(reverse[i] - before[i]) >= .6 ||
-            cv::norm(after[i] - projected[i]) > 2 ||
-            !PatchConsistent(context, relative, host_points[i], before[i],
-                             after[i], host_image, images.left, gain))
+            cv::norm(after[i] - projected[i]) > 2) {
+          after[i] = projected[i];
+          if (!RefinePhotometricPatch(host_image, images.left, before[i], after[i],
+                                      recovery_pose ? 6 : 3)) continue;
+          auto backward = before[i];
+          if (!RefinePhotometricPatch(images.left, host_image, after[i], backward, 2) ||
+              cv::norm(backward - before[i]) >= .6) continue;
+        }
+        if (!PatchConsistent(context, relative, host_points[i], before[i],
+                             after[i], host_image, images.left))
           continue;
         if (std::any_of(merged.observations.begin(), merged.observations.end(),
                         [&](const Observation& o) {
@@ -219,7 +224,8 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
           work.truncated = true;
           break;
         }
-        if (observation.right < 0 || !present.insert(observation.point).second)
+        if ((!recovery_pose && observation.right < 0) ||
+            !present.insert(observation.point).second)
           continue;
         merged.observations.push_back(observation);
         added.insert(observation.point);
@@ -229,19 +235,21 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
         added.size() >= addition_cap)
       break;
   }
-  if (added.size() < 10) return finish(0);
+  if (added.size() < minimum_added) return finish(0);
   prepare(merged);
+  PoseDiagnostics diagnostics;
   if (!optimizer.TrackWithPointLookup(
-          merged, [&](int id) { return snapshot.Point(id); }) ||
-      (merged.pose.Center() - current.pose.Center()).norm() >= .1 ||
+          merged, [&](int id) { return snapshot.Point(id); }, &diagnostics) ||
+      (merged.pose.Center() - current.pose.Center()).norm() >= (recovery_pose ? .3 : .1) ||
       Eigen::AngleAxisd(merged.pose.rotation *
                         current.pose.rotation.transpose())
-              .angle() >= .03)
+              .angle() >= (recovery_pose ? .12 : .03))
     return finish(0);
   int accepted = 0;
   for (const auto& observation : merged.observations)
     accepted += static_cast<int>(added.count(observation.point));
-  if (accepted < 10) return finish(0);
+  if (accepted < static_cast<int>(minimum_added)) return finish(0);
+  if (recovery_pose) *recovery_pose = diagnostics;
   current = std::move(merged);
   return finish(accepted);
 }

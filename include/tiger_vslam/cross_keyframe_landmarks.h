@@ -57,12 +57,14 @@ class CrossKeyframeTracker {
   struct Work;
   void Remember(const cv::Mat& gray, const StereoFrame& committed,
                 const std::vector<cv::Point2f>& deferred = {},
-                bool defer_detection = false);
+                bool defer_detection = false,
+                const std::vector<MonoCandidate>& candidates = {});
   std::vector<CrossKeyframeMatch> Propose(
       const cv::Mat& current_gray, const StereoFrame& current,
       const std::vector<StereoFrame>& frames,
       const std::vector<Landmark>& points, const StereoFactorFactory& factory,
-      const std::vector<cv::Point2f>& deferred = {});
+      const std::vector<cv::Point2f>& deferred = {},
+      const std::vector<MonoCandidate>& candidates = {});
   const CrossKeyframeStatistics& statistics() const { return statistics_; }
   std::vector<CrossKeyframeMatch> ProposeOrb(
       const cv::Mat& current_gray, const StereoFrame& current,
@@ -92,6 +94,7 @@ class CrossKeyframeTracker {
     int id;
     cv::Mat gray;
     std::shared_ptr<CachedCorners> corners;
+    std::vector<MonoCandidate> candidates;
   };
   static const std::vector<cv::Point2f>& Corners(const CachedKeyframe& cached,
                                                  const StereoFrame& frame);
@@ -109,6 +112,7 @@ struct CrossKeyframeTracker::Work {
   std::vector<StereoFrame> frames;
   std::vector<Landmark> points;
   std::vector<int> frame_ids;
+  std::vector<MonoCandidate> candidates;
 };
 }  // namespace keyframe
 #endif  // TIGER_VSLAM_CROSS_KEYFRAME_LANDMARKS_H_

@@ -2,6 +2,13 @@
 #define TIGER_VSLAM_RAW_STEREO_FRONTEND_H_
 #include "tiger_vslam/euroc.h"
 namespace keyframe {
+constexpr size_t kWeakTrackingObservations = 75;
+
+void AppendContrastCorners(const cv::Mat& image, const StereoFrame& reserved,
+                           int limit, std::vector<cv::Point2f>& corners);
+std::vector<cv::Point2f> DetectStereoSeedCorners(
+    const cv::Mat& image, const StereoFrame& frame, int needed,
+    const std::vector<MonoCandidate>& priority);
 // Geometry authority for explicitly selected raw sensor pixels.
 class RawStereoFrontend {
  public:
@@ -13,7 +20,8 @@ class RawStereoFrontend {
   std::vector<Observation> Track(const cv::Mat& previous,
                                  const cv::Mat& current,
                                  const std::vector<Observation>& features,
-                                 double previous_over_current_gain) const;
+                                 double previous_over_current_gain,
+                                 const std::vector<cv::Point2f>& predictions = {}) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;
@@ -24,8 +32,8 @@ class RawStereoFrontend {
                                        const StereoFrame& frame,
                                        int target) const;
   std::vector<StereoSeed> PrepareSeeds(StereoLkPyramids& stereo_flow,
-                                       const StereoFrame& frame,
-                                       int target) const;
+      const StereoFrame& frame, int target,
+      const std::vector<MonoCandidate>& priority = {}) const;
 
  private:
   void MatchStereoAndTriangulate(StereoLkPyramids& stereo_flow,

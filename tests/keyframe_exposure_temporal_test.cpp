@@ -48,7 +48,7 @@ void Gain(double gain) {
       keyframe::Camera{}, false, nullptr,
       std::make_shared<keyframe::StereoModelContext>(
           keyframe::Camera{300, 300, 160, 120, .1}, 320, 240));
-  const auto after = frontend.Track(old, changed, before, 1.0 / gain);
+  const auto after = frontend.Track(old, changed, before);
   int correct = 0;
   for (const auto& obs : after) {
     const auto& previous = *std::find_if(
@@ -61,7 +61,7 @@ void Gain(double gain) {
             << " tracks=" << after.size() << " correct=" << correct << '\n';
   Check(correct >= static_cast<int>(before.size() * .90),
         "Temporal frontend must retain accurate tracks across exposure gain");
-  keyframe::StereoTemporalCycle cycle(old, changed, before, true, 1.0 / gain);
+  keyframe::StereoTemporalCycle cycle(old, changed, before, true);
   std::vector<keyframe::Observation> matched;
   for (const auto& obs : before) {
     auto current = obs;
@@ -148,6 +148,27 @@ void OcclusionDoesNotCreateMatches() {
           "Occluded features must not become matches under gain compensation");
   }
 }
+void PredictedPatchUsesLocalBrightness() {
+  const auto before = Texture();
+  cv::Mat moved, current;
+  const cv::Point2f shift(5.25f, -2.25f);
+  const cv::Mat warp = (cv::Mat_<double>(2, 3) << 1, 0, shift.x, 0, 1, shift.y);
+  cv::warpAffine(before, moved, warp, before.size());
+  moved.convertTo(current, CV_8U, .6, 38);
+  int recovered = 0;
+  for (const auto& feature : Features(before)) {
+    auto predicted = feature.pixel + shift + cv::Point2f(1, -1);
+    if (keyframe::RefinePhotometricPatch(before, current, feature.pixel,
+                                        predicted, 3) &&
+        cv::norm(predicted - feature.pixel - shift) < .5)
+      ++recovered;
+  }
+  Check(recovered > 50, "Projected patches must recover subpixel motion with local gain and bias");
+  const cv::Mat flat(before.size(), CV_8U, cv::Scalar(50));
+  cv::Point2f prediction(100, 100);
+  Check(!keyframe::RefinePhotometricPatch(flat, current, prediction, prediction, 3),
+        "An untextured reference patch must not become a new observation");
+}
 void RecoveredRightTrackFailureIsMonocular() {
   const auto previous = Texture();
   const auto current = cv::Mat::zeros(previous.size(), CV_8UC1);
@@ -171,6 +192,7 @@ int main() {
     Gain(2.0);
     StableAndInvalidInputs();
     OcclusionDoesNotCreateMatches();
+    PredictedPatchUsesLocalBrightness();
     std::cout << "Exposure temporal checks passed\n";
     return 0;
   } catch (const std::exception& error) {

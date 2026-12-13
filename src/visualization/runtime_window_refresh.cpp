@@ -28,8 +28,9 @@ QString Drift(const RuntimeSnapshot& s) {
   const auto& drift = s.online_pose->map_from_odom;
   const double degrees = std::abs(Eigen::AngleAxisd(drift.rotation).angle()) *
                          180 / std::acos(-1.0);
-  return QString("%1 m / %2°")
+  return QString("%1 %2 / %3°")
       .arg(drift.translation.norm(), 0, 'f', 3)
+      .arg(s.relative_scale ? "地图单位" : "m")
       .arg(degrees, 0, 'f', 2);
 }
 const char* TrackingTone(const RuntimeSnapshot& s) {

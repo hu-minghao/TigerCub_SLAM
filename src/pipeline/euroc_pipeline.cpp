@@ -99,7 +99,9 @@ static void ProcessStereo(const StereoSequence& reader,
       << "frame,map_revision,geometry_generation,reference_timestamp,"
          "snapshot_frames,snapshot_points,snapshot_observations,"
          "observations_dropped,projection_attempts,added_observations,"
-         "skipped_hosts,truncated,soft_time_exceeded,quality_ranked_frames\n";
+         "skipped_hosts,truncated,soft_time_exceeded,quality_ranked_frames,"
+         "orb_appearance_compared,orb_appearance_rejected,orb_corners_redetected,"
+         "orb_anchor_changes,orb_geometry_retained\n";
   const auto write_budget = [&](const TrackingResult& result) {
     const auto& w = result.work;
     budget_log << result.frame.id << "," << result.map_version.value_or(0)
@@ -110,6 +112,9 @@ static void ProcessStereo(const StereoSequence& reader,
                << "," << w.projection_attempts << "," << w.added_observations
                << "," << w.skipped_hosts << "," << w.truncated << ","
                << w.soft_time_exceeded << "," << w.quality_ranked_frames
+               << "," << w.orb_appearance_compared << "," << w.orb_appearance_rejected
+               << "," << w.orb_corners_redetected
+               << "," << w.orb_anchor_changes << "," << w.orb_geometry_retained
                << "\n";
     budget_log.flush();
   };
@@ -306,12 +311,8 @@ static void ProcessStereo(const StereoSequence& reader,
             auto next = reader.Read(check);
             verified.id = check;
             verified.timestamp = reader.timestamps()[check];
-            const double gain = raw && last_image.left_exposure_seconds > 0 &&
-                                       next.left_exposure_seconds > 0
-                ? last_image.left_exposure_seconds / next.left_exposure_seconds
-                : 1.;
             verified.observations = frontend.Track(
-                last_image.left, next.left, verified.observations, gain);
+                last_image.left, next.left, verified.observations);
             publisher.Stamp(verified, next.left_exposure_seconds);
             supported = verified.observations.size() >= minimum_support &&
                         optimizer.Track(verified, seed_map) &&

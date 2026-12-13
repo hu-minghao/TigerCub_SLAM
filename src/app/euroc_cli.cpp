@@ -95,7 +95,7 @@ int RunEuroc(int argc, char** argv) {
              "--gui --no-gui "
              "--monocular  Monocular frontend (EuRoC cam0, arbitrary scale)\n"
              "  --baseline --dense-local-ba "
-             "--anchor-tracking "
+             "--anchor-tracking --lk-orb-check --no-lk-orb-check --lk-orb-threshold BITS "
              "--multiview --model-multiview --photometric-stereo "
              "--photometric-ba "
              "--stereo-cycle --local-map "
@@ -248,6 +248,12 @@ int RunEuroc(int argc, char** argv) {
       config.save_map = true;
     else if (arg == "--save-long-term-map")
       config.save_long_term_map = true;
+    else if (arg == "--lk-orb-check")
+      config.temporal_orb_check = true;
+    else if (arg == "--no-lk-orb-check")
+      config.temporal_orb_check = false;
+    else if (arg == "--lk-orb-threshold")
+      config.temporal_orb_max_hamming = std::stoi(value());
     else if (arg == "--anchor-tracking")
       config.anchor_tracking = true;
     else if (arg == "--multiview")
@@ -392,7 +398,7 @@ int RunEuroc(int argc, char** argv) {
   const int feature_target = EffectiveFeatureTarget(config);
   if ((!sequence && dataset.empty()) || feature_target < 100 ||
       feature_target > 5000 || config.keyframe_gap < 1 ||
-      config.ba_window < 2 || config.ba_iterations < 1 ||
+      config.ba_window < 2 || EffectiveLocalBaIterations(config) < 1 ||
       config.global_iterations < 1 || config.max_frames < 0 ||
       config.frontend_threads < 1 || config.frontend_threads > 8 ||
       config.backend_threads < 1 || config.backend_threads > 4 ||

@@ -25,12 +25,15 @@ const cv::TermCriteria kCriteria(cv::TermCriteria::COUNT |
 std::vector<Observation> RawStereoFrontend::Track(
     const cv::Mat& previous, const cv::Mat& current,
     const std::vector<Observation>& features,
-    double previous_over_current_gain) const {
+    double previous_over_current_gain,
+    const std::vector<cv::Point2f>& predictions) const {
   if (features.empty()) return {};
   std::vector<cv::Point2f> before, after, reverse;
   for (const auto& feature : features) before.push_back(feature.pixel);
-  auto flow = ExposureTemporalFlow(previous, current, before, false,
-                                   previous_over_current_gain);
+  auto flow = previous_over_current_gain == 1.
+                  ? ImageTemporalFlow(previous, current, before, false, predictions)
+                  : ExposureTemporalFlow(previous, current, before, false,
+                                         previous_over_current_gain);
   after = std::move(flow.forward);
   std::vector<Observation> result;
   for (size_t i = 0; i < features.size(); ++i)
@@ -146,17 +149,17 @@ std::vector<StereoSeed> RawStereoFrontend::PrepareSeeds(
 }
 
 std::vector<StereoSeed> RawStereoFrontend::PrepareSeeds(
-    StereoLkPyramids& stereo_flow, const StereoFrame& frame, int target) const {
+    StereoLkPyramids& stereo_flow, const StereoFrame& frame, int target,
+    const std::vector<MonoCandidate>& priority) const {
   const int needed = target - static_cast<int>(frame.observations.size());
   if (needed <= 0) return {};
   const auto& images = stereo_flow.images();
-  cv::Mat mask(images.left.size(), CV_8U, cv::Scalar(0));
-  if (mask.cols <= 30 || mask.rows <= 30) return {};
-  mask(cv::Rect(15, 15, mask.cols - 30, mask.rows - 30)).setTo(255);
-  for (const auto& feature : frame.observations)
-    cv::circle(mask, feature.pixel, 9, cv::Scalar(0), -1);
-  std::vector<cv::Point2f> corners;
-  cv::goodFeaturesToTrack(images.left, corners, needed, .008, 10, mask, 5);
+  auto corners = DetectStereoSeedCorners(images.left, frame, needed, priority);
+  // On weak frames, global corner ranking can concentrate points in bright
+  // regions. Use local contrast only to propose corners for the raw-image
+  // subpixel refinement and stereo geometry checks below.
+  if (frame.id > 0 && frame.observations.size() < kWeakTrackingObservations)
+    AppendContrastCorners(images.left, frame, 2 * needed, corners);
   if (corners.empty()) return {};
   cv::cornerSubPix(images.left, corners, {4, 4}, {-1, -1}, kCriteria);
   std::vector<Observation> added;
@@ -164,7 +167,7 @@ std::vector<StereoSeed> RawStereoFrontend::PrepareSeeds(
   std::vector<Vector3> triangulated(added.size());
   MatchStereoAndTriangulate(stereo_flow, added, true, &triangulated);
   std::vector<StereoSeed> seeds;
-  for (size_t i = 0; i < added.size(); ++i)
+  for (size_t i = 0; i < added.size() && static_cast<int>(seeds.size()) < needed; ++i)
     if (added[i].right >= 0) seeds.push_back({added[i], triangulated[i]});
   return seeds;
 }

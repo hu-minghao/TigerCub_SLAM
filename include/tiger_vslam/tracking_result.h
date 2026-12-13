@@ -23,6 +23,9 @@ struct TrackingWorkStatistics {
   size_t projection_attempts = 0, added_observations = 0, skipped_hosts = 0;
   size_t observations_dropped = 0, quality_ranked_frames = 0;
   size_t snapshot_frames = 0, snapshot_points = 0, snapshot_observations = 0;
+  size_t orb_appearance_compared = 0, orb_appearance_rejected = 0;
+  size_t orb_corners_redetected = 0;
+  size_t orb_anchor_changes = 0, orb_geometry_retained = 0;
   bool truncated = false, soft_time_exceeded = false;
 };
 struct TrackingResult {

@@ -171,14 +171,14 @@ TrajectoryView::TrajectoryView(QWidget* parent) : QWidget(parent) {
   header->addStretch();
   setToolTip(
       "左键旋转 · 右键平移 · 滚轮缩放 · "
-      "双击适配\n青色：估计；灰色虚线：参考(SE3对齐)"
+      "双击适配\n青色：估计；灰色虚线：对齐后的参考轨迹"
       "；金色：关键帧。\n最终结果：橙色虚线为收尾精化前轨迹，青色实线为精化后轨"
       "迹"
       "，同一地图坐标，无额外对齐。\n共视：蓝色连线表示关键帧共享地图点，"
       "线宽/亮度随共享点数增加；金色连线表示当前帧与关键帧的匹配。\n"
       "地图点：橙菱形为候选、青圆为确认、空心灰方块为休眠、红叉为退役。"
       "蓝色虚线环为当前单目观测，白色实线环为当前双目观测。\n"
-      "网格位于地图 XY 平面（Z = 0），缩远时自动增大格距，单位为米。\n"
+      "网格位于地图 XY 平面（Z = 0），单目划分为地图单位，双目以米为单位。\n"
       "视锥前框的小方形标出相机图像的左上角，并随相机滚转。");
 }
 void TrajectoryView::SetSnapshot(
@@ -292,8 +292,9 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
       DrawMetricGrid(p, scene, origin, Project(Vector3::UnitX()) - origin,
                      Project(Vector3::UnitY()) - origin);
   p.setPen(QColor("#b8ccdc"));
+  const char* unit = snapshot_ && snapshot_->relative_scale ? "地图单位" : "m";
   const QString grid_label = grid_step > 0
-                                 ? QString("XY 网格 · %1 m / 格").arg(grid_step)
+                                 ? QString("XY 网格 · %1 %2 / 格").arg(grid_step).arg(unit)
                                  : "XY 网格 · 侧视";
   const QRect grid_header(102, 10, std::max(0, fit_button_->x() - 112), 24);
   p.drawText(grid_header, Qt::AlignRight | Qt::AlignVCenter,
@@ -329,9 +330,18 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
   }
   if (truth_ && snapshot_->metrics.truth.size() > 1) {
     QPainterPath path;
-    path.moveTo(Project(snapshot_->metrics.truth.front()));
-    for (const auto& point : snapshot_->metrics.truth)
-      path.lineTo(Project(point));
+    const auto& metrics = snapshot_->metrics;
+    auto segment = metrics.truth_segment_starts.begin();
+    for (size_t i = 0; i < metrics.truth.size(); ++i) {
+      const auto pixel = Project(metrics.truth[i]);
+      const bool new_segment = segment != metrics.truth_segment_starts.end() &&
+                               i == *segment;
+      if (i == 0 || new_segment)
+        path.moveTo(pixel);
+      else
+        path.lineTo(pixel);
+      if (new_segment) ++segment;
+    }
     p.setPen(QPen(QColor("#b5c1d0"), 2, Qt::DashLine));
     p.drawPath(path);
   }
