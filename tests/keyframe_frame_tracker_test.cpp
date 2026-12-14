@@ -3,6 +3,7 @@
 
 #include "keyframe_frontend_fixture.h"
 #include "keyframe_seed_fixture.h"
+#include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/frame_tracker.h"
 #include "tiger_vslam/raw_stereo_frontend.h"
 #include "tiger_vslam/temporal_orb_appearance.h"
@@ -115,6 +116,25 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
   history.push_back(initial);
   tracker.RememberTrackingCaches(images, history.back(), telemetry);
   tracker.RememberRelocalizer(images, history.back(), telemetry);
+  FeatureParallelExecutor pool(4);
+  FrameTracker parallel_tracker(
+      reader.camera(), config, &pool,
+      mode == StereoImageMode::kRawModel ? reader.model() : nullptr, factory);
+  parallel_tracker.RememberMapPatches(images.left, history.back());
+  const auto recovery_map = Snapshot(tracker, history, points, *factory, config);
+  StereoFrame serial_recovery, parallel_recovery;
+  tracker.RecoverMapObservations(serial_recovery, *recovery_map, images.left);
+  parallel_tracker.RecoverMapObservations(parallel_recovery, *recovery_map,
+                                          images.left);
+  Check(serial_recovery.observations.size() >= 16 &&
+            serial_recovery.observations.size() == parallel_recovery.observations.size(),
+        "Parallel patch evaluation must retain the serial recovery cohort");
+  for (size_t i = 0; i < serial_recovery.observations.size(); ++i) {
+    const auto& serial = serial_recovery.observations[i];
+    const auto& parallel = parallel_recovery.observations[i];
+    Check(serial.point == parallel.point && serial.pixel == parallel.pixel,
+          "Parallel recovery changed a point, pixel, or acceptance order");
+  }
   auto snapshot = history;
   auto point_snapshot = points;
   FrameTrackingCallbacks callbacks;

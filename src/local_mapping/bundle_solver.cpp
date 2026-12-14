@@ -80,13 +80,16 @@ WindowBundleResult SolveWindowBundle(
   std::vector<Variables> variables;
   variables.reserve(data.poses.size());
   for (const auto& pose : data.poses) variables.emplace_back(pose);
-  ceres::Problem problem;
+  ceres::HuberLoss loss(1.0);
+  ceres::Problem::Options problem_options;
+  problem_options.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+  ceres::Problem problem(problem_options);
   for (size_t i = 0; i < data.features.size(); ++i) {
     if (budget_expired()) return result;
     bool used = false;
     for (const auto& [slot, feature] : data.features[i]) {
       problem.AddResidualBlock(
-          factory.MakeCost(feature).release(), new ceres::HuberLoss(1.0),
+          factory.MakeCost(feature).release(), &loss,
           variables[i].data.data(), data.positions[slot].data());
       used = true;
     }

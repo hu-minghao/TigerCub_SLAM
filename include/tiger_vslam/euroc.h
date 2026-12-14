@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <opencv2/core.hpp>
 #include <opencv2/features2d.hpp>
@@ -161,14 +162,15 @@ class StereoLkPyramids {
  private:
   friend class RawStereoFrontend;
   friend class StereoFrontend;
+  friend class RecentMapTracker;
 
+  void BuildLeftIfNeeded();
   void BuildIfNeeded();
 
   static const cv::Size kWindow;
   static constexpr int kMaxLevel = 4;
   const StereoImages& images_;
   std::vector<cv::Mat> left_, right_;
-  bool built_ = false;
 };
 struct StereoRigCalibration {
   CameraCalibration left, right;
@@ -354,7 +356,9 @@ class Relocalizer {
       const StereoOptimizer& optimizer,
       const std::function<void(StereoFrame&)>& prepare) const;
   SnapshotRequirements Requirements(size_t max_entries,
-                                    size_t max_observations) const;
+                                    size_t max_observations,
+                                    size_t max_points =
+                                        std::numeric_limits<size_t>::max()) const;
   bool Recover(const cv::Mat& image, StereoFrame& frame,
                const LocalMapSnapshot& snapshot,
                const StereoOptimizer& optimizer,

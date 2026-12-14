@@ -83,15 +83,17 @@ bool OptimizePoseImpl(const StereoFactorFactory& factory, CameraPose& pose,
                       const std::vector<Observation>& observations,
                       const std::vector<Landmark>& points, int iterations) {
   Variables variables(pose);
-  ceres::Problem problem;
+  ceres::HuberLoss loss(1.0);
+  ceres::Problem::Options problem_options;
+  problem_options.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+  ceres::Problem problem(problem_options);
   for (const auto& observation : observations) {
     if (observation.point < 0) continue;
     // Ceres holds these blocks constant; it never modifies the shared map.
     double* point =
         const_cast<double*>(points.at(observation.point).position.data());
-    problem.AddResidualBlock(factory.MakeCost(observation).release(),
-                             new ceres::HuberLoss(1.0), variables.data.data(),
-                             point);
+    problem.AddResidualBlock(factory.MakeCost(observation).release(), &loss,
+                             variables.data.data(), point);
     problem.SetParameterBlockConstant(point);
   }
   ceres::Solver::Options options;

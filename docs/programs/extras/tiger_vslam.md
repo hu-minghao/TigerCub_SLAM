@@ -100,6 +100,7 @@ EuRoC 对照命令、建点统计和延迟数据见 [跨关键帧建点实验](c
 该入口按原始纳秒时间戳读取全部左右图像，不经过 ROS 回放队列，也不跳帧。
 默认读取 cam0/cam1 图像及其标定，启用锚帧图像块对齐；`--imu` 另读取 imu0 原始测量。
 定位算法不读取真值；`--gui` 的独立评价模块读取参考用于显示。
+真值覆盖分成多个不连续区间时，三维视图在每段内按相同时间戳对齐参考线。ATE 和 RPE 继续使用全局统一对齐，跨区间的整体偏差仍会反映在精度结果里。
 
 ```bash
 ./build-headless/extras/tiger_vslam \
@@ -128,6 +129,21 @@ python3 scripts/evaluate_euroc_distance.py \
 
 前端优先模式默认使用 250 个针孔目标特征或 160 个鱼眼目标特征。默认局部 BA 窗口为 10 个关键帧。原始鱼眼单目的局部 BA 迭代上限为 16，针孔单目和双目为 8。特征不足会提前插入关键帧。
 支持 `--features`、`--keyframe-gap`、`--ba-window`、`--ba-iterations`。`--no-ba` 关闭局部 BA，`--global-iterations` 用于显式开启的光度或惯性实验。
+
+可用 `--profile-frontend` 输出的 `frontend_stages.csv` 检查逐帧耗时。`--frontend-budget-ms` 是软预算，部分可选阶段会按剩余时间跳过，整帧 P95 仍需通过完整序列实测。
+
+在 v0.0.2 评估主机上，以下单目限额完整跑通，并将前端 P95 压到 50 ms 内。按数据集添加到对应的无界面命令。EuRoC MH_01_easy 的 P95 为 37.81 ms，ATE RMSE 为 0.125 m。TUM VI corridor4 的 P95 为 45.95 ms，ATE RMSE 为 0.697 m，单目分段尺度漂移仍存在。KITTI 00 的单目默认配置 P95 为 41.50 ms。
+
+```bash
+# EuRoC MH_01_easy 单目
+--tracking-max-observations 320 --tracking-local-candidates 350 \
+  --tracking-local-additions 60 --frontend-budget-ms 38
+
+# TUM VI corridor4 原始鱼眼单目
+--tracking-max-observations 210 --tracking-local-candidates 180 \
+  --tracking-local-additions 40 --frontend-budget-ms 35 --ba-iterations 8 \
+  --ba-window 6 --local-ba-fixed-frames 4 --local-ba-max-observations 1800
+```
 
 原始鱼眼的时间光流从两帧图像的灰度分布估计亮度比例，无需逐帧曝光时间。左目已有地图点如果在常规 LK 中丢失，可用预测位姿的 KB4 投影作为初值，再以局部归一化相关和前后向检查确认对应。双目首次位姿求解失败时，前端可用通过左目光流的观测重新求解，并尝试从近期关键帧回收地图点。两种恢复都必须通过鱼眼位姿的几何验收，失败后才进入重定位。
 

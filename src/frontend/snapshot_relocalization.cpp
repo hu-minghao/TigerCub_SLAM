@@ -4,7 +4,8 @@
 #include "tiger_vslam/local_map_snapshot.h"
 namespace keyframe {
 SnapshotRequirements Relocalizer::Requirements(size_t max_entries,
-                                               size_t max_observations) const {
+                                               size_t max_observations,
+                                               size_t max_points) const {
   SnapshotRequirements result;
   std::unordered_set<int> points;
   const size_t begin = entries_.size() - std::min(max_entries, entries_.size());
@@ -12,7 +13,9 @@ SnapshotRequirements Relocalizer::Requirements(size_t max_entries,
     const auto& entry = entries_[i - 1];
     result.host_frames.push_back(entry.frame_id);
     const size_t count = std::min(max_observations, entry.point_ids.size());
-    for (size_t j = 0; j < count; ++j)
+    // The selector uses only the first max_points IDs. Keep one extra ID
+    // to preserve its truncation signal and keep collecting all host poses.
+    for (size_t j = 0; j < count && result.point_ids.size() <= max_points; ++j)
       if (points.insert(entry.point_ids[j]).second)
         result.point_ids.push_back(entry.point_ids[j]);
   }
@@ -37,10 +40,9 @@ bool Relocalizer::Recover(const cv::Mat& image, StereoFrame& frame,
   cv::BFMatcher matcher(cv::NORM_HAMMING);
   for (size_t i = begin; i < entries_.size(); ++i) {
     const auto& entry = entries_[i];
-    const auto* host = snapshot.FindFrame(entry.frame_id);
-    if (!host || entry.descriptors.empty()) continue;
-    const size_t cap =
-        std::min(host->observations.size(), entry.point_ids.size());
+    if (entry.descriptors.empty()) continue;
+    const size_t cap = std::min(snapshot.FrameObservationCount(entry.frame_id),
+                                entry.point_ids.size());
     if (cap < 30) continue;
     std::vector<std::vector<cv::DMatch>> pairs;
     matcher.knnMatch(entry.descriptors.rowRange(0, static_cast<int>(cap)),

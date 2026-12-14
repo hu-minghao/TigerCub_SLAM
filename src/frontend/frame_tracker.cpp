@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/stereo_pipeline_config.h"
 
 namespace keyframe {
@@ -16,10 +17,12 @@ FrameTracker::FrameTracker(
     std::shared_ptr<const StereoFactorFactory> factory)
     : config_(ValidateStereoPipelineConfig(config)),
       factory_(std::move(factory)),
+      parallel_(parallel),
       frontend_(camera, config.photometric_stereo, parallel, raw_context),
       optimizer_(camera, factory_, config_.tracking_budget),
       anchors_(camera, parallel, raw_context),
-      local_map_(camera, raw_context, factory_, config_.tracking_budget) {
+      local_map_(camera, raw_context, factory_, config_.tracking_budget,
+                 raw_context ? parallel : nullptr) {
   const bool raw = config_.image_mode == StereoImageMode::kRawModel;
   if (!factory_ || !factory_->geometry() || !factory_->noise() ||
       raw != bool(raw_context) ||
@@ -312,7 +315,7 @@ FrameTrackingOutput FrameTracker::Process(
       }
       if (!recovered_with_left && raw && !mono && !expired())
         output.local_map_observations = measure(Stage::kLocalMap, [&] {
-          return local_map_.Refine(images, frame, *snapshot, frontend_, optimizer_,
+          return local_map_.Refine(stereo_flow, frame, *snapshot, frontend_, optimizer_,
                                    stamp, &work, abrupt_changes, &diagnostics.pose);
         });
       if (recovered_with_left || output.local_map_observations > 0) {
@@ -447,7 +450,7 @@ FrameTrackingOutput FrameTracker::Process(
   if ((config_.local_map_tracking || weak_raw_stereo) && !mono && id > 0 &&
       output.local_map_observations == 0 && !expired())
     output.local_map_observations += measure(Stage::kLocalMap, [&] {
-      return local_map_.Refine(images, frame, *snapshot, frontend_, optimizer_,
+      return local_map_.Refine(stereo_flow, frame, *snapshot, frontend_, optimizer_,
                                stamp, &work, drifted_points);
     });
   const bool track_candidates = mono || config_.cross_keyframe_landmarks.value_or(false);
@@ -480,12 +483,19 @@ SnapshotRequirements FrameTracker::Requirements(
     const TrackingBudget& budget) const {
   auto requirements = anchors_.Requirements(budget.max_frames);
   auto recovery = relocalizer_.Requirements(budget.max_recovery_entries,
-                                            budget.max_observations);
+                                            budget.max_observations,
+                                            budget.max_points);
   requirements.host_frames.insert(requirements.host_frames.end(),
                                   recovery.host_frames.begin(),
                                   recovery.host_frames.end());
   requirements.point_ids = std::move(recovery.point_ids);
   auto local = local_map_.Requirements(budget.max_frames);
+  // Keep the full history path for raw cameras and stereo projection
+  // recovery. Rectified tracking and ORB recovery only use the reference
+  // measurements, host poses, landmark positions and observation counts.
+  requirements.copy_history_observations =
+      config_.image_mode == StereoImageMode::kRawModel ||
+      (!config_.monocular && config_.local_map_tracking);
   requirements.host_frames.insert(requirements.host_frames.end(),
                                   local.host_frames.begin(),
                                   local.host_frames.end());
@@ -520,6 +530,7 @@ void FrameTracker::RememberMapPatches(const cv::Mat& image,
                                       const StereoFrame& frame) {
   constexpr int kRadius = 5;
   const cv::Size patch_size(2 * kRadius + 1, 2 * kRadius + 1);
+  cv::Mat patch8;
   for (const auto& observation : frame.observations) {
     if (observation.point < 0) continue;
     if (!std::isfinite(observation.pixel.x) ||
@@ -528,11 +539,10 @@ void FrameTracker::RememberMapPatches(const cv::Mat& image,
         observation.pixel.x >= image.cols - kRadius - 2 ||
         observation.pixel.y >= image.rows - kRadius - 2)
       continue;
-    cv::Mat patch8;
     cv::getRectSubPix(image, patch_size, observation.pixel, patch8);
-    cv::Mat patch;
-    patch8.convertTo(patch, CV_32F);
-    map_patches_[observation.point] = {observation.pixel, std::move(patch)};
+    auto& cached = map_patches_[observation.point];
+    cached.pixel = observation.pixel;
+    patch8.convertTo(cached.patch, CV_32F);
   }
   while (map_patches_.size() > 4000) map_patches_.erase(map_patches_.begin());
 }
@@ -550,61 +560,84 @@ void FrameTracker::RecoverMapObservations(StereoFrame& frame,
   const auto& budget = config_.tracking_budget;
   const auto& model = factory_->geometry()->workingModel()->rig().left();
   const bool raw = factory_->kind() == StereoFactorKind::kModelPixel;
+  struct Search {
+    int point;
+    cv::Rect roi;
+    const cv::Mat* patch;
+    std::optional<cv::Point2f> match;
+  };
+  constexpr size_t kBatchSize = 96;
+  std::vector<Search> jobs;
+  jobs.reserve(kBatchSize);
   int added = 0, tested = 0;
-  for (const auto& entry : map_patches_) {
-    if (added >= budget.max_local_additions ||
-        tested >= budget.max_local_candidates ||
-        frame.observations.size() >= static_cast<size_t>(budget.max_observations))
-      break;
-    const int point = entry.first;
-    if (present.count(point)) continue;
-    const auto* selected = snapshot.FindPoint(point);
-    if (!selected) continue;
-    ++tested;
-    const auto& world = selected->position;
-    if (!world.allFinite()) continue;
-    const Vector3 local = frame.pose.Transform(world);
-    const double range = raw ? local.norm() : local.z();
-    Eigen::Vector2d projected;
-    if (!(range >= .3 && range <= 60) || !model.project(local, projected) ||
-        projected.x() < 0 || projected.y() < 0 || projected.x() >= image.cols ||
-        projected.y() >= image.rows)
-      continue;
-    const int cx = cvRound(projected.x()), cy = cvRound(projected.y());
-    const int left = cx - search - patch_w / 2;
-    const int top = cy - search - patch_h / 2;
-    if (left < 0 || top < 0 || left + patch_w + 2 * search > image.cols ||
-        top + patch_h + 2 * search > image.rows)
-      continue;
-    const cv::Rect roi(left, top, patch_w + 2 * search, patch_h + 2 * search);
-    cv::Mat search_image;
-    image(roi).convertTo(search_image, CV_32F);
-    cv::Mat result;
-    cv::matchTemplate(search_image, entry.second.patch, result,
-                      cv::TM_CCOEFF_NORMED);
-    double min_value = 0, max_value = 0;
-    cv::Point min_loc, max_loc;
-    cv::minMaxLoc(result, &min_value, &max_value, &min_loc, &max_loc);
-    if (max_value < 0.60) continue;
-    const cv::Point2f pixel(static_cast<float>(left + max_loc.x + patch_w / 2),
-                            static_cast<float>(top + max_loc.y + patch_h / 2));
-    bool duplicate = false;
-    for (const auto& observation : frame.observations)
-      if (std::abs(observation.pixel.x - pixel.x) < 3 &&
-          std::abs(observation.pixel.y - pixel.y) < 3) {
-        duplicate = true;
-        break;
-      }
-    if (duplicate) continue;
-    Observation observation;
-    observation.point = point;
-    observation.pixel = pixel;
-    observation.right = -1;
-    observation.right_y = -1;
-    observation.weight = 1;
-    frame.observations.push_back(observation);
-    present.insert(point);
-    ++added;
+  const auto can_add = [&] {
+    return added < budget.max_local_additions &&
+           frame.observations.size() < static_cast<size_t>(budget.max_observations);
+  };
+  const auto correlate = [&](size_t begin, size_t end) {
+    cv::Mat search_image, result;
+    for (size_t i = begin; i < end; ++i) {
+      auto& job = jobs[i];
+      image(job.roi).convertTo(search_image, CV_32F);
+      cv::matchTemplate(search_image, *job.patch, result, cv::TM_CCOEFF_NORMED);
+      double maximum;
+      cv::Point peak;
+      cv::minMaxLoc(result, nullptr, &maximum, nullptr, &peak);
+      if (maximum < .60) continue;
+      job.match.emplace(static_cast<float>(job.roi.x + peak.x + patch_w / 2),
+                        static_cast<float>(job.roi.y + peak.y + patch_h / 2));
+    }
+  };
+  auto next = map_patches_.begin();
+  while (can_add() && next != map_patches_.end() &&
+         tested < budget.max_local_candidates) {
+    jobs.clear();
+    while (next != map_patches_.end() && jobs.size() < kBatchSize &&
+           tested < budget.max_local_candidates) {
+      const auto& [point, entry] = *next++;
+      if (present.count(point)) continue;
+      const auto* selected = snapshot.FindPoint(point);
+      if (!selected) continue;
+      ++tested;
+      const auto& world = selected->position;
+      if (!world.allFinite()) continue;
+      const Vector3 local = frame.pose.Transform(world);
+      const double range = raw ? local.norm() : local.z();
+      Eigen::Vector2d projected;
+      if (!(range >= .3 && range <= 60) || !model.project(local, projected) ||
+          projected.x() < 0 || projected.y() < 0 ||
+          projected.x() >= image.cols || projected.y() >= image.rows)
+        continue;
+      const int left = cvRound(projected.x()) - search - patch_w / 2;
+      const int top = cvRound(projected.y()) - search - patch_h / 2;
+      if (left < 0 || top < 0 || left + patch_w + 2 * search > image.cols ||
+          top + patch_h + 2 * search > image.rows)
+        continue;
+      jobs.push_back({point, {left, top, patch_w + 2 * search, patch_h + 2 * search},
+                      &entry.patch, std::nullopt});
+    }
+    if (parallel_ && jobs.size() >= 16)
+      parallel_->Run(jobs.size(), correlate);
+    else
+      correlate(0, jobs.size());
+
+    // Correlation is independent. Apply the original prefix in traversal
+    // order so duplicates and the addition budget resolve identically.
+    for (const auto& job : jobs) {
+      if (!can_add()) break;
+      if (!job.match) continue;
+      const auto pixel = *job.match;
+      const bool duplicate = std::any_of(
+          frame.observations.begin(), frame.observations.end(),
+          [&](const auto& observation) {
+            return std::abs(observation.pixel.x - pixel.x) < 3 &&
+                   std::abs(observation.pixel.y - pixel.y) < 3;
+          });
+      if (duplicate) continue;
+      frame.observations.push_back({job.point, pixel, -1, -1});
+      present.insert(job.point);
+      ++added;
+    }
   }
 }
 

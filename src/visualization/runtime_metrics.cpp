@@ -134,41 +134,42 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     }
   }
   result.covered = static_cast<int>(truth.size());
-  double scale = 1.0;
-  Matrix3 alignment = Matrix3::Identity();
-  Vector3 em = Vector3::Zero(), gm = Vector3::Zero();
-  bool have_alignment = false;
-  if (truth.size() >= 3) {
-    for (size_t i = 0; i < truth.size(); ++i) {
-      em += selected[i].pose.Center();
-      gm += truth[i].position;
+  struct Alignment {
+    double scale = 1;
+    Matrix3 rotation = Matrix3::Identity();
+    Vector3 estimate_center = Vector3::Zero(), truth_center = Vector3::Zero();
+  };
+  const auto align = [&](size_t first, size_t end) {
+    Alignment fit;
+    const double count = static_cast<double>(end - first);
+    for (size_t i = first; i < end; ++i) {
+      fit.estimate_center += selected[i].pose.Center();
+      fit.truth_center += truth[i].position;
     }
-    em /= static_cast<double>(truth.size());
-    gm /= static_cast<double>(truth.size());
+    fit.estimate_center /= count;
+    fit.truth_center /= count;
     Matrix3 covariance = Matrix3::Zero();
     double source_variance = 0;
-    for (size_t i = 0; i < truth.size(); ++i) {
-      const Vector3 a = selected[i].pose.Center() - em;
-      const Vector3 b = truth[i].position - gm;
+    for (size_t i = first; i < end; ++i) {
+      const Vector3 a = selected[i].pose.Center() - fit.estimate_center;
+      const Vector3 b = truth[i].position - fit.truth_center;
       covariance += a * b.transpose();
       source_variance += a.squaredNorm();
     }
-    covariance /= static_cast<double>(truth.size());
-    source_variance /= static_cast<double>(truth.size());
     const Eigen::JacobiSVD<Matrix3> svd(
         covariance, Eigen::ComputeFullU | Eigen::ComputeFullV);
     Matrix3 sign = Matrix3::Identity();
     sign(2, 2) = (svd.matrixU() * svd.matrixV().transpose()).determinant();
-    alignment = svd.matrixV() * sign * svd.matrixU().transpose();
-    if (scale_align && source_variance > 1e-12) {
-      double trace = 0;
-      for (int i = 0; i < 3; ++i)
-        trace += svd.singularValues()[i] * sign(i, i);
-      const double candidate = trace / source_variance;
-      if (candidate > 0 && std::isfinite(candidate)) scale = candidate;
+    fit.rotation = svd.matrixV() * sign * svd.matrixU().transpose();
+    if (scale_align && source_variance / count > 1e-12) {
+      const double scale =
+          svd.singularValues().dot(sign.diagonal()) / source_variance;
+      if (scale > 0 && std::isfinite(scale)) fit.scale = scale;
     }
-    have_alignment = true;
-  }
+    return fit;
+  };
+  const bool have_alignment = truth.size() >= 3;
+  const auto global = have_alignment ? align(0, truth.size()) : Alignment{};
   double translation_squared = 0, rotation_squared = 0;
   for (size_t i = 0; i < selected.size(); ++i) {
     const auto target = selected[i].timestamp + kRpeIntervalNs;
@@ -190,7 +191,7 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     const Vector3 de = ra.transpose() *
                        (selected[j].pose.Center() - selected[i].pose.Center());
     const Vector3 dg = ga.transpose() * (truth[j].position - truth[i].position);
-    const double t = (scale * de - dg).norm() * 100;
+    const double t = (global.scale * de - dg).norm() * 100;
     const double r = Eigen::AngleAxisd((ga.transpose() * gb).transpose() *
                                        (ra.transpose() * rb))
                          .angle() *
@@ -214,17 +215,27 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
   }
   if (!have_alignment) return result;
   double ate_squared = 0;
-  for (size_t i = 0; i < truth.size(); ++i) {
-    if (i == 0 || (coverage && segments[i] != segments[i - 1]))
-      result.truth_segment_starts.push_back(i);
-    ate_squared += (scale * alignment * (selected[i].pose.Center() - em) -
-                    (truth[i].position - gm))
-                       .squaredNorm();
-    result.truth.push_back((1.0 / scale) *
-                               (alignment.transpose() *
-                                (truth[i].position - gm)) +
-                           em);
+  for (size_t first = 0; first < truth.size();) {
+    size_t end = first + 1;
+    while (end < truth.size() && (!coverage || segments[end] == segments[first]))
+      ++end;
+    const bool local = coverage && end - first >= 3 &&
+                       (first != 0 || end != truth.size());
+    const auto display = local ? align(first, end) : global;
+    result.truth_segment_starts.push_back(first);
+    for (size_t i = first; i < end; ++i) {
+      ate_squared +=
+          (global.scale * global.rotation *
+               (selected[i].pose.Center() - global.estimate_center) -
+           (truth[i].position - global.truth_center)).squaredNorm();
+      result.truth.push_back(display.estimate_center +
+          display.rotation.transpose() * (truth[i].position - display.truth_center) /
+              display.scale);
+    }
+    first = end;
   }
+  if (result.truth_segment_starts.size() > 1)
+    result.truth_status += " · 参考线分段对齐，误差全局对齐";
   result.ate_cm = std::sqrt(ate_squared / truth.size()) * 100;
   result.ate_valid = true;
   return result;

@@ -23,11 +23,15 @@ const cv::TermCriteria kCriteria(cv::TermCriteria::COUNT |
 }  // namespace
 const cv::Size StereoLkPyramids::kWindow(21, 21);
 
+void StereoLkPyramids::BuildLeftIfNeeded() {
+  if (left_.empty())
+    cv::buildOpticalFlowPyramid(images_.left, left_, kWindow, kMaxLevel);
+}
+
 void StereoLkPyramids::BuildIfNeeded() {
-  if (built_) return;
-  cv::buildOpticalFlowPyramid(images_.left, left_, kWindow, kMaxLevel);
-  cv::buildOpticalFlowPyramid(images_.right, right_, kWindow, kMaxLevel);
-  built_ = true;
+  BuildLeftIfNeeded();
+  if (right_.empty())
+    cv::buildOpticalFlowPyramid(images_.right, right_, kWindow, kMaxLevel);
 }
 
 std::vector<Observation> StereoFrontend::Track(
@@ -42,9 +46,14 @@ std::vector<Observation> StereoFrontend::Track(
   for (const auto& feature : features) before.push_back(feature.pixel);
   std::vector<unsigned char> forward_status, reverse_status;
   std::vector<float> errors;
-  cv::calcOpticalFlowPyrLK(previous, current, before, after, forward_status,
+  std::vector<cv::Mat> previous_pyramid, current_pyramid;
+  cv::buildOpticalFlowPyramid(previous, previous_pyramid, StereoLkPyramids::kWindow,
+                               StereoLkPyramids::kMaxLevel);
+  cv::buildOpticalFlowPyramid(current, current_pyramid, StereoLkPyramids::kWindow,
+                               StereoLkPyramids::kMaxLevel);
+  cv::calcOpticalFlowPyrLK(previous_pyramid, current_pyramid, before, after, forward_status,
                            errors, {21, 21}, 3, kCriteria);
-  cv::calcOpticalFlowPyrLK(current, previous, after, reverse, reverse_status,
+  cv::calcOpticalFlowPyrLK(current_pyramid, previous_pyramid, after, reverse, reverse_status,
                            errors, {21, 21}, 3, kCriteria);
   std::vector<Observation> result;
   for (size_t i = 0; i < features.size(); ++i)
@@ -78,15 +87,14 @@ void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
   if (features.empty()) return;
   const auto& images = stereo_flow.images();
   const size_t count = features.size();
-  std::vector<cv::Point2f> left(count), right(count), reverse(count);
+  std::vector<cv::Point2f> left(count), right(count);
   for (size_t i = 0; i < count; ++i) {
     left[i] = features[i].pixel;
     right[i] = {
         features[i].right >= 0 ? features[i].right : features[i].pixel.x - 8,
         features[i].pixel.y};
   }
-  std::vector<unsigned char> forward_status(count), reverse_status(count);
-  std::vector<float> errors(count), backward_errors(count);
+  std::vector<unsigned char> accepted(count);
   stereo_flow.BuildIfNeeded();
   const auto& left_pyramid = stereo_flow.left_;
   const auto& right_pyramid = stereo_flow.right_;
@@ -98,27 +106,35 @@ void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
       local_left.push_back(left[i]);
       local_right.push_back(right[i]);
     }
-    std::vector<cv::Point2f> local_reverse(local_right.size());
     std::vector<unsigned char> local_forward(local_right.size()),
-        local_backward(local_right.size());
-    std::vector<float> local_errors(local_right.size()),
-        local_backward_errors(local_right.size());
+        local_backward;
+    std::vector<float> local_errors(local_right.size()), local_backward_errors;
     cv::calcOpticalFlowPyrLK(
         left_pyramid, right_pyramid, local_left, local_right, local_forward,
         local_errors, StereoLkPyramids::kWindow, StereoLkPyramids::kMaxLevel,
         kCriteria, cv::OPTFLOW_USE_INITIAL_FLOW);
-    cv::calcOpticalFlowPyrLK(right_pyramid, left_pyramid, local_right,
+    std::vector<size_t> forward_indices;
+    std::vector<cv::Point2f> reverse_input, local_reverse;
+    for (size_t i = 0; i < local_right.size(); ++i) {
+      const auto& found = local_right[i];
+      const double disparity = local_left[i].x - found.x;
+      if (local_forward[i] && Inside(found, images.right) && local_errors[i] < 20 &&
+          std::abs(local_left[i].y - found.y) < .8 && disparity > .8 && disparity < 180) {
+        forward_indices.push_back(i);
+        reverse_input.push_back(found);
+      }
+    }
+    if (reverse_input.empty()) return;
+    cv::calcOpticalFlowPyrLK(right_pyramid, left_pyramid, reverse_input,
                              local_reverse, local_backward,
                              local_backward_errors, StereoLkPyramids::kWindow,
                              StereoLkPyramids::kMaxLevel, kCriteria);
-    for (size_t i = 0; i < local_right.size(); ++i) {
+    for (size_t j = 0; j < forward_indices.size(); ++j) {
+      const size_t i = forward_indices[j];
       const size_t index = begin + i;
       right[index] = local_right[i];
-      reverse[index] = local_reverse[i];
-      forward_status[index] = local_forward[i];
-      reverse_status[index] = local_backward[i];
-      errors[index] = local_errors[i];
-      backward_errors[index] = local_backward_errors[i];
+      accepted[index] = local_backward[j] &&
+                        cv::norm(local_left[i] - local_reverse[j]) < .5;
     }
   };
   if (parallel_ && count > 1)
@@ -126,12 +142,7 @@ void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
   else
     match(0, count);
   for (size_t i = 0; i < features.size(); ++i) {
-    const double disparity = left[i].x - right[i].x;
-    const bool good = forward_status[i] && reverse_status[i] &&
-                      Inside(right[i], images.right) && errors[i] < 20 &&
-                      cv::norm(left[i] - reverse[i]) < .5 &&
-                      std::abs(left[i].y - right[i].y) < .8 && disparity > .8 &&
-                      disparity < 180;
+    const bool good = accepted[i];
     if (good && refine && photometric_stereo_)
       StereoPhotometricRefiner().Refine(images, left[i], right[i]);
     features[i].right = good ? right[i].x : -1.f;

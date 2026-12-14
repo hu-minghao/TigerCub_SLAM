@@ -12,6 +12,8 @@ namespace {
 const cv::TermCriteria kCriteria(cv::TermCriteria::COUNT |
                                      cv::TermCriteria::EPS,
                                  40, .001);
+const cv::Size kWindow(21, 21);
+constexpr int kLevels = 3;
 bool Inside(const cv::Point2f& p, const cv::Size& size) {
   return std::isfinite(p.x) && std::isfinite(p.y) && p.x >= 10 && p.y >= 10 &&
          p.x < size.width - 10 && p.y < size.height - 10;
@@ -21,7 +23,15 @@ void ValidateImages(const cv::Mat& previous, const cv::Mat& current) {
       current.type() != CV_8UC1 || previous.size() != current.size())
     throw std::invalid_argument("Temporal flow needs equal-size grayscale images");
 }
-TemporalFlowResult Flow(const cv::Mat& previous, const cv::Mat& current,
+std::vector<cv::Mat> BuildPyramid(const cv::Mat& image) {
+  std::vector<cv::Mat> pyramid;
+  cv::buildOpticalFlowPyramid(image, pyramid, kWindow, kLevels);
+  return pyramid;
+}
+
+TemporalFlowResult Flow(const std::vector<cv::Mat>& previous,
+                        const std::vector<cv::Mat>& current,
+                        const cv::Size& image_size,
                         const std::vector<cv::Point2f>& before,
                         bool strict_reverse, double max_round_trip_pixels,
                         const std::vector<cv::Point2f>& predictions = {}) {
@@ -31,26 +41,24 @@ TemporalFlowResult Flow(const cv::Mat& previous, const cv::Mat& current,
   std::vector<float> errors;
   result.forward = predictions;
   cv::calcOpticalFlowPyrLK(previous, current, before, result.forward, status,
-                           errors, {21, 21}, 3, kCriteria,
+                           errors, kWindow, kLevels, kCriteria,
                            predictions.empty() ? 0 : cv::OPTFLOW_USE_INITIAL_FLOW);
   std::vector<size_t> indices;
   std::vector<cv::Point2f> input, reverse;
   for (size_t i = 0; i < before.size(); ++i) {
-    if (!strict_reverse ||
-        (status[i] && Inside(result.forward[i], current.size()))) {
+    if (status[i] && Inside(result.forward[i], image_size)) {
       indices.push_back(i);
       input.push_back(result.forward[i]);
     }
   }
   if (input.empty()) return result;
   cv::calcOpticalFlowPyrLK(current, previous, input, reverse, reverse_status,
-                           errors, {21, 21}, 3, kCriteria);
+                           errors, kWindow, kLevels, kCriteria);
   for (size_t j = 0; j < indices.size(); ++j) {
     const size_t i = indices[j];
     result.valid[i] =
-        status[i] && reverse_status[j] &&
-        Inside(result.forward[i], current.size()) &&
-        (!strict_reverse || Inside(reverse[j], previous.size())) &&
+        reverse_status[j] &&
+        (!strict_reverse || Inside(reverse[j], image_size)) &&
         cv::norm(before[i] - reverse[j]) < max_round_trip_pixels;
   }
   return result;
@@ -86,6 +94,31 @@ double EstimateBrightnessGain(const cv::Mat& previous, const cv::Mat& current) {
   const double gain = std::clamp(ratios[ratios.size() / 2], .4, 2.5);
   return std::abs(gain - 1.) >= .07 ? gain : 1.;
 }
+void ValidatePoints(const std::vector<cv::Point2f>& before) {
+  for (const auto& point : before)
+    if (!std::isfinite(point.x) || !std::isfinite(point.y))
+      throw std::invalid_argument("Temporal flow point must be finite");
+}
+
+TemporalFlowResult CompareBrightness(
+    const cv::Mat& current, const std::vector<cv::Mat>& previous_pyramid,
+    const std::vector<cv::Mat>& current_pyramid,
+    std::vector<cv::Mat>& adjusted_pyramid,
+    const std::vector<cv::Point2f>& before, bool strict_reverse,
+    double gain, double round_trip) {
+  auto raw = Flow(previous_pyramid, current_pyramid, current.size(), before,
+                  strict_reverse, round_trip);
+  if (gain == 1.) return raw;
+  cv::Mat adjusted;
+  current.convertTo(adjusted, CV_8U, gain);
+  adjusted_pyramid = BuildPyramid(adjusted);
+  auto retry = Flow(previous_pyramid, adjusted_pyramid, current.size(), before,
+                    strict_reverse, round_trip);
+  const auto count = [](const TemporalFlowResult& flow) {
+    return std::count(flow.valid.begin(), flow.valid.end(), 1);
+  };
+  return count(retry) > count(raw) ? std::move(retry) : std::move(raw);
+}
 }  // namespace
 TemporalFlowResult ExposureTemporalFlow(const cv::Mat& previous,
                                         const cv::Mat& current,
@@ -94,22 +127,15 @@ TemporalFlowResult ExposureTemporalFlow(const cv::Mat& previous,
                                         double previous_over_current_gain,
                                         double max_round_trip_pixels) {
   ValidateImages(previous, current);
-  for (const auto& point : before)
-    if (!std::isfinite(point.x) || !std::isfinite(point.y))
-      throw std::invalid_argument("Temporal flow point must be finite");
+  ValidatePoints(before);
   if (!std::isfinite(previous_over_current_gain) ||
       previous_over_current_gain <= 0)
     throw std::invalid_argument("Exposure ratio must be finite and positive");
   if (before.empty()) return {};
-  auto raw = Flow(previous, current, before, strict_reverse, max_round_trip_pixels);
-  if (previous_over_current_gain == 1.0) return raw;
-  cv::Mat compensated;
-  current.convertTo(compensated, CV_8U, previous_over_current_gain);
-  auto retry = Flow(previous, compensated, before, strict_reverse, max_round_trip_pixels);
-  const auto count = [](const TemporalFlowResult& flow) {
-    return std::count(flow.valid.begin(), flow.valid.end(), 1);
-  };
-  return count(retry) > count(raw) ? std::move(retry) : std::move(raw);
+  std::vector<cv::Mat> adjusted_pyramid;
+  return CompareBrightness(current, BuildPyramid(previous), BuildPyramid(current),
+                           adjusted_pyramid, before, strict_reverse,
+                           previous_over_current_gain, max_round_trip_pixels);
 }
 
 TemporalFlowResult ImageTemporalFlow(
@@ -117,12 +143,18 @@ TemporalFlowResult ImageTemporalFlow(
     const std::vector<cv::Point2f>& before, bool strict_reverse,
     const std::vector<cv::Point2f>& predictions, double round_trip) {
   ValidateImages(previous, current);
-  const double gain = EstimateBrightnessGain(previous, current);
-  auto tracked = ExposureTemporalFlow(previous, current, before, strict_reverse,
-                                      gain, round_trip);
-  if (predictions.empty()) return tracked;
-  if (predictions.size() != before.size())
+  ValidatePoints(before);
+  if (!predictions.empty() && predictions.size() != before.size())
     throw std::invalid_argument("Optical flow predictions must match source points");
+  if (before.empty()) return {};
+  const double gain = EstimateBrightnessGain(previous, current);
+  const auto previous_pyramid = BuildPyramid(previous);
+  const auto current_pyramid = BuildPyramid(current);
+  std::vector<cv::Mat> adjusted_pyramid;
+  auto tracked = CompareBrightness(current, previous_pyramid, current_pyramid,
+                                  adjusted_pyramid, before, strict_reverse,
+                                  gain, round_trip);
+  if (predictions.empty()) return tracked;
   std::vector<cv::Point2f> missing, initial;
   std::vector<size_t> indices;
   for (size_t i = 0; i < before.size() && missing.size() < 64; ++i)
@@ -132,12 +164,10 @@ TemporalFlowResult ImageTemporalFlow(
       initial.push_back(predictions[i]);
     }
   if (missing.empty()) return tracked;
-  cv::Mat adjusted;
-  if (gain == 1.)
-    adjusted = current;
-  else
-    current.convertTo(adjusted, CV_8U, gain);
-  const auto seeded = Flow(previous, adjusted, missing, strict_reverse, round_trip, initial);
+  const auto& seeded_pyramid = adjusted_pyramid.empty()
+                                   ? current_pyramid : adjusted_pyramid;
+  const auto seeded = Flow(previous_pyramid, seeded_pyramid, current.size(),
+                           missing, strict_reverse, round_trip, initial);
   for (size_t j = 0; j < indices.size(); ++j) {
     cv::Point2f match = seeded.valid[j] ? seeded.forward[j] : initial[j];
     if (cv::norm(match - initial[j]) > 4 ||

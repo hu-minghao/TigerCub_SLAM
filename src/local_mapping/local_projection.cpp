@@ -6,6 +6,7 @@
 
 #include "tiger_vslam/keyframe_neighborhood.h"
 #include "tiger_vslam/exposure_temporal_flow.h"
+#include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/stereo_local_map.h"
 #include "tiger_vslam/stereo_patch_geometry.h"
 namespace keyframe {
@@ -26,20 +27,28 @@ bool PatchConsistent(const StereoModelContext& context,
                      const CameraPose& relative, const Vector3& host_point,
                      const cv::Point2f& host_pixel, const cv::Point2f& tracked,
                      const cv::Mat& host, const cv::Mat& current) {
+  const Vector3 normal = context.legacyCompatible()
+                             ? Vector3::UnitZ().eval()
+                             : host_point.normalized().eval();
+  const double distance = normal.dot(host_point);
+  const auto warp = [&](const Eigen::Vector2d& pixel, Eigen::Vector2d& result) {
+    Vector3 ray;
+    return context.rig().UnprojectLeft(pixel, ray) &&
+           WarpHostRay(context, relative, normal, distance, ray, result);
+  };
   Eigen::Vector2d center;
-  if (!WarpHostPixel(context, relative, host_point,
-                     {host_pixel.x, host_pixel.y}, center))
+  if (!warp({host_pixel.x, host_pixel.y}, center))
     return false;
+  const Eigen::Vector2d shift = Eigen::Vector2d(tracked.x, tracked.y) - center;
   double source_sum = 0, target_sum = 0, source_squared = 0,
          target_squared = 0, cross = 0;
   int count = 0;
   for (int y = -3; y <= 3; ++y)
     for (int x = -3; x <= 3; ++x) {
-      Eigen::Vector2d warped;
-      if (!WarpHostPixel(context, relative, host_point,
-                         {host_pixel.x + x, host_pixel.y + y}, warped))
+      Eigen::Vector2d warped = center;
+      if ((x || y) && !warp({host_pixel.x + x, host_pixel.y + y}, warped))
         return false;
-      warped += Eigen::Vector2d(tracked.x, tracked.y) - center;
+      warped += shift;
       const Eigen::Vector2d source(host_pixel.x + x, host_pixel.y + y);
       if (!Inside(warped, current) || !Inside(source, host)) return false;
       const double a = Sample(host, source), b = Sample(current, warped);
@@ -60,12 +69,14 @@ bool PatchConsistent(const StereoModelContext& context,
 }  // namespace
 RecentMapTracker::RecentMapTracker(
     Camera camera, std::shared_ptr<const StereoModelContext> context,
-    std::shared_ptr<const StereoFactorFactory> factory, TrackingBudget budget)
+    std::shared_ptr<const StereoFactorFactory> factory, TrackingBudget budget,
+    FeatureParallelExecutor* parallel)
     : camera_(camera),
       matcher_(camera),
       context_(std::move(context)),
       factory_(std::move(factory)),
-      budget_(budget) {
+      budget_(budget),
+      parallel_(parallel) {
   if (!factory_ || !factory_->geometry() || !factory_->noise() ||
       (factory_->kind() == StereoFactorKind::kModelPixel) != bool(context_) ||
       (context_ && context_ != factory_->geometry()->workingModel()))
@@ -88,6 +99,19 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
                              TrackingWorkStatistics* statistics,
                              const std::unordered_set<int>& excluded_points,
                              PoseDiagnostics* recovery_pose) const {
+  StereoLkPyramids stereo_pyramids(images);
+  return Refine(stereo_pyramids, current, snapshot, frontend, optimizer,
+                prepare, statistics, excluded_points, recovery_pose);
+}
+
+int RecentMapTracker::Refine(
+    StereoLkPyramids& stereo_pyramids, StereoFrame& current,
+    const LocalMapSnapshot& snapshot, StereoFrontend& frontend,
+    const StereoOptimizer& optimizer,
+    const std::function<void(StereoFrame&)>& prepare,
+    TrackingWorkStatistics* statistics,
+    const std::unordered_set<int>& excluded_points,
+    PoseDiagnostics* recovery_pose) const {
   if (!factory_ || !prepare)
     throw std::invalid_argument(
         "Local projection requires preparation and bound factory");
@@ -148,12 +172,29 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
                        .ranked_ids;
   }
   StereoFrame merged = current;
+  const auto& images = stereo_pyramids.images();
+  const cv::Size window(21, 21);
+  constexpr int levels = 3;
+  const cv::TermCriteria criteria(
+      cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 40, .001);
+  // Keep pyramids for the best-ranked raw hosts across recovery attempts.
+  // Each entry belongs to its immutable image and expires with it.
+  constexpr size_t kCachedHostPyramids = 8;
+  const auto cached_end = ranked_hosts.begin() +
+      (context_ ? std::min(ranked_hosts.size(), kCachedHostPyramids) : 0);
+  for (const auto& [id, cached] : images_)
+    if (!cached.pyramid.empty() &&
+        std::find(ranked_hosts.begin(), cached_end, id) == cached_end)
+      cached.pyramid.clear();
+  std::vector<cv::Mat> scratch_host_pyramid;
   size_t candidates = 0;
-  for (int id : ranked_hosts) {
+  for (auto it = ranked_hosts.begin(); it != ranked_hosts.end(); ++it) {
+    const int id = *it;
     const auto* host = snapshot.FindFrame(id);
-    const auto& host_image = images_.at(id).image;
+    const auto& cached = images_.at(id);
+    const auto& host_image = cached.image;
     const auto relative = Compose(current.pose, Inverse(host->pose));
-    std::vector<cv::Point2f> before, after;
+    std::vector<cv::Point2f> before, after, right_predictions;
     std::vector<int> ids;
     std::vector<Vector3> host_points;
     for (const auto& observation : host->observations) {
@@ -176,49 +217,69 @@ int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
         continue;
       before.push_back(observation.pixel);
       after.emplace_back(left.x(), left.y());
+      right_predictions.emplace_back(right.x(), right.y());
       ids.push_back(point->canonical_id);
       host_points.push_back(host->pose.Transform(point->position));
     }
     if (!before.empty()) {
       const auto projected = after;
-      std::vector<cv::Point2f> reverse = before;
       std::vector<unsigned char> valid, back;
-      std::vector<float> errors;
-      const cv::TermCriteria criteria(
-          cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 40, .001);
-      cv::calcOpticalFlowPyrLK(host_image, images.left, before, after, valid,
-                               errors, {21, 21}, 3, criteria,
+      stereo_pyramids.BuildLeftIfNeeded();
+      const auto& current_pyramid = stereo_pyramids.left_;
+      auto& host_pyramid = it < cached_end ? cached.pyramid : scratch_host_pyramid;
+      if (it >= cached_end || host_pyramid.empty())
+        cv::buildOpticalFlowPyramid(host_image, host_pyramid, window, levels);
+      cv::calcOpticalFlowPyrLK(host_pyramid, current_pyramid, before, after, valid,
+                               cv::noArray(), window, levels, criteria,
                                cv::OPTFLOW_USE_INITIAL_FLOW);
-      cv::calcOpticalFlowPyrLK(images.left, host_image, after, reverse, back,
-                               errors, {21, 21}, 3, criteria,
-                               cv::OPTFLOW_USE_INITIAL_FLOW);
-      std::vector<Observation> observations;
-      for (size_t i = 0; i < ids.size(); ++i) {
-        if (!valid[i] || !back[i] || cv::norm(reverse[i] - before[i]) >= .6 ||
-            cv::norm(after[i] - projected[i]) > 2) {
-          after[i] = projected[i];
-          if (!RefinePhotometricPatch(host_image, images.left, before[i], after[i],
-                                      recovery_pose ? 6 : 3)) continue;
-          auto backward = before[i];
-          if (!RefinePhotometricPatch(images.left, host_image, after[i], backward, 2) ||
-              cv::norm(backward - before[i]) >= .6) continue;
+      std::vector<size_t> reverse_indices;
+      std::vector<cv::Point2f> reverse_from, reverse;
+      for (size_t i = 0; i < ids.size(); ++i)
+        if (valid[i] && !(cv::norm(after[i] - projected[i]) > 2)) {
+          reverse_indices.push_back(i);
+          reverse_from.push_back(after[i]);
+          reverse.push_back(before[i]);
         }
-        if (!PatchConsistent(context, relative, host_points[i], before[i],
-                             after[i], host_image, images.left))
-          continue;
-        if (std::any_of(merged.observations.begin(), merged.observations.end(),
-                        [&](const Observation& o) {
-                          return cv::norm(o.pixel - after[i]) < 3;
-                        }))
-          continue;
-        Eigen::Vector2d right;
-        if (!context.rig().ProjectRight(
-                current.pose.Transform(snapshot.Point(ids[i])), right))
-          continue;
-        observations.push_back({ids[i], after[i], static_cast<float>(right.x()),
-                                static_cast<float>(right.y())});
+      if (!reverse.empty())
+        cv::calcOpticalFlowPyrLK(current_pyramid, host_pyramid, reverse_from,
+                                 reverse, back, cv::noArray(), window, levels, criteria,
+                                 cv::OPTFLOW_USE_INITIAL_FLOW);
+      std::vector<unsigned char> flow_ok(ids.size(), 0), accepted(ids.size(), 0);
+      for (size_t j = 0; j < reverse_indices.size(); ++j) {
+        const size_t i = reverse_indices[j];
+        flow_ok[i] = back[j] && !(cv::norm(reverse[j] - before[i]) >= .6);
       }
-      frontend.MatchStereo(images, observations);
+      const auto verify = [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+          if (!flow_ok[i]) {
+            after[i] = projected[i];
+            if (!RefinePhotometricPatch(host_image, images.left, before[i],
+                                        after[i], recovery_pose ? 6 : 3))
+              continue;
+            auto backward = before[i];
+            if (!RefinePhotometricPatch(images.left, host_image, after[i],
+                                        backward, 2) ||
+                cv::norm(backward - before[i]) >= .6)
+              continue;
+          }
+          if (!PatchConsistent(context, relative, host_points[i], before[i],
+                               after[i], host_image, images.left))
+            continue;
+          accepted[i] = std::none_of(
+              merged.observations.begin(), merged.observations.end(),
+              [&](const Observation& o) { return cv::norm(o.pixel - after[i]) < 3; });
+        }
+      };
+      if (parallel_ && ids.size() >= 16)
+        parallel_->Run(ids.size(), verify);
+      else
+        verify(0, ids.size());
+      std::vector<Observation> observations;
+      for (size_t i = 0; i < ids.size(); ++i)
+        if (accepted[i])
+          observations.push_back({ids[i], after[i], right_predictions[i].x,
+                                  right_predictions[i].y});
+      frontend.MatchStereo(stereo_pyramids, observations);
       for (const auto& observation : observations) {
         if (added.size() >= addition_cap) {
           work.truncated = true;

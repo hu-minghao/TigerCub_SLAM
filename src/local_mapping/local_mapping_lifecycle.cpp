@@ -162,6 +162,21 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
     if (factory_->geometry() &&
         factory_->geometry()->workingModel()->monocular()) {
       auto& remaining = next_candidates[frame.id];
+      // Index the measurements once. The matching host set and first
+      // measurement per host are the same as in a per-candidate linear scan.
+      std::unordered_map<uint64_t, std::vector<std::pair<int, cv::Point2f>>> history;
+      history.reserve(proposal.candidates.size());
+      for (const auto& candidate : proposal.candidates)
+        history.try_emplace(candidate.track);
+      for (const auto& [host_id, tracks] : mono_candidates_) {
+        if (host_id < frame.id - 60) continue;
+        for (const auto& earlier : tracks) {
+          auto match = history.find(earlier.track);
+          if (match != history.end() &&
+              (match->second.empty() || match->second.back().first != host_id))
+            match->second.emplace_back(host_id, earlier.pixel);
+        }
+      }
       for (const auto& candidate : proposal.candidates) {
         if (promoted_tracks.count(candidate.track) ||
             !FreePixel(frame, candidate.pixel))
@@ -171,20 +186,14 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
         std::optional<CrossKeyframeGeometry> best;
         int best_host = -1;
         cv::Point2f best_pixel;
-        for (const auto& [host_id, tracks] : mono_candidates_) {
-          if (host_id < frame.id - 60) continue;
-          const auto match = std::find_if(tracks.begin(), tracks.end(),
-                                         [&](const MonoCandidate& earlier) {
-                                           return earlier.track == candidate.track;
-                                         });
-          if (match == tracks.end()) continue;
+        for (const auto& [host_id, host_pixel] : history.at(candidate.track)) {
           const auto found = hosts.find(host_id);
           const auto& host = found == hosts.end() ? frames_.at(host_id) : found->second;
           if (host.observations.size() >= max_observations_ ||
-              !FreePixel(host, match->pixel))
+              !FreePixel(host, host_pixel))
             continue;
           auto geometry = TriangulateCrossKeyframe(
-              *factory_, host.pose, frame.pose, match->pixel, candidate.pixel);
+              *factory_, host.pose, frame.pose, host_pixel, candidate.pixel);
           if (geometry) {
             const double range = frame.pose.Transform(geometry->world).norm();
             if (!(range >= .3 && range <= 65)) continue;
@@ -194,7 +203,7 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
                             host_id < best_host))) {
             best = geometry;
             best_host = host_id;
-            best_pixel = match->pixel;
+            best_pixel = host_pixel;
           }
         }
         if (!best) {

@@ -17,9 +17,17 @@ class RecentMapTracker {
   RecentMapTracker(Camera camera,
                    std::shared_ptr<const StereoModelContext> context,
                    std::shared_ptr<const StereoFactorFactory> factory,
-                   TrackingBudget budget);
+                   TrackingBudget budget,
+                   FeatureParallelExecutor* parallel = nullptr);
   SnapshotRequirements Requirements(size_t max_hosts) const;
   int Refine(const StereoImages& images, StereoFrame& current,
+             const LocalMapSnapshot& snapshot, StereoFrontend& frontend,
+             const StereoOptimizer& optimizer,
+             const std::function<void(StereoFrame&)>& prepare,
+             TrackingWorkStatistics* statistics = nullptr,
+             const std::unordered_set<int>& excluded_points = {},
+             PoseDiagnostics* recovery_pose = nullptr) const;
+  int Refine(StereoLkPyramids& stereo_pyramids, StereoFrame& current,
              const LocalMapSnapshot& snapshot, StereoFrontend& frontend,
              const StereoOptimizer& optimizer,
              const std::function<void(StereoFrame&)>& prepare,
@@ -37,9 +45,11 @@ class RecentMapTracker {
   std::shared_ptr<const StereoModelContext> context_;
   std::shared_ptr<const StereoFactorFactory> factory_;
   TrackingBudget budget_;
+  FeatureParallelExecutor* parallel_ = nullptr;
   struct CachedImage {
     int64_t timestamp;
     cv::Mat image;
+    mutable std::vector<cv::Mat> pyramid;
   };
   std::map<int, CachedImage> images_;
 };

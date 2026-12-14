@@ -11,7 +11,7 @@ void RecentMapTracker::Remember(const cv::Mat& image,
       it = images_.erase(it);
     else
       ++it;
-  if (frame.keyframe) images_[frame.id] = {frame.timestamp, image.clone()};
+  if (frame.keyframe) images_[frame.id] = {frame.timestamp, image.clone(), {}};
   while (images_.size() > static_cast<size_t>(budget_.max_frames))
     images_.erase(images_.begin());
 }

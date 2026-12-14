@@ -37,7 +37,6 @@ class StereoProjectionCosts {
 
  private:
   std::shared_ptr<const StereoModelContext> context_;
-  std::shared_ptr<const CameraProjectionCost> left_, right_;
 };
 }  // namespace keyframe
 #endif

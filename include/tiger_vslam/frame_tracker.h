@@ -69,6 +69,7 @@ class FrameTracker {
  private:
   StereoConfig config_;
   std::shared_ptr<const StereoFactorFactory> factory_;
+  FeatureParallelExecutor* parallel_;
   StereoFrontend frontend_;
   StereoOptimizer optimizer_;
   AnchorPatchTracker anchors_;

@@ -83,8 +83,13 @@ StereoTemporalCycle::StereoTemporalCycle(
   }
   std::vector<unsigned char> status, reverse_status;
   std::vector<float> errors;
-  cv::calcOpticalFlowPyrLK(previous_right, current_right, before, forward,
-                           status, errors, {21, 21}, 3, kCriteria);
+  const cv::Size window(21, 21);
+  constexpr int levels = 3;
+  std::vector<cv::Mat> previous_pyramid, current_pyramid;
+  cv::buildOpticalFlowPyramid(previous_right, previous_pyramid, window, levels);
+  cv::buildOpticalFlowPyramid(current_right, current_pyramid, window, levels);
+  cv::calcOpticalFlowPyrLK(previous_pyramid, current_pyramid, before, forward,
+                           status, errors, window, levels, kCriteria);
   std::vector<size_t> indices;
   std::vector<cv::Point2f> reverse_input, reverse;
   for (size_t i = 0; i < before.size(); ++i)
@@ -93,8 +98,8 @@ StereoTemporalCycle::StereoTemporalCycle(
       reverse_input.push_back(forward[i]);
     }
   if (indices.empty()) return;
-  cv::calcOpticalFlowPyrLK(current_right, previous_right, reverse_input,
-                           reverse, reverse_status, errors, {21, 21}, 3,
+  cv::calcOpticalFlowPyrLK(current_pyramid, previous_pyramid, reverse_input,
+                           reverse, reverse_status, errors, window, levels,
                            kCriteria);
   for (size_t j = 0; j < indices.size(); ++j) {
     const size_t i = indices[j];

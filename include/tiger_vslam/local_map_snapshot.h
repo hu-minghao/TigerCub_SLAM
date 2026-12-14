@@ -14,6 +14,9 @@ struct SnapshotPoint {
 };
 struct SnapshotRequirements {
   std::vector<int> host_frames, point_ids;
+  // The owner may publish only poses and selected observation counts for
+  // history when no consumer needs the historical measurements themselves.
+  bool copy_history_observations = true;
 };
 struct SnapshotStatistics {
   size_t frames_scanned = 0, observations_scanned = 0;
@@ -33,6 +36,7 @@ class LocalMapSnapshot {
   const SnapshotStatistics& statistics() const { return statistics_; }
   const std::vector<StereoFrame>& frames() const { return frames_; }
   const StereoFrame* FindFrame(int id) const;
+  size_t FrameObservationCount(int id) const;
   const SnapshotPoint* FindPoint(int id) const;
   Vector3 Point(int id) const;
   int CanonicalPoint(int id) const;
@@ -41,10 +45,13 @@ class LocalMapSnapshot {
   friend class LocalMappingBackend;
   LocalMapSnapshot(LocalMapToken token, std::vector<StereoFrame> frames,
                    std::vector<SnapshotPoint> points,
-                   SnapshotStatistics statistics, bool validate_measurements);
+                   SnapshotStatistics statistics, bool validate_measurements,
+                   std::vector<size_t> observation_counts = {});
   LocalMapToken token_;
   std::vector<StereoFrame> frames_;
   std::vector<SnapshotPoint> points_;
+  std::vector<size_t> observation_counts_;
+  std::vector<size_t> dense_point_indices_;
   std::unordered_map<int, size_t> frame_indices_, point_indices_;
   SnapshotStatistics statistics_;
 };

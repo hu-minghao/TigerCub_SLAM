@@ -102,20 +102,28 @@ void RawStereoFrontend::MatchStereoAndTriangulate(
       local_right.push_back(right[i]);
     }
     if (local_left.empty()) return;
-    std::vector<cv::Point2f> local_reverse(local_right.size());
     std::vector<unsigned char> local_forward(local_right.size()),
-        local_backward(local_right.size());
-    std::vector<float> local_errors(local_right.size()),
-        local_backward_errors(local_right.size());
+        local_backward;
+    std::vector<float> local_errors(local_right.size());
     cv::calcOpticalFlowPyrLK(
         left_pyramid, right_pyramid, local_left, local_right, local_forward,
         local_errors, StereoLkPyramids::kWindow, StereoLkPyramids::kMaxLevel,
         kCriteria, cv::OPTFLOW_USE_INITIAL_FLOW);
-    cv::calcOpticalFlowPyrLK(right_pyramid, left_pyramid, local_right,
+    std::vector<size_t> forward_indices;
+    std::vector<cv::Point2f> reverse_input, local_reverse;
+    for (size_t i = 0; i < local_right.size(); ++i)
+      if (local_forward[i] && Inside(local_right[i], images.right) &&
+          local_errors[i] < 20) {
+        forward_indices.push_back(i);
+        reverse_input.push_back(local_right[i]);
+      }
+    if (reverse_input.empty()) return;
+    cv::calcOpticalFlowPyrLK(right_pyramid, left_pyramid, reverse_input,
                              local_reverse, local_backward,
-                             local_backward_errors, StereoLkPyramids::kWindow,
+                             cv::noArray(), StereoLkPyramids::kWindow,
                              StereoLkPyramids::kMaxLevel, kCriteria);
-    for (size_t i = 0; i < local_right.size(); ++i) {
+    for (size_t j = 0; j < forward_indices.size(); ++j) {
+      const size_t i = forward_indices[j];
       const size_t index = indices[i];
       auto& matched = local_right[i];
       Vector3 point;
@@ -124,9 +132,8 @@ void RawStereoFrontend::MatchStereoAndTriangulate(
                                            {matched.x, matched.y}, .3, 65,
                                            point);
       };
-      if (!local_forward[i] || !local_backward[i] ||
-          !Inside(matched, images.right) || !(local_errors[i] < 20) ||
-          !(cv::norm(left[index] - local_reverse[i]) < .5) || !triangulate())
+      if (!local_backward[j] ||
+          !(cv::norm(left[index] - local_reverse[j]) < .5) || !triangulate())
         continue;
       if (refine && photometric_stereo_) {
         StereoPhotometricRefiner().Refine(images, left[index], matched, true);
@@ -155,20 +162,28 @@ std::vector<StereoSeed> RawStereoFrontend::PrepareSeeds(
   if (needed <= 0) return {};
   const auto& images = stereo_flow.images();
   auto corners = DetectStereoSeedCorners(images.left, frame, needed, priority);
-  // On weak frames, global corner ranking can concentrate points in bright
-  // regions. Use local contrast only to propose corners for the raw-image
-  // subpixel refinement and stereo geometry checks below.
-  if (frame.id > 0 && frame.observations.size() < kWeakTrackingObservations)
-    AppendContrastCorners(images.left, frame, 2 * needed, corners);
-  if (corners.empty()) return {};
-  cv::cornerSubPix(images.left, corners, {4, 4}, {-1, -1}, kCriteria);
-  std::vector<Observation> added;
-  for (const auto& corner : corners) added.push_back({-1, corner, -1});
-  std::vector<Vector3> triangulated(added.size());
-  MatchStereoAndTriangulate(stereo_flow, added, true, &triangulated);
   std::vector<StereoSeed> seeds;
-  for (size_t i = 0; i < added.size() && static_cast<int>(seeds.size()) < needed; ++i)
-    if (added[i].right >= 0) seeds.push_back({added[i], triangulated[i]});
+  const auto append_verified = [&](size_t first) {
+    if (first == corners.size()) return;
+    std::vector<cv::Point2f> refined(corners.begin() + first, corners.end());
+    cv::cornerSubPix(images.left, refined, {4, 4}, {-1, -1}, kCriteria);
+    std::vector<Observation> added;
+    added.reserve(refined.size());
+    for (const auto& corner : refined) added.push_back({-1, corner, -1});
+    std::vector<Vector3> triangulated(added.size());
+    MatchStereoAndTriangulate(stereo_flow, added, true, &triangulated);
+    for (size_t i = 0; i < added.size() && static_cast<int>(seeds.size()) < needed; ++i)
+      if (added[i].right >= 0) seeds.push_back({added[i], triangulated[i]});
+  };
+  append_verified(0);
+  // Contrast corners follow the normal corners in the acceptance order.
+  // Generate them only if the verified prefix leaves slots to fill.
+  if (static_cast<int>(seeds.size()) < needed && frame.id > 0 &&
+      frame.observations.size() < kWeakTrackingObservations) {
+    const size_t first = corners.size();
+    AppendContrastCorners(images.left, frame, 2 * needed, corners);
+    append_verified(first);
+  }
   return seeds;
 }
 

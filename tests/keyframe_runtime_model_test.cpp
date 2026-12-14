@@ -163,6 +163,16 @@ void Metrics(const std::filesystem::path& directory) {
   Check(recorded->metrics.covered == 22 && recorded->metrics.pairs == 0 &&
             recorded->metrics.truth_segment_starts == std::vector<size_t>{0, 11},
         "Runtime monocular accuracy must only score covered segments");
+  std::vector<RuntimePose> disjoint;
+  for (const auto& frame : corrected)
+    disjoint.push_back({frame.timestamp, frame.pose, false});
+  for (auto& sample : disjoint)
+    if (sample.timestamp >= 3000000000LL)
+      sample.pose.translation -= sample.pose.rotation * Vector3(0, 3, 0);
+  const auto overlay = RuntimeEvaluator(directory).Evaluate(disjoint, true);
+  Check(overlay.ate_cm > 10 && overlay.truth.size() == 22 &&
+            (overlay.truth[11] - disjoint[41].pose.Center()).norm() < 1e-9,
+        "Disjoint reference overlays must register locally while ATE retains global drift");
   std::filesystem::remove(coverage);
 }
 RuntimePose PoseAt(double seconds, const Vector3& center,

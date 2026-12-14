@@ -134,6 +134,20 @@ void SameToken(const LocalMapToken& a, const LocalMapToken& b) {
             a.noise_version == b.noise_version,
         "capture changed token");
 }
+void RelocalizationKeepsTheBoundedRequestPrefix() {
+  Relocalizer relocalizer;
+  const cv::Mat descriptors = cv::Mat::zeros(4, 32, CV_8U);
+  relocalizer.ImportEntry(0, {}, descriptors, {10, 20, 30, 40});
+  relocalizer.ImportEntry(1, {}, descriptors, {30, 40, 50, 60});
+  relocalizer.ImportEntry(2, {}, descriptors, {60, 70, 80, 90});
+  const auto full = relocalizer.Requirements(3, 4);
+  const auto bounded = relocalizer.Requirements(3, 4, 5);
+  Check(bounded.host_frames == full.host_frames &&
+            bounded.point_ids.size() == 6 &&
+            std::equal(bounded.point_ids.begin(), bounded.point_ids.end(),
+                       full.point_ids.begin()),
+        "bounded relocalization lost a host or altered the point prefix");
+}
 void ParityAndNoRedundantUnprojection() {
   Fixture f(12);
   f.points.push_back({Vector3(9, 8, 7)});
@@ -157,6 +171,11 @@ void ParityAndNoRedundantUnprojection() {
   f.counter->calls = 0;
   auto actual = Capture(owner, *f.factory, requirements, budget, canonical, 0);
   const auto owner_calls = f.counter->calls.load();
+  requirements.copy_history_observations = false;
+  const auto compact = owner.CaptureSnapshot(requirements, budget, canonical);
+  SameToken(compact->token(), expected->token());
+  Check(compact->frames().size() == expected->frames().size(),
+        "compact snapshot changed the selected host set");
   std::cout << "snapshot unproject generic=" << generic_calls
             << " owner=" << owner_calls << '\n';
   SameToken(actual->token(), expected->token());
@@ -176,6 +195,12 @@ void ParityAndNoRedundantUnprojection() {
             a.from_anchor.translation.isApprox(e.from_anchor.translation, 0) &&
             a.observations.size() == e.observations.size(),
         "selected frame parity");
+    const auto& reduced = compact->frames()[i];
+    Check(reduced.id == a.id && reduced.pose.rotation == a.pose.rotation &&
+              reduced.pose.translation == a.pose.translation &&
+              compact->FrameObservationCount(a.id) == a.observations.size() &&
+              reduced.observations.size() == (i < 2 ? a.observations.size() : 0),
+          "compact snapshot changed the host pose or selected count");
     for (size_t j = 0; j < a.observations.size(); ++j) {
       const auto& x = a.observations[j];
       const auto& y = e.observations[j];
@@ -183,15 +208,24 @@ void ParityAndNoRedundantUnprojection() {
                 x.right_y == y.right_y && x.weight == y.weight &&
                 x.binding == y.binding,
             "observation membership/order/value parity");
+      if (i < 2)
+        Check(reduced.observations[j].point == x.point &&
+                  reduced.observations[j].pixel == x.pixel &&
+                  reduced.observations[j].binding == x.binding,
+              "compact snapshot changed a temporal measurement");
     }
   }
   for (int id = 0; id <= 40; ++id) {
     const auto* a = actual->FindPoint(id);
     const auto* e = expected->FindPoint(id);
+    const auto* reduced = compact->FindPoint(id);
     Check(bool(a) == bool(e), "point membership parity");
+    Check(bool(a) == bool(reduced), "compact snapshot changed point membership");
     if (a)
       Check(a->canonical_id == e->canonical_id &&
-                a->position.isApprox(e->position, 0),
+                a->position.isApprox(e->position, 0) &&
+                a->canonical_id == reduced->canonical_id &&
+                a->position == reduced->position,
             "point value parity");
   }
   const auto& a = actual->statistics();
@@ -204,6 +238,10 @@ void ParityAndNoRedundantUnprojection() {
             a.observations_dropped == e.observations_dropped &&
             a.truncated == e.truncated,
         "selection statistics parity");
+  Check(compact->statistics().observations_retained == a.observations_retained &&
+            compact->statistics().observations_dropped == a.observations_dropped &&
+            compact->statistics().truncated == a.truncated,
+        "compact snapshot changed tracking budgets");
   Check(actual->CanonicalPoint(40) == 0 &&
             actual->Point(40).isApprox(f.points[0].position, 0),
         "canonical alias position");
@@ -442,6 +480,7 @@ void PublicValidationAndOwnerAdmission() {
 }  // namespace
 int main() {
   try {
+    RelocalizationKeepsTheBoundedRequestPrefix();
     ParityAndNoRedundantUnprojection();
     HistoricalQualityUnderBudget();
     HistoricalQualityUnderPointCap();

@@ -1,5 +1,6 @@
 #include "tiger_vslam/local_map_snapshot.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -15,10 +16,12 @@ LocalMapSnapshot::LocalMapSnapshot(LocalMapToken token,
                                    std::vector<StereoFrame> frames,
                                    std::vector<SnapshotPoint> points,
                                    SnapshotStatistics statistics,
-                                   bool validate_measurements)
+                                   bool validate_measurements,
+                                   std::vector<size_t> observation_counts)
     : token_(std::move(token)),
       frames_(std::move(frames)),
       points_(std::move(points)),
+      observation_counts_(std::move(observation_counts)),
       statistics_(statistics) {
   if (!token_.session || token_.calibration_version.empty() ||
       token_.noise_version.empty() || token_.reference_frame < -1 ||
@@ -26,13 +29,30 @@ LocalMapSnapshot::LocalMapSnapshot(LocalMapToken token,
       (token_.reference_frame == -1 && token_.reference_timestamp != 0))
     throw std::invalid_argument("Invalid snapshot context token");
   frame_indices_.reserve(frames_.size());
-  point_indices_.reserve(points_.size());
+  const auto last_id = std::max_element(points_.begin(), points_.end(),
+                                         [](const auto& a, const auto& b) {
+                                           return a.id < b.id;
+                                         });
+  // Most early maps have dense IDs. Use 0 as the missing slot and keep
+  // memory proportional to the snapshot when IDs become sparse.
+  if (last_id != points_.end() && last_id->id >= 0 &&
+      static_cast<size_t>(last_id->id) / 4 < points_.size())
+    dense_point_indices_.resize(static_cast<size_t>(last_id->id) + 1);
+  else
+    point_indices_.reserve(points_.size());
   for (size_t i = 0; i < points_.size(); ++i) {
     auto& point = points_[i];
     if (point.id < 0 || point.canonical_id < -1 ||
-        !point.position.allFinite() ||
-        !point_indices_.emplace(point.id, i).second)
+        !point.position.allFinite())
       throw std::invalid_argument("Invalid or duplicate snapshot point");
+    if (!dense_point_indices_.empty()) {
+      auto& slot = dense_point_indices_[point.id];
+      if (slot != 0)
+        throw std::invalid_argument("Invalid or duplicate snapshot point");
+      slot = i + 1;
+    } else if (!point_indices_.emplace(point.id, i).second) {
+      throw std::invalid_argument("Invalid or duplicate snapshot point");
+    }
     if (point.canonical_id == -1) point.canonical_id = point.id;
   }
   for (const auto& point : points_) {
@@ -55,7 +75,10 @@ LocalMapSnapshot::LocalMapSnapshot(LocalMapToken token,
     for (const auto& observation : frame.observations) {
       if (!FindPoint(observation.point) || !observation.binding)
         throw std::invalid_argument("Missing snapshot observation context");
-      if (validate_measurements) ValidateObservationMeasurement(observation);
+      // The owner selector already validated these immutable bindings while
+      // copying them. The public constructor still checks foreign records.
+      if (!validate_measurements) continue;
+      ValidateObservationMeasurement(observation);
       const auto& binding = *observation.binding;
       if (binding.session != token_.session || binding.frame != frame.id ||
           binding.timestamp != frame.timestamp || !binding.geometry ||
@@ -65,7 +88,9 @@ LocalMapSnapshot::LocalMapSnapshot(LocalMapToken token,
           binding.noise->version() != token_.noise_version)
         throw std::invalid_argument("Snapshot observation context mismatch");
     }
-    statistics_.observations_retained += frame.observations.size();
+    statistics_.observations_retained += observation_counts_.empty()
+                                             ? frame.observations.size()
+                                             : observation_counts_.at(i);
   }
   if (token_.reference_frame >= 0) {
     const auto* reference = FindFrame(token_.reference_frame);
@@ -79,7 +104,20 @@ const StereoFrame* LocalMapSnapshot::FindFrame(int id) const {
   const auto found = frame_indices_.find(id);
   return found == frame_indices_.end() ? nullptr : &frames_[found->second];
 }
+size_t LocalMapSnapshot::FrameObservationCount(int id) const {
+  const auto found = frame_indices_.find(id);
+  if (found == frame_indices_.end()) return 0;
+  const auto index = found->second;
+  return observation_counts_.empty() ? frames_[index].observations.size()
+                                     : observation_counts_[index];
+}
 const SnapshotPoint* LocalMapSnapshot::FindPoint(int id) const {
+  if (!dense_point_indices_.empty()) {
+    if (id < 0 || static_cast<size_t>(id) >= dense_point_indices_.size())
+      return nullptr;
+    const auto slot = dense_point_indices_[id];
+    return slot ? &points_[slot - 1] : nullptr;
+  }
   const auto found = point_indices_.find(id);
   return found == point_indices_.end() ? nullptr : &points_[found->second];
 }

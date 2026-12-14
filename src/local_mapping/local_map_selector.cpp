@@ -31,6 +31,7 @@ struct Selection {
   std::vector<StereoFrame> frames;
   std::vector<SnapshotPoint> points;
   SnapshotStatistics statistics;
+  std::vector<size_t> observation_counts;
 };
 class Selector {
  public:
@@ -60,16 +61,26 @@ class Selector {
       throw std::invalid_argument("Snapshot factory context mismatch");
     frames_.reserve(std::min(map.frames.size(), FrameCap()));
     points_.reserve(std::min(map.points.size(), PointCap()));
+    frame_ids_.reserve(frames_.capacity());
+    // Point IDs are dense in the owner. For much larger maps, keep the
+    // scratch space bounded by the configured selection budget.
+    if (map.points.size() <= ScanLimit(ScanLimit(PointCap())))
+      selected_points_.resize(map.points.size());
+    else
+      point_ids_.reserve(points_.capacity());
   }
   Selection Build(const SnapshotRequirements& r) {
+    copy_history_ = !trusted_owner_ || r.copy_history_observations;
     if (token_.reference_frame >= 0) {
       const auto& reference = Frame(token_.reference_frame);
       if (reference.timestamp != token_.reference_timestamp)
         throw std::invalid_argument("Snapshot reference timestamp mismatch");
-      AddFrame(token_.reference_frame);
+      AddFrame(token_.reference_frame, true);
       if (token_.reference_frame > 0) {
-        AddFrame(token_.reference_frame - 1);
+        AddFrame(token_.reference_frame - 1, true);
         std::swap(frames_[0], frames_[1]);
+        if (!copy_history_)
+          std::swap(observation_counts_[0], observation_counts_[1]);
       }
     } else if (!map_.frames.empty()) {
       throw std::invalid_argument("Snapshot token missing reference");
@@ -90,12 +101,22 @@ class Selector {
     // History outside the recent window is normal selection, not lost work.
     for (size_t i = 0; i < recent && frames_.size() < FrameCap(); ++i)
       AddOptionalFrame(map_.keyframes[map_.keyframes.size() - 1 - i]);
-    return {std::move(frames_), std::move(points_), stats_};
+    return {std::move(frames_), std::move(points_), stats_,
+            std::move(observation_counts_)};
   }
 
  private:
   size_t FrameCap() const { return static_cast<size_t>(budget_.max_frames); }
   size_t PointCap() const { return static_cast<size_t>(budget_.max_points); }
+  bool PointSelected(int id) const {
+    return selected_points_.empty() ? point_ids_.count(id) : selected_points_[id];
+  }
+  void RecordPoint(int id) {
+    if (selected_points_.empty())
+      point_ids_.insert(id);
+    else
+      selected_points_[id] = 1;
+  }
   const StereoFrame& Frame(int id) const {
     if (id < 0 || static_cast<size_t>(id) >= map_.frames.size() ||
         map_.frames[id].id != id || id > token_.reference_frame)
@@ -105,7 +126,7 @@ class Selector {
   bool AddPoint(int id) {
     if (id < 0 || static_cast<size_t>(id) >= map_.points.size()) return false;
     if (retired_ && (*retired_)[id]) return false;
-    if (point_ids_.count(id)) return true;
+    if (PointSelected(id)) return true;
     const int canonical = canonicalize_ ? canonicalize_(id) : id;
     if (canonical < 0 || static_cast<size_t>(canonical) >= map_.points.size())
       throw std::invalid_argument("Invalid canonical source point ID");
@@ -113,14 +134,15 @@ class Selector {
     const auto& position = map_.points[canonical].position;
     if (!position.allFinite())
       throw std::invalid_argument("Invalid selected source point");
-    const size_t needed = 1 + (canonical != id && !point_ids_.count(canonical));
+    const bool new_canonical = canonical != id && !PointSelected(canonical);
+    const size_t needed = 1 + static_cast<size_t>(new_canonical);
     if (needed > PointCap() - points_.size()) return false;
-    if (canonical != id && !point_ids_.count(canonical)) {
+    if (new_canonical) {
       points_.push_back({canonical, position, canonical});
-      point_ids_.insert(canonical);
+      RecordPoint(canonical);
     }
     points_.push_back({id, position, canonical});
-    point_ids_.insert(id);
+    RecordPoint(id);
     return true;
   }
   void AddOptionalFrame(int id) {
@@ -135,7 +157,7 @@ class Selector {
       stats_.truncated = true;
       return;
     }
-    AddFrame(id);
+    AddFrame(id, copy_history_);
   }
   void RankHistoricalCell(const StereoFrame& source,
                           std::vector<size_t>& cell) {
@@ -192,7 +214,7 @@ class Selector {
         const auto& observation = source.observations[index];
         const int point = observation.point;
         if (point >= 0 && static_cast<size_t>(point) < map_.points.size() &&
-            !(*retired_)[point] && !point_ids_.count(point) &&
+            !(*retired_)[point] && !PointSelected(point) &&
             seen.insert(point).second)
           candidates[i].push_back({point, observation.weight});
       }
@@ -222,7 +244,7 @@ class Selector {
     }
     return true;
   }
-  void AddFrame(int id) {
+  void AddFrame(int id, bool copy_observations) {
     if (frame_ids_.count(id)) return;
     const auto& source = Frame(id);
     ++stats_.frames_scanned;
@@ -237,7 +259,14 @@ class Selector {
     frame.status = source.status;
     const size_t cap = static_cast<size_t>(budget_.max_observations);
     const size_t scanned = std::min(source.observations.size(), ScanLimit(cap));
-    std::array<std::vector<size_t>, 16> cells;
+    // Once all point slots are assigned, a host with metadata only needs the
+    // number of its observations that refer to those slots. Cell order can
+    // affect which observations are kept, but cannot change this count.
+    const bool count_only = !copy_observations && points_.size() == PointCap();
+    size_t retained = 0;
+    auto& cells = cells_;
+    for (auto& cell : cells) cell.clear();
+    const auto& geometry = factory_.geometry()->left();
     for (size_t i = 0; i < scanned; ++i) {
       const auto& o = source.observations[i];
       // Owner mutations validate measurements before installation. Keep cheap
@@ -255,7 +284,12 @@ class Selector {
           o.binding->frame != source.id ||
           o.binding->timestamp != source.timestamp)
         throw std::invalid_argument("Invalid source observation context");
-      const auto& geometry = factory_.geometry()->left();
+      if (count_only) {
+        const int point = o.point;
+        retained += point >= 0 && static_cast<size_t>(point) < map_.points.size() &&
+                    PointSelected(point);
+        continue;
+      }
       const int x = static_cast<int>(
           std::clamp(double(o.pixel.x) / geometry.width(), 0., .999999) * 4);
       const int y = static_cast<int>(
@@ -280,22 +314,26 @@ class Selector {
       }
     }
     stats_.observations_scanned += scanned;
-    frame.observations.reserve(std::min(source.observations.size(), cap));
+    if (copy_observations)
+      frame.observations.reserve(std::min(source.observations.size(), cap));
+    retained = std::min(retained, cap);
     for (size_t round = 0, visited = 0;
-         visited < scanned && frame.observations.size() < cap; ++round) {
+         !count_only && visited < scanned && retained < cap; ++round) {
       for (const auto& cell : cells) {
         if (round >= cell.size()) continue;
         ++visited;
         const auto& o = source.observations[cell[round]];
-        if (AddPoint(o.point)) frame.observations.push_back(o);
-        if (frame.observations.size() == cap) break;
+        if (!AddPoint(o.point)) continue;
+        ++retained;
+        if (copy_observations) frame.observations.push_back(o);
+        if (retained == cap) break;
       }
     }
-    const size_t dropped =
-        source.observations.size() - frame.observations.size();
+    const size_t dropped = source.observations.size() - retained;
     stats_.observations_dropped += dropped;
     if (dropped) stats_.truncated = true;
     frame_ids_.insert(id);
+    if (!copy_history_) observation_counts_.push_back(retained);
     frames_.push_back(std::move(frame));
   }
   LocalMapReadView map_;
@@ -305,8 +343,12 @@ class Selector {
   const std::function<int(int)>& canonicalize_;
   std::vector<StereoFrame> frames_;
   std::vector<SnapshotPoint> points_;
+  std::vector<size_t> observation_counts_;
+  std::array<std::vector<size_t>, 16> cells_;
   std::unordered_set<int> frame_ids_, point_ids_;
+  std::vector<uint8_t> selected_points_;
   SnapshotStatistics stats_;
+  bool copy_history_ = true;
   bool trusted_owner_;
   const std::vector<uint8_t>* retired_;
   const std::vector<uint8_t>* retired_keyframes_;
@@ -354,7 +396,7 @@ std::shared_ptr<const LocalMapSnapshot> LocalMappingBackend::CaptureSnapshot(
             .Build(requirements);
     auto result = std::shared_ptr<const LocalMapSnapshot>(new LocalMapSnapshot(
         token_, std::move(selected.frames), std::move(selected.points),
-        selected.statistics, false));
+        selected.statistics, false, std::move(selected.observation_counts)));
     capturing_ = false;
     return result;
   } catch (...) {

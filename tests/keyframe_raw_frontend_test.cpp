@@ -2,9 +2,12 @@
 #include <iostream>
 #include <limits>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
 #include <stdexcept>
 #include <vector>
 
+#include "tiger_vslam/feature_parallel.h"
+#include "tiger_vslam/raw_stereo_frontend.h"
 #include "tiger_vslam/stereo_keyframe.h"
 #include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/stereo_patch_geometry.h"
@@ -180,6 +183,30 @@ void WeakFrameFindsStereoSeedsOutsideBrightRegion() {
   weak.id = 1;
   const auto seeds = StereoFrontend(camera, false, nullptr, model)
                          .PrepareSeeds({left, right}, weak, 150);
+  // Compare the returned prefix with eager weak-area detection and matching.
+  FeatureParallelExecutor pool(4);
+  for (int target : {2, 150}) {
+    auto corners = DetectStereoSeedCorners(left, weak, target, {});
+    AppendContrastCorners(left, weak, 2 * target, corners);
+    cv::cornerSubPix(left, corners, {4, 4}, {-1, -1},
+                     {cv::TermCriteria::COUNT | cv::TermCriteria::EPS,
+                      40, .001});
+    std::vector<Observation> eager;
+    for (const auto& corner : corners) eager.push_back({-1, corner});
+    const StereoFrontend frontend(camera, false, &pool, model);
+    frontend.MatchStereo({left, right}, eager);
+    eager.erase(std::remove_if(eager.begin(), eager.end(),
+                               [](const Observation& o) { return o.right < 0; }),
+                eager.end());
+    eager.resize(std::min(eager.size(), static_cast<size_t>(target)));
+    const auto batched = frontend.PrepareSeeds({left, right}, weak, target);
+    Check(batched.size() == eager.size(), "raw seed batching changed support");
+    for (size_t i = 0; i < eager.size(); ++i)
+      Check(batched[i].measurement.pixel == eager[i].pixel &&
+                batched[i].measurement.right == eager[i].right &&
+                batched[i].measurement.right_y == eager[i].right_y,
+            "raw seed batching changed the eager acceptance prefix");
+  }
   size_t dark_support = 0;
   for (const auto& seed : seeds)
     if (seed.measurement.pixel.x > 110 &&

@@ -2,6 +2,7 @@
 
 #include "keyframe_frontend_fixture.h"
 #include "keyframe_seed_fixture.h"
+#include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/frame_tracker.h"
 namespace {
 using namespace keyframe;
@@ -100,6 +101,34 @@ void MissingTracks(const std::filesystem::path& root, StereoImageMode mode,
                     .angle() < .03,
         "accepted local pose leap");
   if (raw) {
+    FeatureParallelExecutor pool(4);
+    RecentMapTracker parallel_local(reader.camera(), reader.model(),
+                                   factory, budget, &pool);
+    parallel_local.Remember(images.left, host);
+    auto parallel_frame = before;
+    TrackingWorkStatistics parallel_stats;
+    StereoLkPyramids stereo_pyramids(images);
+    auto stereo_matches = before.observations;
+    frontend.MatchStereo(stereo_pyramids, stereo_matches);
+    const int parallel_added = parallel_local.Refine(
+        stereo_pyramids, parallel_frame, *snapshot, frontend, optimizer, prepare,
+        &parallel_stats);
+    Check(parallel_added == added &&
+              parallel_stats.projection_attempts == stats.projection_attempts &&
+              parallel_frame.observations.size() == current.observations.size(),
+          "parallel local recovery changed support");
+    for (size_t i = 0; i < current.observations.size(); ++i) {
+      const auto& a = current.observations[i];
+      const auto& b = parallel_frame.observations[i];
+      Check(a.point == b.point && a.pixel == b.pixel &&
+                a.right == b.right && a.right_y == b.right_y,
+            "parallel local recovery changed measurement order or pixels");
+    }
+    Check(parallel_frame.pose.translation.isApprox(current.pose.translation,
+                                                    1e-12) &&
+              parallel_frame.pose.rotation.isApprox(current.pose.rotation,
+                                                    1e-12),
+          "parallel local recovery changed the fitted pose");
     auto exposure_images = images;
     exposure_images.left = images.left.clone();
     exposure_images.left_exposure_seconds = .005;

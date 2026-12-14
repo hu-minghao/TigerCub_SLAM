@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "tiger_vslam/bundle_solver_internal.h"
+#include "tiger_vslam/reprojection_jacobian_internal.h"
 namespace keyframe {
 namespace {
 struct LeftProjection {
@@ -20,37 +21,80 @@ struct LeftProjection {
   }
 };
 
+template <int Residuals>
+class RectifiedProjection final : public ceres::SizedCostFunction<Residuals, 6, 3> {
+ public:
+  RectifiedProjection(Camera camera, Observation observation)
+      : projection_{camera, std::move(observation)} {}
+
+  bool Evaluate(double const* const* p, double* residuals,
+                double** jacobians) const override {
+    Vector3 local;
+    ceres::AngleAxisRotatePoint(p[0], p[1], local.data());
+    local += Eigen::Map<const Vector3>(p[0] + 3);
+    const auto& camera = projection_.camera;
+    const auto& measurement = projection_.feature;
+    const double px = camera.fx;
+    const double py = camera.fy;
+    const double z = local.z() > .01 ? local.z() : .01;
+    const double u = px * local.x() / z + camera.cx;
+    residuals[0] = (u - measurement.pixel.x) * measurement.weight;
+    residuals[1] = (py * local.y() / z + camera.cy - measurement.pixel.y) *
+                   measurement.weight;
+    if constexpr (Residuals == 3)
+      residuals[2] = (u - px * camera.baseline / z - measurement.right) *
+                     measurement.weight;
+    if (!jacobians || (!jacobians[0] && !jacobians[1])) return true;
+    const double dz = local.z() > .01 ? 1. / (z * z) : 0.;
+    Eigen::Matrix<double, Residuals, 3> derivative;
+    derivative.row(0) << px / z, 0., -px * local.x() * dz;
+    derivative.row(1) << 0., py / z, -py * local.y() * dz;
+    if constexpr (Residuals == 3)
+      derivative.row(2) << px / z, 0., px * (camera.baseline - local.x()) * dz;
+    derivative *= measurement.weight;
+    WriteReprojectionJacobians(derivative, p[0],
+                               Eigen::Map<const Vector3>(p[1]), jacobians);
+    return true;
+  }
+
+ private:
+  Projection projection_;
+};
+
 // Own the existing projection cost, applying only sensor whitening. The inner
 // factor already applies the observation's square-root patch information.
+template <int Residuals>
 class WhitenedCost : public ceres::CostFunction {
  public:
-  WhitenedCost(std::unique_ptr<ceres::CostFunction> inner, Eigen::MatrixXd w)
-      : inner_(std::move(inner)), whitening_(std::move(w)) {
-    set_num_residuals(inner_->num_residuals());
+  using Whitening = Eigen::Matrix<double, Residuals, Residuals>;
+  WhitenedCost(std::unique_ptr<ceres::CostFunction> inner, const Whitening& w)
+      : inner_(std::move(inner)), whitening_(w), identity_(w.isIdentity(0.)) {
+    set_num_residuals(Residuals);
     *mutable_parameter_block_sizes() = inner_->parameter_block_sizes();
   }
   bool Evaluate(double const* const* parameters, double* residuals,
                 double** jacobians) const override {
     if (!inner_->Evaluate(parameters, residuals, jacobians)) return false;
-    Eigen::Map<Eigen::VectorXd> r(residuals, num_residuals());
-    r = (whitening_ * r).eval();
+    Eigen::Map<Eigen::Matrix<double, Residuals, 1>> r(residuals);
+    if (!identity_) r = (whitening_ * r).eval();
     if (!r.allFinite()) return false;
-    if (jacobians)
-      for (size_t i = 0; i < parameter_block_sizes().size(); ++i) {
-        if (!jacobians[i]) continue;
-        using Rows = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic,
-                                   Eigen::RowMajor>;
-        Eigen::Map<Rows> j(jacobians[i], num_residuals(),
-                           parameter_block_sizes()[i]);
-        j = (whitening_ * j).eval();
-        if (!j.allFinite()) return false;
-      }
-    return true;
+    return !jacobians ||
+           (WhitenJacobian<6>(jacobians[0]) &&
+            WhitenJacobian<3>(jacobians[1]));
   }
 
  private:
   std::unique_ptr<ceres::CostFunction> inner_;
-  Eigen::MatrixXd whitening_;
+  Whitening whitening_;
+  bool identity_;
+
+  template <int Columns>
+  bool WhitenJacobian(double* jacobian) const {
+    if (!jacobian) return true;
+    Eigen::Map<Eigen::Matrix<double, Residuals, Columns, Eigen::RowMajor>> j(jacobian);
+    if (!identity_) j = (whitening_ * j).eval();
+    return j.allFinite();
+  }
 };
 }  // namespace
 StereoFactorFactory::StereoFactorFactory(
@@ -101,13 +145,13 @@ bool StereoFactorFactory::ValidateMeasurement(const Observation& o,
     }
   }
   if (model_costs_) {
-    if (!model_costs_->ValidMeasurement(o)) return false;
     Vector3 left, right;
     const auto& rig = geometry_->workingModel()->rig();
     return rig.UnprojectLeft({o.pixel.x, o.pixel.y},
                              left_bearing ? *left_bearing : left) &&
            (o.right < 0 || rig.UnprojectRight({o.right, o.right_y}, right));
   }
+  if (geometry_) return true;
   return std::isfinite(o.pixel.x) && std::isfinite(o.pixel.y) &&
          std::isfinite(o.right) && std::isfinite(o.weight) && o.weight > 0;
 }
@@ -119,6 +163,10 @@ std::unique_ptr<ceres::CostFunction> StereoFactorFactory::MakeCost(
   std::unique_ptr<ceres::CostFunction> inner;
   if (model_costs_) {
     inner = model_costs_->MakeCost(o);
+  } else if (geometry_ && o.right >= 0) {
+    inner = std::make_unique<RectifiedProjection<3>>(camera_, o);
+  } else if (geometry_) {
+    inner = std::make_unique<RectifiedProjection<2>>(camera_, o);
   } else if (o.right >= 0) {
     inner.reset(BundleCost(camera_, o));
   } else {
@@ -126,14 +174,19 @@ std::unique_ptr<ceres::CostFunction> StereoFactorFactory::MakeCost(
         new LeftProjection{{camera_, o}});
   }
   if (!geometry_) return inner;
-  const int n = inner->num_residuals();
-  Eigen::MatrixXd w = Eigen::MatrixXd::Identity(n, n);
-  w.topLeftCorner<2, 2>() = noise_->Whitening(false);
-  if (model_costs_ && o.right >= 0)
+  const auto left = noise_->Whitening(false);
+  if (o.right < 0)
+    return std::make_unique<WhitenedCost<2>>(std::move(inner), left);
+  if (model_costs_) {
+    Eigen::Matrix4d w = Eigen::Matrix4d::Zero();
+    w.topLeftCorner<2, 2>() = left;
     w.bottomRightCorner<2, 2>() = noise_->Whitening(true);
-  else if (o.right >= 0)
-    w(2, 2) = 1 / noise_->config().right.sigma_u;
-  return std::make_unique<WhitenedCost>(std::move(inner), std::move(w));
+    return std::make_unique<WhitenedCost<4>>(std::move(inner), w);
+  }
+  Matrix3 w = Matrix3::Zero();
+  w.topLeftCorner<2, 2>() = left;
+  w(2, 2) = 1 / noise_->config().right.sigma_u;
+  return std::make_unique<WhitenedCost<3>>(std::move(inner), w);
 }
 bool StereoFactorFactory::TrackingResidualSquared(const CameraPose& pose,
                                                   const Variables& variables,

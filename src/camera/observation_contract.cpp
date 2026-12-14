@@ -122,16 +122,14 @@ void ObservationPublisher::Stamp(StereoFrame& frame, double left_exposure,
     }
   for (auto& o : frame.observations) {
     if (o.binding && o.binding->frame == frame.id) {
-      auto updated = *o.binding;
-      bool changed = false;
-      for (int i = 0; i < 2; ++i)
-        if (updated.exposure_seconds[i] == 0 && exposure[i] != 0) {
-          updated.exposure_seconds[i] = exposure[i];
-          changed = true;
-        }
-      if (changed)
-        o.binding =
-            std::make_shared<const ObservationBinding>(std::move(updated));
+      const auto& old = o.binding->exposure_seconds;
+      if ((old[0] == 0 && exposure[0] != 0) ||
+          (old[1] == 0 && exposure[1] != 0)) {
+        auto updated = *o.binding;
+        for (int i = 0; i < 2; ++i)
+          if (old[i] == 0) updated.exposure_seconds[i] = exposure[i];
+        o.binding = std::make_shared<const ObservationBinding>(std::move(updated));
+      }
       continue;
     }
     const TrackId track = o.binding ? o.binding->track : NewId();
@@ -167,6 +165,9 @@ void ValidateObservationMeasurement(const Observation& o) {
   Require(!right_v || right, "right v without u");
   Require(g.kind() != StereoFactorKind::kModelPixel || right == right_v,
           "raw stereo requires both right coordinates");
+  // Unit weight leaves the immutable covariance already validated by its
+  // noise model unchanged. Other weights still need a representability check.
+  if (o.weight == 1.f) return;
   // Validate the actual representable effective covariance exactly as the
   // descriptor does, without source mappings or derivative calculations.
   for (int i = 0; i < (right ? 2 : 1); ++i) {

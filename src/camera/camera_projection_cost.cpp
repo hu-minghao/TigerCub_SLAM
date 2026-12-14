@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "tiger_vslam/stereo_model_context.h"
+#include "tiger_vslam/reprojection_jacobian_internal.h"
 
 namespace keyframe {
 namespace {
@@ -45,31 +46,52 @@ CameraProjectionCost::CameraProjectionCost(
     : projection_(new Projection(std::move(camera))) {}
 namespace {
 template <bool Stereo>
-struct Reprojection {
-  std::shared_ptr<const CameraProjectionCost> left, right;
-  Eigen::Matrix3d rotation;
-  Eigen::Vector3d translation;
-  Observation observation;
-  template <typename T>
-  bool operator()(const T* pose, const T* point, T* residual) const {
-    T local[3], pixel[2];
-    ceres::AngleAxisRotatePoint(pose, point, local);
-    for (int i = 0; i < 3; ++i) local[i] += pose[i + 3];
-    if (!(*left)(local, pixel)) return false;
-    residual[0] = T(observation.weight) * (pixel[0] - T(observation.pixel.x));
-    residual[1] = T(observation.weight) * (pixel[1] - T(observation.pixel.y));
-    if (Stereo) {
-      T other[3];
+class Reprojection final : public ceres::SizedCostFunction<Stereo ? 4 : 2, 6, 3> {
+ public:
+  Reprojection(std::shared_ptr<const StereoModelContext> context, Observation observation)
+      : context_(std::move(context)), observation_(std::move(observation)) {}
+
+  bool Evaluate(double const* const* parameters, double* residual,
+                double** jacobians) const override {
+    const double* pose = parameters[0];
+    const Eigen::Map<const Vector3> point(parameters[1]);
+    const bool derivatives = jacobians && (jacobians[0] || jacobians[1]);
+    const auto& rig = context_->rig();
+    Eigen::Matrix<double, Stereo ? 4 : 2, 3> derivative;
+    Eigen::Matrix<double, 2, 3> projection;
+    Vector3 local;
+    Eigen::Vector2d pixel;
+    ceres::AngleAxisRotatePoint(pose, point.data(), local.data());
+    local += Eigen::Map<const Vector3>(pose + 3);
+    if (!(derivatives ? rig.left().ProjectWithJacobian(local, pixel, projection)
+                      : rig.left().project(local, pixel)))
+      return false;
+    residual[0] = observation_.weight * (pixel.x() - observation_.pixel.x);
+    residual[1] = observation_.weight * (pixel.y() - observation_.pixel.y);
+    if (derivatives) derivative.template topRows<2>() = projection;
+    if constexpr (Stereo) {
+      Vector3 other;
       for (int i = 0; i < 3; ++i) {
-        other[i] = T(translation[i]);
-        for (int j = 0; j < 3; ++j) other[i] += T(rotation(i, j)) * local[j];
+        other[i] = rig.translation()[i];
+        for (int j = 0; j < 3; ++j) other[i] += rig.rotation()(i, j) * local[j];
       }
-      if (!(*right)(other, pixel)) return false;
-      residual[2] = T(observation.weight) * (pixel[0] - T(observation.right));
-      residual[3] = T(observation.weight) * (pixel[1] - T(observation.right_y));
+      if (!(derivatives ? rig.right().ProjectWithJacobian(other, pixel, projection)
+                        : rig.right().project(other, pixel)))
+        return false;
+      residual[2] = observation_.weight * (pixel.x() - observation_.right);
+      residual[3] = observation_.weight * (pixel.y() - observation_.right_y);
+      if (derivatives) derivative.template bottomRows<2>() = projection * rig.rotation();
+    }
+    if (derivatives) {
+      derivative *= observation_.weight;
+      WriteReprojectionJacobians(derivative, pose, point, jacobians);
     }
     return true;
   }
+
+ private:
+  std::shared_ptr<const StereoModelContext> context_;
+  Observation observation_;
 };
 bool Normalize(const Observation& observation) {
   if (!std::isfinite(observation.pixel.x) ||
@@ -87,26 +109,15 @@ StereoProjectionCosts::StereoProjectionCosts(
     std::shared_ptr<const StereoModelContext> context)
     : context_(std::move(context)) {
   if (!context_) throw std::invalid_argument("null stereo model context");
-  left_ = std::make_shared<CameraProjectionCost>(
-      std::shared_ptr<const CameraModel>(context_, &context_->rig().left()));
-  right_ = std::make_shared<CameraProjectionCost>(
-      std::shared_ptr<const CameraModel>(context_, &context_->rig().right()));
 }
 std::unique_ptr<ceres::CostFunction> StereoProjectionCosts::MakeCost(
     const Observation& input) const {
   Observation observation = input;
   if (!Normalize(observation))
     throw std::invalid_argument("invalid stereo observation");
-  const auto& rig = context_->rig();
   if (observation.right >= 0)
-    return std::unique_ptr<ceres::CostFunction>(
-        new ceres::AutoDiffCostFunction<Reprojection<true>, 4, 6, 3>(
-            new Reprojection<true>{left_, right_, rig.rotation(),
-                                   rig.translation(), observation}));
-  return std::unique_ptr<ceres::CostFunction>(
-      new ceres::AutoDiffCostFunction<Reprojection<false>, 2, 6, 3>(
-          new Reprojection<false>{left_, right_, rig.rotation(),
-                                  rig.translation(), observation}));
+    return std::make_unique<Reprojection<true>>(context_, observation);
+  return std::make_unique<Reprojection<false>>(context_, observation);
 }
 bool StereoProjectionCosts::ValidMeasurement(const Observation& input) const {
   Observation observation = input;
