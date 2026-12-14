@@ -62,6 +62,30 @@ fpv 对基线约 59.7 mm；左右帧时间戳偏差 < 0.5 ms，`_960.json` 可�
 （物理左相机口径）、`progress.*`、`run.json`（`image_processing: raw`、`factor_kind: model_pixel`）
 以及各诊断 CSV。
 
+### 4.1 界面同时加载真值（在线 RPE / ATE）
+
+`RuntimeEvaluator` 从 `<dataset>/state_groundtruth_estimate0/data.csv` 读参考轨迹，
+所以给 `--gt-tum` 传入动捕真值（`gt_index.csv` 对应的 TUM 文件），脚本会额外生成
+`<out>/mav0/`（EuRoC 布局，cam0 的 `T_BS` 取单位阵，机体即物理左相机）：
+
+```bash
+python3 scripts/prepare_worldcode_stereo.py \
+  --worldcode /home/tars/hmh/data/oss/worldcode_ISuit-V3-01350F61_2026-10-28-15-23-14_0_vlta_reorg_sample_1-0 \
+  --out /home/tars/hmh/data/vslam/isuit_v3_01350f61_fpv_960 --pair fpv --scale 0.5 \
+  --keep-frames \
+  --gt-tum "/home/tars/下载/1028_processing/camera_center_gt_1028/fpv/2026-10-28 15-23-14/mipi-fpv-left-camera.tum.txt"
+
+./build/extras/tiger_vslam --euroc-dir <out>/mav0 \
+  --image-mode raw --anchor-tracking --stereo-cycle \
+  --gui --autoplay --output results/isuit_v3_01350f61_fpv_online_gt
+```
+
+界面右栏的「2s RPE」与「ATE」实时显示，三维视图可用「参考」开关叠加灰色虚线真值轨迹；
+结束后 `runtime_evaluation.json` 给出同样口径的汇总（本数据：2s RPE 0.39 cm / 0.36°，
+ATE 0.38 cm）。注意 mocap 真值 TUM 的四元数是 `qx qy qz qw`，而 mav0 的
+`state_groundtruth_estimate0/data.csv` 要求 `q_RS_w q_RS_x q_RS_y q_RS_z`，脚本负责换序；
+顺序错了界面仍能跑，但 RPE 会虚高（曾出现 4.79 cm / 7.95°）。
+
 ## 5. 本机编译注意
 
 - Ubuntu 24.04 自带 Ceres 2.2 移除了 `ceres::LocalParameterization` 与
