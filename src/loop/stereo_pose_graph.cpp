@@ -4,6 +4,8 @@
 #include <ceres/rotation.h>
 
 #include <Eigen/Geometry>
+
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -223,8 +225,16 @@ StereoPoseGraphResult OptimizeStereoPoseGraph(
   ceres::Problem problem;
   for (auto& node : nodes) {
     problem.AddParameterBlock(node.center.data(), 3);
-    problem.AddParameterBlock(node.camera_to_world.data(), 4,
-                              new ceres::QuaternionParameterization);
+    problem.AddParameterBlock(node.camera_to_world.data(), 4);
+    ceres_compat::SetManifold(
+        problem, node.camera_to_world.data(),
+        // Ceres >= 2.2 removed QuaternionParameterization; QuaternionManifold
+        // keeps the same (w, x, y, z) parameter layout used here.
+#if CERES_VERSION_MAJOR > 2 || (CERES_VERSION_MAJOR == 2 && CERES_VERSION_MINOR >= 2)
+        new ceres::QuaternionManifold);
+#else
+        new ceres::QuaternionParameterization);
+#endif
   }
   for (const auto& edge : edges) {
     auto* cost =

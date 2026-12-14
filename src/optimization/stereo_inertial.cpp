@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include "tiger_vslam/inertial_batch.h"
 #include "tiger_vslam/inertial_residuals.h"
 
@@ -189,13 +190,12 @@ inertial::Solution SolveInertialBatch(
                                states[a].pose.data(), states[b].pose.data());
     }
     ordering->AddElementToGroup(gravity.data(), 1);
-    problem.SetParameterization(
-        states.front().pose.data(),
-        new ceres::SubsetParameterization(constant_bias ? 9 : 15,
-                                          {0, 1, 2, 3, 4, 5}));
+    ceres_compat::SetManifold(
+        problem, states.front().pose.data(),
+        ceres_compat::Subset(constant_bias ? 9 : 15, {0, 1, 2, 3, 4, 5}));
     if (gravity_sigma == 0)
-      problem.SetParameterization(
-          gravity.data(), new ceres::HomogeneousVectorParameterization(3));
+      ceres_compat::SetManifold(problem, gravity.data(),
+                                ceres_compat::Sphere(3));
     else
       problem.AddResidualBlock(
           new ceres::AutoDiffCostFunction<GravityNorm, 1, 3>(
