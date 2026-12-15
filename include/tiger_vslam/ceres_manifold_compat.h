@@ -27,6 +27,10 @@ inline ceres::Manifold* Subset(int size, const std::vector<int>& fixed) {
 inline ceres::Manifold* Sphere(int size) {
   return new ceres::SphereManifold<ceres::DYNAMIC>(size);
 }
+// Same (w, x, y, z) parameter layout in both Ceres generations.
+inline ceres::Manifold* Quaternion() {
+  return new ceres::QuaternionManifold();
+}
 #else
 inline void SetManifold(ceres::Problem& problem, double* values,
                         ceres::LocalParameterization* local) {
@@ -38,6 +42,9 @@ inline ceres::LocalParameterization* Subset(int size,
 }
 inline ceres::LocalParameterization* Sphere(int size) {
   return new ceres::HomogeneousVectorParameterization(size);
+}
+inline ceres::LocalParameterization* Quaternion() {
+  return new ceres::QuaternionParameterization();
 }
 #endif
 
