@@ -51,14 +51,49 @@ std::vector<Observation> StereoFrontend::Track(
                                StereoLkPyramids::kMaxLevel);
   cv::buildOpticalFlowPyramid(current, current_pyramid, StereoLkPyramids::kWindow,
                                StereoLkPyramids::kMaxLevel);
-  cv::calcOpticalFlowPyrLK(previous_pyramid, current_pyramid, before, after, forward_status,
-                           errors, {21, 21}, 3, kCriteria);
-  cv::calcOpticalFlowPyrLK(current_pyramid, previous_pyramid, after, reverse, reverse_status,
-                           errors, {21, 21}, 3, kCriteria);
+  const bool seeded = !predictions.empty();
+  if (seeded) {
+    if (predictions.size() != before.size())
+      throw std::invalid_argument("Expected one LK prediction per track");
+    after = predictions;
+    for (size_t i = 0; i < before.size(); ++i)
+      if (!Inside(after[i], current)) after[i] = before[i];
+  }
+  const auto track = [&](const std::vector<cv::Point2f>& source,
+                         std::vector<cv::Point2f>& target, int flags) {
+    if (flags) reverse = source;
+    cv::calcOpticalFlowPyrLK(previous_pyramid, current_pyramid, source, target,
+                             forward_status, errors, {21, 21}, 3, kCriteria, flags);
+    cv::calcOpticalFlowPyrLK(current_pyramid, previous_pyramid, target, reverse,
+                             reverse_status, errors, {21, 21}, 3, kCriteria, flags);
+    std::vector<unsigned char> accepted(source.size());
+    for (size_t i = 0; i < source.size(); ++i)
+      accepted[i] = forward_status[i] && reverse_status[i] &&
+                    Inside(target[i], current) && cv::norm(source[i] - reverse[i]) < .6;
+    return accepted;
+  };
+  auto valid = track(before, after, seeded ? cv::OPTFLOW_USE_INITIAL_FLOW : 0);
+  // Retry rejected seeds using the same pyramids and the original visual test.
+  if (seeded) {
+    std::vector<cv::Point2f> missed, recovered;
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < before.size(); ++i)
+      if (!valid[i] && Inside(predictions[i], current)) {
+        missed.push_back(before[i]);
+        indices.push_back(i);
+      }
+    if (!missed.empty()) {
+      const auto accepted = track(missed, recovered, 0);
+      for (size_t j = 0; j < indices.size(); ++j)
+        if (accepted[j]) {
+          after[indices[j]] = recovered[j];
+          valid[indices[j]] = true;
+        }
+    }
+  }
   std::vector<Observation> result;
   for (size_t i = 0; i < features.size(); ++i)
-    if (forward_status[i] && reverse_status[i] && Inside(after[i], current) &&
-        cv::norm(before[i] - reverse[i]) < .6) {
+    if (valid[i]) {
       auto feature = features[i];
       const float disparity =
           feature.right >= 0 ? feature.pixel.x - feature.right : 8.f;

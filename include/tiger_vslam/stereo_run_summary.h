@@ -33,6 +33,8 @@ struct StereoRunSummaryContext {
   size_t relocalizer_bytes = 0;
   double ordinary_refine_ms = 0;
   bool final_loop_refinement_committed = false;
+  bool gravity_aligned = false;
+  double imu_metric_scale = 1.;
 };
 
 void WriteStereoRunSummary(const std::filesystem::path& output,

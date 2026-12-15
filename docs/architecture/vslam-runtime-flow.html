@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TigerCub VSLAM 双目运行流程</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172a30;
+      --muted: #455a62;
+      --paper: #f5f8f7;
+      --line: #cddbd9;
+      --accent: #006555;
+      --tint: #e6f4ef;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-padding-top: 1rem; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.7 system-ui, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    }
+    .wrap { width: min(100% - 2rem, 72rem); margin-inline: auto; }
+    header { background: #102e31; color: #fff; padding: 2.8rem 0 2.4rem; }
+    header p { max-width: 48rem; margin-bottom: 0; color: #d6e8e6; }
+    h1, h2, h3 { line-height: 1.3; }
+    h1 { font-size: clamp(1.85rem, 5vw, 3rem); margin: 0; }
+    h2 { font-size: clamp(1.4rem, 3vw, 1.9rem); margin-top: 0; }
+    h3 { font-size: 1.15rem; margin: 1.65rem 0 .45rem; }
+    nav { padding: 1rem 0; }
+    nav ul { display: flex; flex-wrap: wrap; gap: .45rem 1.1rem; padding: 0; margin: 0; list-style: none; }
+    a { color: var(--accent); text-underline-offset: .17em; overflow-wrap: anywhere; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    main { padding-bottom: 1.5rem; }
+    section {
+      padding: clamp(1rem, 3vw, 2rem);
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: .75rem;
+      margin: 0 0 1rem;
+    }
+    li + li { margin-top: .35rem; }
+    nav li + li { margin-top: 0; }
+    li::marker { color: var(--accent); }
+    code { font: .9em ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+    p code, td code, li code { background: var(--paper); padding: .08em .2em; border-radius: .2em; }
+    pre { overflow: auto; padding: .85rem; background: #102e31; color: #fff; border-radius: .4rem; tab-size: 2; }
+    pre code { overflow-wrap: normal; }
+    .flow { list-style: none; display: flex; flex-wrap: wrap; gap: .5rem .8rem; padding: 0; }
+    .flow li { display: inline-flex; align-items: center; gap: .65rem; margin: 0; }
+    .flow li:not(:last-child)::after { content: "→" / ""; color: var(--accent); }
+    .flow span { padding: .32rem .6rem; background: var(--tint); border-radius: .3rem; font-weight: 650; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: .4rem; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    caption { padding: .65rem .75rem; text-align: left; font-weight: 650; background: var(--tint); }
+    th, td { padding: .55rem .75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    thead th { background: var(--paper); }
+    tbody tr:last-child > * { border-bottom: 0; }
+    tbody th { min-width: 7rem; }
+    .note { border-inline-start: .24rem solid var(--accent); background: var(--tint); padding: .65rem .85rem; }
+    .sources { font-size: .9rem; color: var(--muted); margin-bottom: 0; }
+    @media (max-width: 38rem) {
+      th, td { padding: .45rem .55rem; }
+      .wide { min-width: 37rem; }
+    }
+    @media print {
+      body, section, header, pre { background: #fff; color: #000; }
+      header p, a { color: #000; }
+      header { padding: 0; }
+      section { border: 0; padding: 0; }
+      .wrap { width: auto; }
+      nav { display: none; }
+      h2, h3 { break-after: avoid; }
+      pre, tr { break-inside: avoid; }
+      thead { display: table-header-group; }
+      .table-wrap { overflow: visible; }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>TigerCub VSLAM 双目运行流程</h1>
+    <p>跟踪一对双目图像从输入到位姿输出，理解局部地图如何更新、回环如何修正轨迹，以及各线程在哪些位置交换数据。</p>
+    <p>源码基线 <code>e519443</code>。本文以仓库示例运行的双目视觉建图路径为主，覆盖命令行、Qt、C++ 接口和 ROS 1 bag 入口。惯性优化与已有地图定位只说明各自的入口分支。</p>
+  </div>
+</header>
+<nav class="wrap" aria-label="目录">
+  <ul>
+    <li><a href="#overview">运行总览</a></li>
+    <li><a href="#input">数据读入与时间同步</a></li>
+    <li><a href="#frontend">视觉前端</a></li>
+    <li><a href="#backend">局部建图与优化</a></li>
+    <li><a href="#loops">回环检测与全局修正</a></li>
+    <li><a href="#threads">线程交互</a></li>
+    <li><a href="#outputs">输出与实测</a></li>
+  </ul>
+</nav>
+<main class="wrap">
+<section id="overview">
+  <h2>运行总览</h2>
+  <ol class="flow" aria-label="双目视觉建图的主要阶段">
+    <li><span>准备双目序列</span></li>
+    <li><span>预读图像</span></li>
+    <li><span>获取地图快照</span></li>
+    <li><span>跟踪与估计位姿</span></li>
+    <li><span>提交帧与更新地图</span></li>
+    <li><span>局部优化与回环</span></li>
+    <li><span>收尾并导出</span></li>
+  </ol>
+  <p>双目命令行可从 EuRoC 或左右图目录启动。命令行无界面模式、Qt 播放线程和 ROS 1 bag 节点最终汇入双目流水线 <code>ProcessStereo</code>。C++ 库也可把调用方构造的 <code>StereoSequence</code> 直接交给 <code>RunStereo</code>。回环和局部 BA 条件满足时在后台处理，接收结果和修改共享地图发生在地图线程。</p>
+  <p>双目建图先建立输入和相机模型，再从首帧构造地图，供后续帧跟踪。每次提交可产生一笔在线位姿。输入结束后会处理积压任务，并在最终回环补检结束后写出整条轨迹。</p>
+  <p>常规建图启动时还会解析 FBoW 词典路径，依次检查 <code>--loop-vocabulary</code>、<code>VSLAM_LOOP_VOCABULARY</code> 和仓库相对路径 <code>data/vocabulary/orb_vocab.fbow</code>。重放归档地图做优化和使用已有长期地图定位各有入口分支。</p>
+  <p class="sources">源码与接口 · <a href="../../src/app/euroc_cli.cpp">命令行入口</a> · <a href="../../src/pipeline/euroc_pipeline.cpp">双目流水线</a> · <a href="../../src/visualization/runtime_controller.cpp">Qt 运行控制</a> · <a href="../../src/ros/stereo_ros_node.cpp">ROS 1 bag 节点</a> · <a href="stereo-input-and-library.md">C++ 接入说明</a></p>
+</section>
+<section id="input">
+  <h2>数据读入与时间同步</h2>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="各输入源的配对规则">
+    <table class="wide">
+      <caption>从原始数据构造主流程使用的双目帧序列</caption>
+      <thead><tr><th scope="col">输入</th><th scope="col">左右配对规则</th><th scope="col">帧时间与约束</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">EuRoC <code>mav0</code></th><td>各自读取 <code>cam0/data.csv</code> 和 <code>cam1/data.csv</code>，沿递增的时间戳用双指针取交集，跳过未配对记录。</td><td>使用共同的纳秒时间戳。各侧时间戳严格递增，无配对时停止。标定从左右 <code>sensor.yaml</code> 读取。</td></tr>
+        <tr><th scope="row">左右图目录</th><td><code>--timestamps</code> 提供 <code>timestamp_ns,filename</code>，两侧目录按该文件名取图。<code>--fps</code> 模式按字典序匹配两侧相同文件名。</td><td>有 CSV 时使用其纳秒时间戳。固定帧率模式使用以零为起点的 <code>round(i × 10⁹ / fps)</code>。两种时间来源互斥。</td></tr>
+        <tr><th scope="row">ROS 1 bag</th><td>分别取左右图像消息的 <code>header.stamp</code>，从两侧队首向前扫描。两侧时间差在容差内便消耗当前两条消息，否则跳过较早的一条。</td><td>取左图时间戳，<code>sync_tolerance_ms</code> 默认为 <code>0</code>。放宽容差时，配对规则选用首个符合容差的队首组合。</td></tr>
+        <tr><th scope="row">C++ <code>StereoSequence</code></th><td>由调用方提供已配对的有序帧索引和图像读取器。</td><td>使用调用方提供的严格递增纳秒时间戳。读取器须支持按索引再次读取，供历史关键帧使用。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>采集时间、播放时间与处理耗时</h3>
+  <p>采集时间随帧传入跟踪、日志和位姿输出。ROS 1 bag 可用左图时间驱动播放节奏和 <code>/clock</code>。运行时用于队列等待、回环超时和性能统计的是宿主的单调时钟。目录模式的 <code>--fps</code> 只生成帧时间戳。自采数据应在采集端同步相机，再按入口规则组织文件。</p>
+  <h3>标定、图像预读与坐标域</h3>
+  <p>相机内参、畸变、分辨率和左右相机刚性外参决定特征匹配及三角化的几何。预读线程按序读取图像、转换为流水线所需的 8 位灰度图，准备对应工作坐标域并写入有界缓冲。主循环取出当前帧，历史关键帧仍可通过输入接口按索引读取。</p>
+  <p><code>rectified</code> 模式对适用的针孔模型生成极线校正映射，匹配可用水平极线与视差。<code>raw</code> 模式保留原图像素坐标，按相机模型从像素求视线，用相应的极线几何和投影检查。两种坐标域载入各自的标定和噪声模型，跟踪、优化与验收使用对应测量。常规双目建图使用视觉观测。EuRoC 的惯性初始化和惯性 BA 需按对应入口另行启用。</p>
+  <p class="sources">源码 · <a href="../../src/io/euroc_reader.cpp">EuRoC 索引和标定</a> · <a href="../../src/io/stereo_input.cpp">文件夹和通用双目输入</a> · <a href="../../src/ros/rosbag_stereo_input.cpp">bag 配对和读取</a> · <a href="../../src/io/stereo_image_prefetch.cpp">双目预读</a> · <a href="../../src/camera/stereo_factor_factory.cpp">按坐标域选择观测因子</a></p>
+</section>
+<section id="frontend">
+  <h2>视觉前端</h2>
+  <ol>
+    <li><strong>读取当前输入和地图快照。</strong> 帧边界先接收可应用的地图反馈，再按当前帧请求局部快照。快照包含该阶段所需的参考帧、可用地图点及版本信息。</li>
+    <li><strong>用第一对图像初始化。</strong> 左图检测特征、在右图寻找对应点，对通过几何检查的匹配进行三角化，形成初始点和观测。检测和匹配结果需满足初始化条件，首帧作为关键帧提交。</li>
+    <li><strong>后续帧建立跟踪约束。</strong> 从历史位姿生成运动先验，用 LK 光流从上一左图跟踪到当前左图，再尝试取得右图测量。启用 <code>--stereo-cycle</code> 时，还用前后两时刻的左右图构成交叉检查，剔除不一致的观测。</li>
+    <li><strong>估计位姿。</strong> 由已有三维地图点与当前图像测量构成 3D–2D 对应关系，用 PnP/RANSAC 取得位姿初值，再按当前坐标域使用鲁棒投影残差细化并判定内点。校正双目可用左图二维像素和右图横坐标，原始双目可用左右各二维像素，仅有左图观测时按单目观测处理。</li>
+    <li><strong>补足跟踪和处理弱跟踪。</strong> 前端可按配置使用参考关键帧或局部地图补充对应关系。支持不足时尝试从历史关键帧恢复位姿，并重新检查图像与地图几何。若恢复失败，可触发弱跟踪或终止相应路径，流水线保留此前写出的进度文件。</li>
+    <li><strong>选择普通帧或关键帧。</strong> 决策综合有效观测、与参考关键帧的间隔、相对运动和特征覆盖。关键帧路径可新增双目点并更新地图观测。普通帧保存相对参考关键帧的锚定信息，供后续全局修正传播。</li>
+  </ol>
+  <p class="note">特征跟踪回调可在后续帧提交地图之前发出。位姿、地图计数和轨迹进度应查看提交完成后的回调或输出，首帧的跟踪发布也随初始化提交处理。</p>
+  <p class="sources">源码 · <a href="../../src/frontend/frame_tracker.cpp">跟踪入口</a> · <a href="../../src/frontend/keyframe_policy.cpp">关键帧决策</a> · <a href="../../src/camera/observation_contract.cpp">观测标识与坐标域</a> · <a href="../../src/pipeline/euroc_pipeline.cpp">前端调用、提交与回调</a></p>
+</section>
+<section id="backend">
+  <h2>局部建图与优化</h2>
+  <h3>在地图线程提交帧</h3>
+  <p><code>LocalMappingWorker</code> 独占当前地图的可变状态。前端提交 <code>CommitFrameMessage</code>，携带当前帧、候选关键帧数据和快照的来源标识。地图线程验证帧和来源，结合当前地图状态完成普通帧或关键帧提交。关键帧提交后更新观测、跟踪与重定位缓存，并按配置安排点维护、局部 BA 和回环任务。<code>CommitResult</code> 把已提交的帧、位姿、地图计数及版本交还流水线。</p>
+  <p>局部快照及提交标识使用 <code>LocalMapToken</code> 关联会话、地图修订号、几何代次与参考帧。候选计算引用的是当时的地图，应用时还需检查身份及版本兼容性。可选的点融合或生命周期管理由地图线程维护关联关系，前端使用后续快照中的有效点。</p>
+  <h3>在后台求解局部 BA</h3>
+  <p>局部 BA 选取活动关键帧、地图点和相关观测，并保留固定帧或历史约束。正常稀疏运行可延后调度 BA，以控制前端等待。默认的 <code>legacy</code> 邻域使用时间窗口，另外支持按共视关系选择邻域。选窗和求解受帧数、点数、观测数及迭代预算约束。</p>
+  <p><code>BundleWorker</code> 使用独立任务数据运行 Ceres，联合细化选中关键帧的位姿与点坐标。目标函数由加权的左右图投影残差构成，固定几何约束维持窗口与已有地图的联系。求解线程将结果交回 <code>LocalBaController</code>。地图线程在服务帧边界、快照或提交时检查可用反馈，通过来源与状态检查后才写回。输入结束时还会处理待完成的局部优化。</p>
+  <p class="sources">源码 · <a href="../../src/local_mapping/local_mapping_worker.cpp">地图所有者与提交操作</a> · <a href="../../src/local_mapping/local_ba_controller.cpp">局部 BA 调度与反馈</a> · <a href="../../src/local_mapping/local_mapping_lifecycle.cpp">局部地图维护</a> · <a href="../../src/pipeline/stereo_pipeline_config.cpp">流水线运行默认值</a></p>
+</section>
+<section id="loops">
+  <h2>回环检测与全局修正</h2>
+  <h3>在线回环</h3>
+  <ol>
+    <li><strong>关键帧进入后台。</strong> 地图线程为已提交关键帧生成任务，附上图像、与前一关键帧的相对位姿、地图版本和在线回环 <code>epoch</code>。后台保存关键帧资料及顺序约束。实时优先配置默认以两个关键帧为检索步长，队列等待预算为 300 毫秒。按预算跳过检索时，已接收的关键帧与顺序约束仍可供位姿图使用。</li>
+    <li><strong>检索候选并验证几何。</strong> 使用 ORB 与 FBoW 检索外观相似的历史关键帧，结合时间排除和连续一致性筛选候选。通过几何验证的配对需要有足够的有效对应及一致的双目几何，才能形成具有公制尺度的相对位姿约束。</li>
+    <li><strong>生成位姿图修正提案。</strong> 位姿图含关键帧之间的相邻约束与回环约束。优化固定参考位姿，并对回环约束应用鲁棒代价。后台将计算结果连同来源版本反馈，必要时先请求当前地图的位姿快照。</li>
+    <li><strong>在帧边界验收并应用。</strong> 地图线程接收提案，检查来源、当前 <code>epoch</code> 和所需地图数据，应用通过检查的修正。关键帧按优化结果更新，普通帧沿锚定的关键帧传播修正，地图点随归属关键帧更新，并按配置处理点融合。后台收到确认后同步自己的回环状态。</li>
+  </ol>
+  <h3>输入结束后的回环补检</h3>
+  <p>序列结束后先保存 <code>frontend_finished.*</code>，收完在线回环与待处理的局部 BA，再将此时的轨迹保存为 <code>progress.*</code>。最终回环扫描针对整段的关键帧查找尚未采纳的新配对，可以合并同一重访区间的候选并再次做几何验证。</p>
+  <p>发现可用新回环时，收尾流程先优化位姿图，再尝试对选定关键帧与地图点做联合细化。它用有限值、残差及保留观测等检查评估结果，通过后整体提交。无新约束时跳过求解，验证未通过时保留补检前的地图。结果和原因记录在 <code>final_loop_refinement.json</code>。</p>
+  <p class="sources">源码 · <a href="../../src/loop/async_loop_backend.cpp">在线候选检索与验收</a> · <a href="../../src/loop/async_loop_session.cpp">提案与地图修正交互</a> · <a href="../../src/loop/final_loop_detection.cpp">最终回环检测</a> · <a href="../../src/loop/final_loop_refinement.cpp">最终回环优化入口</a> · <a href="../../src/pipeline/euroc_pipeline_finish.cpp">结束阶段的执行顺序</a></p>
+</section>
+<section id="threads">
+  <h2>线程交互</h2>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="运行线程与数据交换">
+    <table class="wide">
+      <caption>主要线程与数据交换</caption>
+      <thead><tr><th scope="col">执行位置</th><th scope="col">工作</th><th scope="col">交换的数据</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">流水线与前端</th><td>无界面时由调用线程运行，Qt 下由运行控制器的工作线程运行。按序处理双目帧。</td><td>从预读队列取图，向地图线程发送帧边界、快照请求和帧提交，并等待结果。</td></tr>
+        <tr><th scope="row">图像预读</th><td>顺序读取并准备左右图，按帧填入有界缓冲。</td><td>帧索引、双目图像、完成信号或带帧索引的读取异常。</td></tr>
+        <tr><th scope="row">局部地图</th><td>串行处理地图消息，持有地图可变状态，调度 BA 和在线回环。</td><td>对前端返回只读快照和提交结果，向后台发送带来源版本的任务，检查后应用结果。</td></tr>
+        <tr><th scope="row">局部 BA</th><td>在后台优化选中的窗口、点和观测。</td><td>接收独立求解数据，返回版本化的优化结果。</td></tr>
+        <tr><th scope="row">在线回环</th><td>在后台检索、验几何、求解位姿图。</td><td>接收关键帧、当前位姿快照或确认信息，返回诊断事件与修正提案。</td></tr>
+        <tr><th scope="row">Qt 主线程</th><td>处理窗口交互及可视化渲染。</td><td>从控制器读取运行状态、图像与轨迹，向工作线程传达播放或停止操作。</td></tr>
+        <tr><th scope="row">运行日志线程</th><td>在启用运行日志的入口中异步落盘。</td><td>接收已组装的日志记录。位姿 CSV 等流水线输出由各自的记录器管理。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>逐帧消息顺序</h3>
+  <ol>
+    <li><strong>流水线 → 地图线程 → 流水线。</strong> <code>BoundaryMessage</code> 让地图线程先处理待验收的回环与可用的局部 BA 反馈，流水线等待这一轮边界处理完成。</li>
+    <li><strong>预读线程 → 流水线。</strong> 取出匹配当前索引的双目图像。缓冲为空时前端等待，缓冲达到容量时预读线程等待。</li>
+    <li><strong>流水线 → 地图线程 → 流水线。</strong> <code>PrepareSnapshotMessage</code> 请求当前帧所需地图数据，获得 <code>SnapshotResult</code> 后开始跟踪与位姿估计。</li>
+    <li><strong>流水线 → 地图线程 → 流水线。</strong> 发送 <code>CommitFrameMessage</code>，等待 <code>CommitResult</code>。位姿和进度订阅者随后收到提交状态，订阅者有需求时再读取相应的地图数据。</li>
+    <li><strong>后台 → 地图线程。</strong> BA 与回环计算可以和下一帧的图像准备、跟踪并行。其结果通过地图线程的检查点进入地图，更新会影响后续快照和位姿。</li>
+  </ol>
+  <p>这些逐帧等待可在开启前端性能统计后查看 <code>frontend_waits.csv</code>，其中有边界、快照、提交和轨迹历史读取的分项时间。结束时，流水线停止并回收预读线程，收完在线回环任务及局部 BA，再导出最终结果。取消或异常时，线程通过停止、关闭和唤醒机制退出。</p>
+  <p class="sources">源码 · <a href="../../src/pipeline/euroc_pipeline.cpp">逐帧收发</a> · <a href="../../src/local_mapping/local_mapping_worker.cpp">消息处理与回包</a> · <a href="../../src/loop/async_loop_worker.cpp">回环线程与确认</a> · <a href="../../src/io/stereo_image_prefetch.cpp">有界预读缓冲</a> · <a href="../../src/visualization/runtime_controller.cpp">Qt 线程交互</a> · <a href="../../src/app/run_logging.cpp">异步运行日志</a></p>
+</section>
+<section id="outputs">
+  <h2>位姿输出与示例复现</h2>
+  <p>双目跟踪内部使用世界到工作相机的位姿。使用极线校正时，内部相机是 <code>rectified_cam0</code>，轨迹导出转换到物理左相机 <code>physical_cam0</code>。TUM 文件每行给出秒级时间戳、米制位置和 <code>qx qy qz qw</code> 四元数。按配置启用在线里程计记录时，可同时查阅可随回环修正的 <code>map_from_body</code>、用于连续局部运动的 <code>odom_from_body</code>，以及关联两者的 <code>map_from_odom</code>。</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="主要输出文件">
+    <table>
+      <caption>如何查看结果</caption>
+      <thead><tr><th scope="col">输出</th><th scope="col">含义</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">终端位姿和 <code>online_poses.csv</code></th><td>终端按 <code>--pose-every</code> 的帧间隔打印位姿，默认间隔 20 帧。加 <code>--record-online-odometry</code> 生成 CSV，记录运行中已提交的位姿及地图版本。</td></tr>
+        <tr><th scope="row"><code>frontend_finished.*</code>、<code>progress.*</code></th><td>前者是前端完成时的轨迹，后者在运行中保存进度，并在最终回环补检前保存基线。</td></tr>
+        <tr><th scope="row"><code>trajectory.tum</code>、<code>trajectory.csv</code>、<code>run.json</code></th><td>收尾后的最终轨迹及完整运行摘要。摘要记录 <code>completed</code>、帧数、关键帧数、地图点和回环统计。</td></tr>
+        <tr><th scope="row"><code>global_loop_events.csv</code>、<code>final_loop_refinement.json</code></th><td>查看在线提案的处理，以及最终补检找到的新约束、是否求解、是否提交和原因。</td></tr>
+        <tr><th scope="row"><code>frontend_stages.csv</code>、<code>frontend_waits.csv</code>、<code>local_ba_feedback.csv</code></th><td>分析各阶段耗时和地图线程的等待、局部优化反馈。前端性能文件可用 <code>--profile-frontend</code> 开启。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>使用仓库自带的 EuRoC 片段跑一遍</h3>
+  <p>在已构建无界面版本的仓库根目录执行。以下示例使用构建目录 <code>build-headless</code>，输出可以通过 <code>--output</code> 指定。</p>
+  <pre><code>./build-headless/extras/tiger_vslam \
+  --euroc-dir data/demo/euroc_mh01/mav0 \
+  --output results/runtime-flow \
+  --image-mode rectified --stereo-cycle --no-gui \
+  --profile-frontend --record-online-odometry</code></pre>
+  <p>一次实测完成了 120 对双目帧，得到 33 个关键帧和 1,245 个地图点。在线位姿 CSV 有 120 条记录，最终 TUM 轨迹有 120 条位姿。该片段未产生可用回环，最终补检记录 <code>reason=no_new_loop</code> 并跳过求解。</p>
+  <p class="sources">源码与资料 · <a href="../../src/io/trajectory_output.cpp">轨迹导出</a> · <a href="../../src/io/online_odometry.cpp">在线里程计坐标关系</a> · <a href="../../src/pipeline/euroc_pipeline_finish.cpp">运行摘要和收尾</a> · <a href="../../data/README.md">EuRoC 示例数据</a> · <a href="../../README.md">构建及其他运行入口</a></p>
+</section>
+</main>
+</body>
+</html>

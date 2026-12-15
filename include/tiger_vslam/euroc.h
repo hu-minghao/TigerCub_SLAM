@@ -76,6 +76,7 @@ struct StereoSeed {
   Vector3 position = Vector3::Zero();  // Left-camera coordinates, no global ID.
 };
 enum class StereoImageMode { kRectified, kRawModel };
+enum class PreintegrationMethod { kTangent, kMidpoint };
 struct StereoConfig {
   TrackingBudget tracking_budget;
   LocalBaBudget local_ba_budget;
@@ -112,6 +113,11 @@ struct StereoConfig {
   bool record_optimization_stages = false;
   bool local_map_tracking = false;
   bool inertial_adjustment = false;
+  std::optional<PreintegrationMethod> online_vislam;
+  // t_imu = t_camera + camera_imu_offset_s.
+  double camera_imu_offset_s = 0;
+  bool estimate_time_offset = true;
+  bool estimate_imu_extrinsics = false;
   bool constant_inertial_bias = false;
   int inertial_stride = 1;
   int inertial_rounds = 2;

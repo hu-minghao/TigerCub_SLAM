@@ -504,6 +504,10 @@ void LocalMappingWorker::Loop() {
           const auto map = backend_->Read();
           const auto& frames = map.frames;
           const auto& frame = frames.at(frame_id);
+          if (config_.online_vislam) {
+            committed_frame = frame;
+            if (m->capture_points) points = map.points;
+          }
           const auto token = backend_->CurrentToken();
           const CameraPose odometry_pose = odometry_bridge_.Publish(
               frames, frame_id, token.geometry_generation);
@@ -772,12 +776,14 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
                 std::max(0, id - c.config.ba_window * c.config.keyframe_gap));
           });
         });
+  if (c.vislam && id > 0)
+    c.telemetry.Measure(Stage::kLocalBa, [&] { c.vislam->Refine(c.backend); });
   if (c.local_ba && !c.local_ba->scheduled() &&
       !config_.reclaim_retired_payloads)
     c.local_ba->ScheduleKeyframe(c.backend, c.tracker.optimizer(),
                                  c.joint_optimizer, c.config, c.hooks, keyframe,
                                  id, c.telemetry);
-  if (async_session_ && keyframe)
+  if (async_session_ && (keyframe || c.vislam))
     c.telemetry.Measure(Stage::kAliasSync, [&] {
       c.backend.SynchronizeLandmarkAliases(async_session_->fusion());
     });
@@ -808,7 +814,8 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
     }
   }
   if (keyframe && !retired_observation_archive_.empty()) {
-    const auto requirements = c.tracker.Requirements(config_.tracking_budget);
+    auto requirements = c.tracker.Requirements(config_.tracking_budget);
+    if (c.vislam) c.vislam->ProtectObservations(requirements.host_frames);
     const auto load = c.local_ba ? c.local_ba->Load() : std::nullopt;
     if (!load || load->submission_available) {
       size_t bytes = 0;

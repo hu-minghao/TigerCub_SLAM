@@ -7,6 +7,7 @@
 #include <unordered_set>
 
 #include "tiger_vslam/feature_parallel.h"
+#include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/stereo_pipeline_config.h"
 
 namespace keyframe {
@@ -148,16 +149,21 @@ FrameTrackingOutput FrameTracker::Process(
     frame.pose = last.pose;
     if (const auto* older = snapshot->FindFrame(last.id - 1))
       frame.pose = Compose(Compose(last.pose, Inverse(older->pose)), last.pose);
+    const auto prediction = callbacks.vislam
+        ? callbacks.vislam->Predict(last, frame.timestamp, frame.pose)
+        : std::nullopt;
+    if (prediction) frame.pose = *prediction;
     frame.observations = measure(Stage::kOpticalFlow, [&] {
       std::vector<cv::Point2f> predictions;
-      if (raw) {
+      if (raw || prediction) {
         const auto& rig = factory_->geometry()->workingModel()->rig();
         predictions.reserve(previous_observations.size());
         for (const auto& observation : previous_observations) {
           Eigen::Vector2d projected;
           const auto* point = snapshot->FindPoint(observation.point);
           if (point && rig.ProjectLeft(frame.pose.Transform(point->position), projected) &&
-              (projected - Eigen::Vector2d(observation.pixel.x, observation.pixel.y)).norm() < 25)
+              (projected - Eigen::Vector2d(observation.pixel.x, observation.pixel.y)).norm() <
+                  (prediction ? 120 : 25))
             predictions.emplace_back(projected.x(), projected.y());
           else
             predictions.emplace_back(-1.f, -1.f);
@@ -201,7 +207,7 @@ FrameTrackingOutput FrameTracker::Process(
       });
     }
     std::vector<Observation> before_right_check;
-    if (raw && temporal_cycle)
+    if ((raw || prediction) && temporal_cycle)
       before_right_check = frame.observations;
     if (temporal_cycle)
       measure(Stage::kTemporalCycle,
@@ -313,7 +319,7 @@ FrameTrackingOutput FrameTracker::Process(
           }
         }
       }
-      if (!recovered_with_left && raw && !mono && !expired())
+      if (!recovered_with_left && (raw || prediction) && !mono && !expired())
         output.local_map_observations = measure(Stage::kLocalMap, [&] {
           return local_map_.Refine(stereo_flow, frame, *snapshot, frontend_, optimizer_,
                                    stamp, &work, abrupt_changes, &diagnostics.pose);
@@ -446,8 +452,8 @@ FrameTrackingOutput FrameTracker::Process(
       cohort = original_cohort;
     }
   }
-  const bool weak_raw_stereo = raw && frame.observations.size() < 40;
-  if ((config_.local_map_tracking || weak_raw_stereo) && !mono && id > 0 &&
+  const bool weak_stereo = (raw || callbacks.vislam) && frame.observations.size() < 40;
+  if ((config_.local_map_tracking || weak_stereo) && !mono && id > 0 &&
       output.local_map_observations == 0 && !expired())
     output.local_map_observations += measure(Stage::kLocalMap, [&] {
       return local_map_.Refine(stereo_flow, frame, *snapshot, frontend_, optimizer_,
@@ -489,13 +495,20 @@ SnapshotRequirements FrameTracker::Requirements(
                                   recovery.host_frames.begin(),
                                   recovery.host_frames.end());
   requirements.point_ids = std::move(recovery.point_ids);
-  auto local = local_map_.Requirements(budget.max_frames);
+  // VISLAM's emergency recovery can use the recent keyframes already
+  // selected by the snapshot. Requesting another full window of hosts
+  // competes with anchors and relocalization and marks healthy frames weak.
+  const bool recovery_only = config_.online_vislam &&
+                             !config_.local_map_tracking &&
+                             config_.image_mode != StereoImageMode::kRawModel;
+  auto local = local_map_.Requirements(recovery_only ? 0 : budget.max_frames);
   // Keep the full history path for raw cameras and stereo projection
   // recovery. Rectified tracking and ORB recovery only use the reference
   // measurements, host poses, landmark positions and observation counts.
   requirements.copy_history_observations =
       config_.image_mode == StereoImageMode::kRawModel ||
-      (!config_.monocular && config_.local_map_tracking);
+      (!config_.monocular &&
+       (config_.local_map_tracking || config_.online_vislam));
   requirements.host_frames.insert(requirements.host_frames.end(),
                                   local.host_frames.begin(),
                                   local.host_frames.end());
@@ -514,7 +527,7 @@ void FrameTracker::RememberTrackingCaches(const StereoImages& images,
   if (config_.anchor_tracking && !config_.monocular)
     telemetry.Measure(FrontendStage::kPatchCache,
                       [&] { anchors_.Remember(images.left, frame); });
-  if (config_.local_map_tracking ||
+  if (config_.local_map_tracking || config_.online_vislam ||
       (config_.image_mode == StereoImageMode::kRawModel && !config_.monocular))
     telemetry.Measure(FrontendStage::kLocalMap,
                       [&] { local_map_.Remember(images.left, frame); });

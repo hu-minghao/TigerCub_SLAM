@@ -1,0 +1,107 @@
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#include "tiger_vslam/vislam_window.h"
+
+namespace keyframe::inertial {
+std::optional<size_t> VislamWindow::SelectRemoval(
+    const WindowGeometry& geometry) {
+  std::vector<size_t> keys, ordinary;
+  std::vector<Vector3> centers;
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto& f = frames[i];
+    (f.keyframe ? keys : ordinary).push_back(i);
+    centers.push_back(f.state.Position() +
+                      f.state.Rotation() *
+                          geometry.body_from_camera.translation);
+  }
+  if (ordinary.size() > kRecentOrdinary) return ordinary.front();
+  if (keys.size() <= keyframe_capacity) return std::nullopt;
+  const size_t newest = keys.back();
+  partner_id = -1;
+  shared_points = 0;
+  median_parallax = 0.;
+  // A rotation in place cannot produce triangulation parallax. Score the
+  // angle between world-space rays to the SAME point, not optical flow.
+  // A nearby second keyframe may still share the original features
+  // after the newest view has lost them. Keep both endpoints in that case.
+  constexpr double kNearby = .05;  // metres
+  size_t baseline = newest, partner = newest;
+  double best = 0.;
+  std::vector<size_t> overlap(frames.size());
+  for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
+    const size_t ref = *it;
+    if (ref != newest && (keyframe_capacity < 3 ||
+                          (centers[ref] - centers[newest]).norm() > kNearby))
+      continue;
+    std::vector<std::vector<double>> angles(frames.size());
+    for (const auto& track : geometry.tracks) {
+      const auto& obs = track.observations;
+      if (std::none_of(obs.begin(), obs.end(),
+                       [&](const auto& o) { return o.first == ref; }))
+        continue;
+      const Vector3 a = track.position - centers[ref];
+      for (const auto& view : obs) {
+        const size_t i = view.first;
+        if (i == ref || i == newest || !frames[i].keyframe) continue;
+        const Vector3 b = track.position - centers[i];
+        if (a.dot(b) > 0)
+          angles[i].push_back(std::atan2(a.cross(b).norm(), a.dot(b)));
+      }
+    }
+    for (size_t i : keys) {
+      auto& rays = angles[i];
+      if (ref == newest) overlap[i] = rays.size();
+      if (rays.size() < 6) continue;
+      auto mid = rays.begin() + rays.size() / 2;
+      std::nth_element(rays.begin(), mid, rays.end());
+      const double score =
+          *mid * std::min(1., rays.size() / 30.) * (ref == newest ? 1. : .8);
+      if (*mid > .005 && score > best) {
+        best = score;
+        baseline = i;
+        partner = ref;
+        partner_id = frames[ref].id;
+        shared_points = rays.size();
+        median_parallax = *mid;
+      }
+    }
+  }
+  if (baseline != newest) {
+    protected_id = frames[baseline].id;
+    baseline_center = centers[newest];
+  } else if (protected_id >= 0) {
+    // Do not advance the reference centre during a loss of support.
+    if ((centers[newest] - baseline_center).norm() <= kNearby)
+      for (size_t i : keys)
+        if (frames[i].id == protected_id) baseline = i;
+    if (baseline == newest) protected_id = -1;
+  }
+  // Keep the latest keyframe and the covisible baseline. Prefer removing
+  // disconnected views and spatial duplicates. The bounded age term
+  // gives stable ordering without letting a long stop evict the baseline.
+  size_t remove = keys.front();
+  double worst = -1;
+  for (size_t i : keys) {
+    if (i == newest || i == baseline || i == partner) continue;
+    double nearest = std::numeric_limits<double>::infinity();
+    for (size_t j : keys) {
+      if (i == j) continue;
+      const double turn =
+          Eigen::AngleAxisd(frames[i].state.Rotation().transpose() *
+                            frames[j].state.Rotation())
+              .angle();
+      nearest = std::min(nearest, (centers[i] - centers[j]).norm() + .2 * turn);
+    }
+    const double redundancy = .05 / (.05 + nearest) +
+                              (overlap[i] < 6 ? 1.2 : 0.) +
+                              .1 * double(newest - i) / frames.size();
+    if (redundancy > worst) {
+      remove = i;
+      worst = redundancy;
+    }
+  }
+  return remove;
+}
+}  // namespace keyframe::inertial

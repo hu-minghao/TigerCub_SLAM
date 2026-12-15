@@ -64,6 +64,7 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
           << ",\"patch_weight_convention\":\"sqrt_information_once\""
           << ",\"stages\":[\"main_pose_tracking\",\"window_ba\",\"joint_ba\"";
   if (!c.map_replayed) summary << ",\"local_map_refinement\"";
+  if (config.online_vislam) summary << ",\"vislam_window\"";
   summary << ']'
           << ",\"exclusions\":[\"ransac_seed\",\"imu\",\"photometric\","
              "\"loop_specific\"";
@@ -224,6 +225,14 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << (config.cross_keyframe_landmarks.value_or(false) ? "true" : "false")
       << ",\"cross_keyframe_association\":"
       << (config.cross_keyframe_association ? "true" : "false")
+      << ",\"online_vislam\":" << (config.online_vislam ? "true" : "false")
+      << ",\"gravity_aligned\":" << (c.gravity_aligned ? "true" : "false")
+      << ",\"imu_metric_scale\":" << c.imu_metric_scale
+      << ",\"online_preintegration\":"
+      << (!config.online_vislam ? "\"disabled\""
+          : *config.online_vislam == PreintegrationMethod::kTangent
+              ? "\"tangent\""
+              : "\"midpoint\"")
       << ",\"inertial_ba\":" << (config.inertial_adjustment ? "true" : "false")
       << ",\"inertial_initialization\":"
       << (config.inertial_initialization ? "true" : "false")

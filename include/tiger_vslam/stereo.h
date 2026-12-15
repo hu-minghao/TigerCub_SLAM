@@ -6,6 +6,7 @@
 #include "tiger_vslam/loop_event.h"
 #include "tiger_vslam/mapping_correction.h"
 #include "tiger_vslam/online_odometry.h"
+#include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/tracking_result.h"
 
 namespace keyframe {
@@ -78,6 +79,9 @@ struct PipelineHooks {
   std::function<void(std::shared_ptr<const MapBundle>)> map_ready;
   // Synchronous early tracking result. Copy for use after the callback returns.
   std::function<void(const TrackingResult&)> tracking;
+  // One prediction per physical sample, delivered in order at image boundaries
+  // by the file adapter. The timestamp is on the IMU clock.
+  ImuOdometryCallback imu_odometry;
   std::function<void(const KeyframeEvent&)> keyframe;
   std::function<void(std::vector<LandmarkDisplaySample>)> landmark_display;
   std::function<void(FinalLoopStatus, const std::vector<StereoFrame>&,

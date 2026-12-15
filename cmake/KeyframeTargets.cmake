@@ -141,6 +141,13 @@ add_library(tiger_vslam_stereo STATIC
   src/optimization/stereo_direct.cpp
   src/io/imu_reader.cpp
   src/optimization/imu_preintegration.cpp
+  src/optimization/imu_odometry.cpp
+  src/optimization/online_vislam.cpp
+  src/optimization/vislam_window.cpp
+  src/optimization/vislam_factors.cpp
+  src/optimization/vislam_selection.cpp
+  src/optimization/vislam_marginalization.cpp
+  src/optimization/vislam_calibration.cpp
   src/optimization/imu_stationary.cpp
   src/optimization/inertial_initializer.cpp
   src/optimization/stereo_inertial.cpp

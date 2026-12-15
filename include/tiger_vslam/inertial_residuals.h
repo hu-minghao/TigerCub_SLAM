@@ -10,6 +10,7 @@ namespace keyframe {
 struct InertialResidual {
   Preintegration integration;
   ImuNoise noise;
+  bool matrix_fisher = false;
   template <class T>
   bool operator()(const T* pi, const T* vi, const T* bi, const T* pj,
                   const T* vj, const T* bj, const T* gravity,
@@ -51,6 +52,17 @@ struct InertialResidual {
     const Eigen::Matrix<T, 9, 1> weighted =
         integration.information.cast<T>() * raw;
     for (int k = 0; k < 9; ++k) residual[k] = weighted[k];
+    if (matrix_fisher) {
+      // L is the leading block of the lower triangular whitening matrix.
+      // A=L^T L, S=tr(A)/2 I-A. For E=(w,u), tr(S(I-E))=2 u^T A u.
+      // Replace only the rotation marginal. The conditional (v,p)|Log(E)
+      // above retains the preintegration cross-covariances.
+      for (int i = 0; i < 3; ++i) {
+        residual[i] = T(0);
+        for (int j = 0; j <= i; ++j)
+          residual[i] += T(2 * integration.information(i,j)) * error[j+1];
+      }
+    }
     for (int k = 0; k < 6; ++k) {
       const double walk = k < 3 ? noise.gyro_walk : noise.acceleration_walk;
       residual[k + 9] = (bj[k] - bi[k]) / T(walk * std::sqrt(integration.dt));

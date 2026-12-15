@@ -18,6 +18,7 @@
 #include "tiger_vslam/stereo_direct.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 #include "tiger_vslam/trajectory_output.h"
+#include "tiger_vslam/vislam_calibration.h"
 
 namespace keyframe {
 namespace {
@@ -87,6 +88,44 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
   }
   if (async_session && config.photometric_bundle)
     changed |= SynchronizePointAliases(writable, async_session->fusion());
+  if (c.gravity_from_map) {
+    // Change the gauge atomically after all asynchronous writers drain.
+    // Relative anchor transforms and camera-space observations are invariant.
+    const auto map_from_gravity = Inverse(*c.gravity_from_map);
+    for (auto& frame : frames)
+      frame.pose = Compose(frame.pose, map_from_gravity);
+    for (auto& point : points)
+      point.position = c.gravity_from_map->Transform(point.position);
+    changed = true;
+    if (c.batch_seed) {
+      if (hooks.stage)
+        hooks.stage("inertial_ba", 0,
+                    config.global_iterations * config.inertial_rounds);
+      SolveInertialBatch(reader, dataset, output, frames, points, config,
+                         c.batch_seed->stationary,
+                         hooks.optimization_checkpoint,
+                         &c.batch_seed->calibration);
+      for (auto& frame : frames)
+        if (!frame.keyframe)
+          frame.from_anchor =
+              Compose(frame.pose, Inverse(frames.at(frame.anchor).pose));
+      if (async_session)
+        SynchronizePointAliases(writable, async_session->fusion());
+      capture_stage("post_inertial");
+    }
+    auto rows = CaptureTrajectoryPoseRows(frames);
+    for (auto& row : rows) {
+      row.pose.translation *= c.metric_scale;
+      row.pose = Compose(c.body_from_camera, row.pose);
+    }
+    WriteTrajectoryFiles(output, "trajectory_imu.csv", "trajectory_imu.tum",
+                         rows, Matrix3::Identity());
+  } else if (config.online_vislam && config.inertial_adjustment) {
+    throw std::runtime_error("Final VISLAM BA requires gravity initialization");
+  } else if (config.online_vislam) {
+    std::cerr << "VISLAM gravity initialization unavailable, exporting visual "
+                 "map coordinates only" << std::endl;
+  }
   if (config.save_map) {
     SaveStereoArchive(output / "visual_map.bin", frames, points);
     const auto long_term =
@@ -102,7 +141,7 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
     LongTermMapWriter::Save(output / "long_term_map.bin", c.session, long_term,
                             c.noise ? c.noise->version() : std::string{});
   }
-  if (config.inertial_adjustment) {
+  if (config.inertial_adjustment && !config.online_vislam) {
     if (hooks.stage)
       hooks.stage("inertial_ba", 0,
                   config.global_iterations * config.inertial_rounds);
@@ -155,7 +194,9 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
       c.keyframe_lifecycle,
       c.relocalizer.ResidentBytes(),
       ordinary_refine_ms,
-      final_loop_committed};
+      final_loop_committed,
+      c.gravity_from_map.has_value(),
+      c.metric_scale};
   WriteStereoRunSummary(output, summary);
   std::cout << "Completed " << frames.size() << " frames in " << seconds
             << " seconds; " << output << std::endl;

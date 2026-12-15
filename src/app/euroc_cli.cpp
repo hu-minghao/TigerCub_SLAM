@@ -50,6 +50,7 @@ void WriteLiveFrame(const std::filesystem::path& directory,
 int RunEuroc(int argc, char** argv) {
   std::filesystem::path dataset, output = "results/extras/keyframe_euroc";
   StereoConfig config;
+  std::optional<std::filesystem::path> backend_config;
   std::optional<bool> gui;
   StereoFolderInput folders;
   std::filesystem::path calibration;
@@ -68,7 +69,8 @@ int RunEuroc(int argc, char** argv) {
     if (arg == "--help") {
       std::cout
           << "TigerVSLAM stereo inputs\n"
-             "  --euroc-dir MAV0_DIR --output DIR\n"
+             "  --euroc-dir MAV0_DIR --output DIR [--config FILE]\n"
+             "  --config FILE  Backend YAML with use_imu and optional preintegration\n"
              "  --calibration FILE --left-dir DIR --right-dir DIR "
              "(--timestamps CSV | --fps FPS) --output DIR\n"
              "  --log-level debug|info|warning|error|off\n"
@@ -117,7 +119,8 @@ int RunEuroc(int argc, char** argv) {
              "--profile-frontend "
              "--record-online-odometry --record-optimization-stages "
              "--loop-vocabulary FILE "
-             "--save-map --save-long-term-map --refine-map FILE --imu "
+             "--save-map --save-long-term-map --refine-map FILE --vislam|--vislam-midpoint "
+             "--imu-offset-s SEC --fixed-imu-offset --estimate-imu-extrinsics --imu "
              "--imu-constant-bias "
              "--visual-sigma PIXELS --imu-stride N --gravity-sigma M_S2 "
              "--imu-init --imu-stationary --imu-rounds N "
@@ -152,6 +155,10 @@ int RunEuroc(int argc, char** argv) {
       config.map_vocabulary.clear();
       config.stereo_temporal_cycle = false;
       config.local_map_tracking = false;
+    } else if (arg == "--config") {
+      if (backend_config)
+        throw std::invalid_argument("Specify --config only once");
+      backend_config = value();
     } else if (arg == "--euroc-dir")
       dataset = value();
     else if (arg == "--left-dir")
@@ -329,6 +336,16 @@ int RunEuroc(int argc, char** argv) {
           config.keyframe_lifecycle_apply_local_ba = true;
     else if (arg == "--reclaim-retired-payloads")
       config.reclaim_retired_payloads = true;
+    else if (arg == "--vislam")
+      config.online_vislam = PreintegrationMethod::kTangent;
+    else if (arg == "--vislam-midpoint")
+      config.online_vislam = PreintegrationMethod::kMidpoint;
+    else if (arg == "--imu-offset-s")
+      config.camera_imu_offset_s = std::stod(value());
+    else if (arg == "--fixed-imu-offset")
+      config.estimate_time_offset = false;
+    else if (arg == "--estimate-imu-extrinsics")
+      config.estimate_imu_extrinsics = true;
     else if (arg == "--imu")
       config.inertial_adjustment = true;
     else if (arg == "--imu-constant-bias") {
@@ -394,6 +411,7 @@ int RunEuroc(int argc, char** argv) {
       throw std::invalid_argument("--monocular requires --euroc-dir MAV0_DIR");
     config.monocular = true;
   }
+  if (backend_config) config = LoadBackendConfig(*backend_config, config);
   config = ValidateStereoPipelineConfig(config);
   const int feature_target = EffectiveFeatureTarget(config);
   if ((!sequence && dataset.empty()) || feature_target < 100 ||

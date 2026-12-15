@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TigerCub VSLAM 局部地图线程详解</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172a30;
+      --muted: #455a62;
+      --paper: #f5f8f7;
+      --line: #cddbd9;
+      --accent: #006555;
+      --tint: #e6f4ef;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-padding-top: 1rem; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.7 system-ui, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    }
+    .wrap { width: min(100% - 2rem, 72rem); margin-inline: auto; }
+    header { background: #102e31; color: #fff; padding: 2.8rem 0 2.4rem; }
+    header p { max-width: 48rem; margin-bottom: 0; color: #d6e8e6; }
+    h1, h2, h3 { line-height: 1.3; }
+    h1 { font-size: clamp(1.85rem, 5vw, 3rem); margin: 0; }
+    h2 { font-size: clamp(1.4rem, 3vw, 1.9rem); margin-top: 0; }
+    h3 { font-size: 1.15rem; margin: 1.65rem 0 .45rem; }
+    nav { padding: 1rem 0; }
+    nav ul { display: flex; flex-wrap: wrap; gap: .45rem 1.1rem; padding: 0; margin: 0; list-style: none; }
+    a { color: var(--accent); text-underline-offset: .17em; overflow-wrap: anywhere; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    main { padding-bottom: 1.5rem; }
+    section {
+      padding: clamp(1rem, 3vw, 2rem);
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: .75rem;
+      margin: 0 0 1rem;
+    }
+    li + li { margin-top: .35rem; }
+    nav li + li { margin-top: 0; }
+    li::marker { color: var(--accent); }
+    code { font: .9em ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+    p code, td code, li code { background: var(--paper); padding: .08em .2em; border-radius: .2em; }
+    header p code { background: #21454a; color: #fff; }
+    .flow { list-style: none; display: flex; flex-wrap: wrap; gap: .5rem .8rem; padding: 0; }
+    .flow li { display: inline-flex; align-items: center; gap: .65rem; margin: 0; }
+    .flow li:not(:last-child)::after { content: "→" / ""; color: var(--accent); }
+    .flow span { padding: .32rem .6rem; background: var(--tint); border-radius: .3rem; font-weight: 650; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: .4rem; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    caption { padding: .65rem .75rem; text-align: left; font-weight: 650; background: var(--tint); }
+    th, td { padding: .55rem .75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    thead th { background: var(--paper); }
+    tbody tr:last-child > * { border-bottom: 0; }
+    tbody th { min-width: 7rem; }
+    .note { border-inline-start: .24rem solid var(--accent); background: var(--tint); padding: .65rem .85rem; }
+    .sources { font-size: .9rem; color: var(--muted); margin-bottom: 0; }
+    @media (max-width: 38rem) {
+      th, td { padding: .45rem .55rem; }
+      .wide { min-width: 37rem; }
+    }
+    @media print {
+      body, section, header { background: #fff; color: #000; }
+      header p, a { color: #000; }
+      header p code { background: transparent; color: inherit; }
+      header { padding: 0; }
+      section { border: 0; padding: 0; }
+      .wrap { width: auto; }
+      nav { display: none; }
+      h2, h3 { break-after: avoid; }
+      tr { break-inside: avoid; }
+      thead { display: table-header-group; }
+      .table-wrap { overflow: visible; }
+    }
+    .qa dt { font-weight: 700; margin-top: 1rem; }
+    .qa dd { margin: .2rem 0 .65rem; }
+    .diagram {
+      --highlight: #fff0d9;
+      --highlight-border: #b77b35;
+      margin: 1.15rem 0;
+      padding: clamp(.75rem, 2.5vw, 1.2rem);
+      border: 1px solid var(--line);
+      border-radius: .6rem;
+      background: var(--paper);
+    }
+    .diagram figcaption { margin-bottom: .75rem; font-weight: 700; }
+    .diagram p { margin: .6rem 0 0; }
+    .diagram-node {
+      margin: 0;
+      padding: .6rem;
+      border: 1px solid var(--line);
+      border-radius: .35rem;
+      background: #fff;
+    }
+    .diagram-node strong { display: block; }
+    .diagram-node.anchor {
+      background: var(--highlight);
+      border-color: var(--highlight-border);
+    }
+    .diagram-node.result { background: var(--tint); }
+    .projection-path {
+      display: grid;
+      grid-template-columns: 1fr minmax(5rem, auto) 1fr;
+      gap: .45rem;
+      align-items: stretch;
+    }
+    .projection-path + .projection-path { margin-top: .45rem; }
+    .diagram-arrow { align-self: center; text-align: center; color: var(--accent); font-weight: 700; }
+    .diagram-arrow span { display: block; font-size: 1.25rem; line-height: 1; }
+    .sequence-table { min-width: 38rem; background: #fff; }
+    .sequence-table th, .sequence-table td { padding: .45rem .6rem; }
+    .sequence-table th[scope="row"] code { white-space: nowrap; }
+    .sequence-table th:nth-child(2), .sequence-table td:nth-child(2) {
+      background: var(--tint);
+      border-inline: 1px solid var(--line);
+    }
+    @media (max-width: 38rem) {
+      .projection-path { grid-template-columns: 1fr; }
+      .diagram-arrow span[aria-hidden] { display: none; }
+    }
+    @media print {
+      .diagram { background: #fff; }
+      .diagram figcaption { break-after: avoid; }
+      .projection-path { break-inside: avoid; }
+      .sequence-table { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>TigerCub VSLAM 局部地图线程详解</h1>
+    <p>从首帧初始化到持续位姿估计，说明地图线程怎样准备快照、验收并写入帧、维护三维地图点，以及何时处理后台反馈。</p>
+    <p>源码基线 <code>e519443</code>，以默认实时优先的稀疏双目建图为主。</p>
+  </div>
+</header>
+<nav class="wrap" aria-label="目录">
+  <ul>
+    <li><a href="#handoff">局部地图线程执行顺序</a></li>
+    <li><a href="#snapshot">跟踪快照</a></li>
+    <li><a href="#landmarks">地图点生命周期</a></li>
+    <li><a href="#loop-fusion">回环点融合</a></li>
+    <li><a href="#questions">问题与解答</a></li>
+    <li><a href="vslam-runtime-flow.html">运行总览</a></li>
+    <li><a href="vslam-frontend-flow.html">前端详解</a></li>
+    <li><a href="vslam-backend-flow.html">局部 BA 与在线回环详解</a></li>
+  </ul>
+</nav>
+<main class="wrap">
+<section id="handoff">
+  <h2>局部地图线程的执行顺序</h2>
+  <ol class="flow" aria-label="关键帧提交与后端反馈">
+    <li><span>前端提交候选</span></li>
+    <li><span>地图线程验收并写入</span></li>
+    <li><span>安排 BA 与回环</span></li>
+    <li><span>前端收到提交回包</span></li>
+    <li><span>地图线程验收后台反馈</span></li>
+  </ol>
+  <p>局部地图线程独占正式地图的写入。前端送来的 <code>KeyframeProposal</code> 包含当前位姿、已有地图点观测、双目新点候选、成为关键帧的原因和来源快照版本。地图线程检查来源、测量、候选点几何和观测支持，确认后写入帧和地图点。常规路径要求已有点观测和验证通过的新点观测合计至少 <code>30</code> 条。仅因这一数量不足而退出关键帧处理时，具备有效位姿等回退条件的帧可按普通帧提交。</p>
+  <p><code>CommitResult</code> 告知前端本帧的最终身份、是否回退、已写入的帧、当前地图版本和计数，以及在线位姿和修正状态。默认局部 BA 在后台求解。回包可先返回，下一帧请求快照时会看到当时已经生效的更新。开启 <code>--dense-local-ba</code> 时，局部 BA 在地图线程处理关键帧提交期间同步执行。</p>
+  <p class="note">以第 101 帧为例。地图线程确认该帧写入后，前端可开始准备第 102 帧。如果局部 BA 已完成且通过验收，第 102 帧的快照可以用上新几何。如果 BA 仍在求解，默认调度路径可基于当前地图继续生成快照。</p>
+  <h3>启动和第一帧</h3>
+  <p>局部地图线程启动空地图和观测索引，并建立局部 BA 控制器及在线回环会话，随后返回就绪。前端用第一对双目图像检测和匹配特征、准备三角化点，提交首个关键帧候选。地图线程检查位姿、标定与测量、点深度和观测支持。通过后把点转换到地图坐标系并赋正式 ID。首帧需要创建初始地图，观测达不到要求时初始化失败。下一帧的快照才能取到这些点及它们在首帧的像素观测。</p>
+  <figure class="diagram" aria-labelledby="mapping-order-caption">
+    <figcaption id="mapping-order-caption">每帧按这个顺序与地图线程交互</figcaption>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="可横向滚动的逐帧地图线程时序">
+      <table class="sequence-table">
+        <thead><tr><th scope="col">流水线发起</th><th scope="col">局部地图线程串行处理</th><th scope="col">流水线接下来做什么</th></tr></thead>
+        <tbody>
+          <tr><th scope="row"><code>BoundaryMessage</code></th><td>先服务回环位姿请求或修正提案，再检查已完成的 BA 反馈。</td><td>等待边界处理完成，再从预读队列取当前左右图。</td></tr>
+          <tr><th scope="row"><code>PrepareSnapshotMessage</code></th><td>再次检查已完成的 BA，选取参考帧、观测和三维点，解析点别名，发布只读快照。</td><td>用上一帧二维观测做 LK，再用点的三维坐标估计当前位姿。</td></tr>
+          <tr><th scope="row"><code>CommitFrameMessage</code></th><td>检查刚到的 BA 反馈，验收来源和观测，按普通帧或关键帧写入。</td><td>等待正式提交结果。</td></tr>
+          <tr><th scope="row">提交后的维护</th><td>更新跟踪缓存和需要的点维护，服务 BA 调度。已提交的关键帧可进入回环队列。</td><td>收到 <code>CommitResult</code>，发布在线位姿并继续下一帧。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>已完成的回环先于本次边界的 BA 反馈处理。若回环已推进几何代次，随后拿到的旧 BA 反馈可能失效。</p>
+  </figure>
+  <h3>普通帧和关键帧提交后的分工</h3>
+  <ol>
+    <li>普通帧保存位姿、已有点观测及相对锚关键帧的位姿。关键帧还会保存验证过的新点，更新关键帧顺序和观测索引。普通帧也能补充观测，并在默认调度路径上推进前一关键帧留待处理的 BA 请求。</li>
+    <li>地图线程更新跟踪缓存。对关键帧可同步已有点别名，并缓存 ORB 重定位数据。可选的跨关键帧补点或关联、重三角化、冗余关键帧评估和归档各按配置执行。例如启用了点维护时，地图线程先尝试应用已完成的 BA 反馈，再让维护改动地图几何。</li>
+    <li>默认调度下，关键帧请求局部 BA，随后送入在线回环队列。地图线程从当前已生效的地图生成在线位姿、返回回包。BA 和回环后台任务可以继续计算。</li>
+  </ol>
+  <p>输入结束后，默认顺序是保存前端完成时的轨迹，排空在线回环和延后的点融合，完成待处理的局部 BA，同步点别名并保存补检前基线，再执行最终回环补检和轨迹导出。延后的 BA 可使用回环修正后的地图构建窗口。</p>
+  <p class="sources">源码 · <a href="../../include/tiger_vslam/local_mapping_types.h">关键帧候选结构</a> · <a href="../../include/tiger_vslam/local_mapping_messages.h">提交与快照回包</a> · <a href="../../src/pipeline/euroc_pipeline.cpp">逐帧发送与等待</a> · <a href="../../src/local_mapping/local_mapping_lifecycle.cpp">关键帧验收</a> · <a href="../../src/local_mapping/local_mapping_worker.cpp">地图线程收发与提交后维护</a> · <a href="../../src/local_mapping/local_ba_controller.cpp">异步和同步 BA 路径</a> · <a href="../../src/pipeline/euroc_pipeline_finish.cpp">收尾顺序</a></p>
+</section>
+<section id="snapshot">
+  <h2>跟踪快照如何选帧、点和观测？</h2>
+  <p>以流水线正在处理第 <code>101</code> 帧为例。图像可以提前预读，当前帧的 LK 光流在地图快照回包之后开始。流水线先取当前左右图，请求地图线程提供本次跟踪需要的数据。上一帧的图像由流水线保留，快照则提供上一帧已提交的二维观测和对应的地图点。</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="地图快照的数据与用途">
+    <table>
+      <caption>从本帧跟踪需求到只读快照</caption>
+      <thead><tr><th scope="col">选取顺序</th><th scope="col">内容</th><th scope="col">前端用途</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">最近已提交的两帧</th><td>第 <code>100</code> 与第 <code>99</code> 帧的位姿及保留观测。</td><td>第 <code>100</code> 帧左图像素是 LK 的起点，两帧位姿可用来预测本帧运动。</td></tr>
+        <tr><th scope="row">前端明确请求的数据</th><td>锚点、重定位和局部地图跟踪所需的历史帧及指定点。</td><td>查找参考位姿、三维点和关联 ID，支持细化及恢复。</td></tr>
+        <tr><th scope="row">剩余预算</th><td>补入近期关键帧和可保留的观测。</td><td>给需要历史视角的跟踪步骤提供局部地图。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>默认预算是最多 <code>64</code> 帧、整份快照 <code>6,000</code> 个点条目、每帧 <code>2,000</code> 条观测。观测按左图 <code>4 × 4</code> 网格轮流取样。某条观测关联的点放不进快照时，该观测一起省略。满足预算的观测可以通过点 ID 读取三维坐标，已融合的旧 ID 解析到代表点。裁剪只影响这份快照，正式地图仍保留相应数据。</p>
+  <p>快照还携带地图版本和裁剪统计，回包同时附最近关键帧和后端负载。前端在本帧跟踪过程中使用同一份只读快照。地图线程之后应用的更新会在下一次请求中体现。</p>
+  <p class="sources">源码 · <a href="../../src/frontend/frame_tracker.cpp">快照需求与光流起点</a> · <a href="../../src/local_mapping/local_map_selector.cpp">选取顺序、网格与点别名</a> · <a href="../../include/tiger_vslam/tracking_budget.h">默认跟踪预算</a> · <a href="../../include/tiger_vslam/local_map_snapshot.h">只读快照结构</a> · <a href="../../include/tiger_vslam/local_mapping_messages.h">快照回包</a></p>
+</section>
+<section id="landmarks">
+  <h2>地图点的生命周期发生在哪一步？</h2>
+  <p>生命周期随地图写入和查询推进。关键帧提交时创建并绑定 ID。普通帧和关键帧提交时追加观测。BA 验收写回时移除外点观测。回环融合时处理同一物理点的重复 ID。查询点状态时，地图线程从当前观测索引统计支持量和最后观察时间，状态可以随观测增删重新计算。</p>
+  <figure class="diagram" aria-labelledby="landmark-state-caption">
+    <figcaption id="landmark-state-caption">点 A 的状态随关键帧观测支持变化</figcaption>
+    <div class="projection-path">
+      <div class="diagram-node"><strong><code>candidate</code> 候选</strong><code>K1</code> 建立点 A，只有一个关键帧支持。</div>
+      <div class="diagram-arrow"><span aria-hidden="true">→</span><code>K2</code> 也提交有效观测</div>
+      <div class="diagram-node result"><strong><code>confirmed</code> 已确认</strong>现在至少有两个关键帧支持 A。</div>
+    </div>
+    <div class="projection-path">
+      <div class="diagram-node"><strong><code>confirmed</code> 已确认</strong><code>K1</code>、<code>K2</code> 都观测到 A。</div>
+      <div class="diagram-arrow"><span aria-hidden="true">→</span>BA 移除 <code>K2</code> 的外点观测</div>
+      <div class="diagram-node"><strong>重新按当前支持判定</strong>仍在近期窗口时可回到候选。</div>
+    </div>
+    <div class="projection-path">
+      <div class="diagram-node"><strong>支持不足两个关键帧</strong>点仍在正式地图中。</div>
+      <div class="diagram-arrow"><span aria-hidden="true">→</span>创建和最后观测均早于窗口</div>
+      <div class="diagram-node anchor"><strong><code>dormant</code> 休眠</strong>仍可保留 ID 和已有观测。</div>
+    </div>
+  </figure>
+  <p>普通帧的观测会更新最后观测时间，确认门限单独统计关键帧个数。休眠是一种支持状态。快照裁剪只限制前端拿到的点，超出快照预算的正式地图点仍留在地图。<code>retired</code>（退役）是后端显式标记的状态，支持孤立点退役的路径可在已知来源的点失去最后一个观察帧时标记。默认开启在线回环的双目建图路径关闭这项自动退役。回环融合用别名表示重复 ID 的归并，与孤立点退役是不同操作。</p>
+  <p class="sources">源码 · <a href="../../src/local_mapping/landmark_manager.cpp">初始点记录和状态分类</a> · <a href="../../src/local_mapping/local_mapping_observations.cpp">观测索引、支持量与孤立点退役</a> · <a href="../../src/local_mapping/local_mapping_backend.cpp">默认退役配置</a> · <a href="../../src/local_mapping/local_map_selector.cpp">快照点选择</a> · <a href="../../src/local_mapping/local_mapping_feedback.cpp">BA 写回与观测更新</a></p>
+</section>
+<section id="loop-fusion">
+  <h2>地图线程怎样确认两个 ID 是同一个物理点？</h2>
+  <p>在线回环线程先产生点对应的证据，局部地图线程负责在当前地图上复核、融合并提交。例子里，第一次经过一扇门时，门角建成点 <code>45</code>。重访时，同一物理位置可能再次建成点 <code>810</code>。</p>
+  <figure class="diagram" aria-labelledby="fusion-decision-caption">
+    <figcaption id="fusion-decision-caption">从回环内点到 ID 别名的判定</figcaption>
+    <div class="projection-path">
+      <div class="diagram-node"><strong>历史关键帧</strong>历史 ORB 特征关联地图点 <code>45</code>。</div>
+      <div class="diagram-arrow"><span aria-hidden="true">↔</span>四视图几何验证</div>
+      <div class="diagram-node"><strong>当前关键帧</strong>当前 ORB 特征关联地图点 <code>810</code>。</div>
+    </div>
+    <ol class="flow" aria-label="地图线程的融合验收">
+      <li><span>解析两侧当前 ID</span></li>
+      <li><span>确认仍有端点观测</span></li>
+      <li><span>检查像素与共同观察帧</span></li>
+      <li><span>通过后建立 <code>810 → 45</code></span></li>
+    </ol>
+    <p>若另一帧同时将 <code>45</code> 和 <code>810</code> 记录为独立观测，这对 ID 会因观察帧冲突而保留各自身份。</p>
+  </figure>
+  <ol>
+    <li><strong>给回环特征关联地图点。</strong> 在每个回环端点帧内，以 <code>2 px</code> 为关联半径，将 ORB 特征与已有观测按像素距离做一对一关联。经过跨帧匹配、双向 PnP 和四视图检查后，最终内点携带两侧特征和各自已知的地图点 ID。两侧都有 ID 的记录才可作为点对融合证据。</li>
+    <li><strong>在当前地图验证点对。</strong> 先将原始 ID 解析到当前代表点，已经指向同一代表的对应直接跳过。检查两帧中各自仍有可定位的观察，当前帧的配对观测有右图。原始相机模型或使用归档观测的路径还会用当前位姿，将两点分别投影到对方帧并应用重投影内点检查。融合阶段还检查目标帧已有观测的左图距离和右图横坐标差，二者须符合 <code>1.5 px</code> 容差。</li>
+    <li><strong>检查观察帧冲突并提交。</strong> 比较两个代表点的观察帧集合。同一个非目标帧如果同时记录了两个独立观测，就拒绝这对合并。通过时以较小的代表 ID 保留两侧观测，旧 ID 解析到代表 ID。地图线程通过地图写入接口提交观测和别名变化。</li>
+  </ol>
+  <p>在线融合依据通过几何验收的匹配及地图观测一致性。单靠两个坐标在世界中很接近，无法进入这条候选路径。默认实时优先时，地图线程可以在帧边界先应用位姿修正，再把融合排到在线回环队列排空阶段。在支持即时融合的配置中，两项可在应用回环时一起处理。</p>
+  <p class="sources">源码 · <a href="../../src/loop/loop_features.cpp">回环特征与地图点关联</a> · <a href="../../src/loop/stereo_loop_geometry.cpp">几何内点携带 ID</a> · <a href="../../src/loop/loop_fusion_matches.cpp">观测复核与交叉投影</a> · <a href="../../src/loop/indexed_fusion.cpp">检查像素与观察帧冲突</a> · <a href="../../src/loop/alias_sparse.cpp">代表 ID 选择</a> · <a href="../../src/loop/async_loop_correction.cpp">地图事务写回</a> · <a href="../../src/loop/async_loop_session.cpp">融合的执行时机</a></p>
+</section>
+<section id="questions">
+  <h2>问题与解答</h2>
+  <dl class="qa">
+    <dt>协调前端、局部 BA 和回环的是哪个线程？</dt>
+    <dd>局部地图线程独占地图的正式写入，负责验收帧、准备快照、调度任务并应用后台反馈。<a href="#handoff">地图线程执行顺序</a></dd>
+    <dt>“关键帧候选”是什么？提交结果具体返回什么？</dt>
+    <dd>候选是整份关键帧提议，包含位姿、有效跟踪观测、待验收的双目新点和来源快照版本。提交回包给出最终帧类型、回退状态、正式观测与位姿、地图版本及在线位姿。<a href="#handoff">首帧与提交回包</a></dd>
+    <dt>前端先跟踪还是先请求快照？快照里有哪些信息，预算是什么？</dt>
+    <dd>先取本帧左右图，再等快照返回才开始跟踪。快照提供上一帧的二维观测、已关联的三维点、历史参考帧位姿和地图版本。预算限制这一份快照所携带的数据量。<a href="#snapshot">快照数据与默认上限</a></dd>
+    <dt>收到提交回包前要等局部 BA 算完吗？</dt>
+    <dd>默认稀疏建图可以先返回当前帧的提交结果。后台 BA 通过验收后另行写回。启用同步稠密局部 BA 时，地图线程会在提交路径中等该次优化结束。<a href="#mapping-order-caption">逐帧时序</a></dd>
+    <dt>局部地图线程在哪一步管理点的生命周期？</dt>
+    <dd>关键帧写入时建点，后续帧写入时补观测，局部 BA 写回时可剔除观测，回环融合时归并重复 ID。候选、已确认和休眠依据当前观测支持判定。<a href="#landmarks">生命周期与状态图</a></dd>
+    <dt>休眠点或这次没选进快照的点会被删除吗？</dt>
+    <dd>休眠是支持状态，快照裁剪限制的是本帧数据量，点仍可留在地图。默认在线回环建图关闭失去最后观察帧后的自动退役。<a href="#landmarks">休眠与正式退役</a></dd>
+    <dt>回环点融合由谁执行，怎样确认两个 ID 属于同一点？</dt>
+    <dd>回环线程先提供通过几何验证的候选 ID 对，局部地图线程检查端点观测、像素兼容性和共同观察帧冲突，再写入别名。实时优先模式可先应用位姿修正、收尾时再融合。<a href="#loop-fusion">融合验收与别名示意</a></dd>
+  </dl>
+</section>
+</main>
+</body>
+</html>

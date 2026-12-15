@@ -12,11 +12,35 @@
 
 #include "tiger_vslam/inertial_batch.h"
 #include "tiger_vslam/inertial_residuals.h"
+#include "tiger_vslam/vislam_calibration.h"
+#include "tiger_vslam/vislam_observability.h"
 
 namespace keyframe {
 namespace {
 using Bias = inertial::Bias;
 using State = inertial::State;
+// With fixed gravity the gauge is translation and yaw. Only release tilt
+// directions distinguishable from a constant accelerometer bias.
+struct NavigationAnchor {
+  State initial;
+  Eigen::Matrix2d weak_tilt;
+  template <class T>
+  bool operator()(const T* state, T* residual) const {
+    T inverse[3], q0[4], q[4], error[4], world[3];
+    for (int i = 0; i < 3; ++i) inverse[i] = T(-initial.pose[i]);
+    ceres::AngleAxisToQuaternion(inverse, q0);
+    ceres::AngleAxisToQuaternion(state, q);
+    ceres::QuaternionProduct(q, q0, error);
+    ceres::QuaternionToAngleAxis(error, world);
+    residual[0] = T(1e4) * world[2];
+    for (int k = 0; k < 2; ++k)
+      residual[7 + k] = T(1e4) * (T(weak_tilt(k, 0)) * world[0] +
+                                  T(weak_tilt(k, 1)) * world[1]);
+    for (int i = 9; i < 15; ++i)
+      residual[i - 8] = (state[i] - T(initial.pose[i])) / T(i < 12 ? .02 : .5);
+    return true;
+  }
+};
 class Checkpoint : public ceres::IterationCallback {
  public:
   Checkpoint(const std::function<void()>& callback,
@@ -55,20 +79,39 @@ inertial::Solution SolveInertialBatch(
     const std::filesystem::path& output, std::vector<StereoFrame>& frames,
     std::vector<Landmark>& points, const StereoConfig& config,
     const std::vector<StationaryWindow>& stationary,
-    const std::function<void()>& checkpoint) {
+    const std::function<void()>& checkpoint,
+    const inertial::Calibration* calibrated) {
   if (frames.size() < 3)
     throw std::runtime_error("Inertial optimization needs three frames");
+  if (calibrated && (!config.online_vislam || config.constant_inertial_bias ||
+                     config.image_mode != StereoImageMode::kRectified))
+    throw std::invalid_argument("Invalid calibrated IMU batch configuration");
   const int iterations = config.global_iterations;
   const double visual_sigma = config.visual_sigma;
   const bool constant_bias = config.constant_inertial_bias;
   const double gravity_sigma = config.gravity_sigma;
   ImuData imu(dataset);
-  const Matrix3 body_from_rectified =
+  const double scale = calibrated ? calibrated->scale : 1.;
+  const int64_t offset = calibrated ? calibrated->offset_ns : 0;
+  const auto integrate =
+      calibrated && config.online_vislam == PreintegrationMethod::kTangent
+          ? TangentPreintegrate
+          : Preintegrate;
+  // Metric point parameters, IMU lever arm and gravity are all in metres.
+  // Scale the stereo baseline with the visual map to preserve pixel geometry.
+  Camera camera = reader.camera();
+  camera.baseline *= scale;
+  Matrix3 body_from_rectified =
       reader.body_from_camera().topLeftCorner<3, 3>() *
       reader.rectification().transpose();
+  Vector3 camera_in_body = reader.body_from_camera().topRightCorner<3, 1>();
+  if (calibrated) {
+    body_from_rectified = calibrated->body_from_camera.rotation;
+    camera_in_body = calibrated->body_from_camera.translation;
+  }
   const Matrix3 rectified_from_body = body_from_rectified.transpose();
-  const Vector3 camera_in_body =
-      reader.body_from_camera().topRightCorner<3, 1>();
+  Matrix3 body_from_physical = reader.body_from_camera().topLeftCorner<3, 3>();
+  if (calibrated) body_from_physical = body_from_rectified * reader.rectification();
   std::vector<State> states(frames.size());
   std::vector<std::vector<ImuSample>> intervals;
   intervals.reserve(frames.size() - 1);
@@ -79,18 +122,34 @@ inertial::Solution SolveInertialBatch(
     const Eigen::AngleAxisd axis(rotation);
     const Vector3 vector = axis.axis() * axis.angle();
     const Vector3 position =
-        frames[i].pose.Center() - rotation * camera_in_body;
+        scale * frames[i].pose.Center() - rotation * camera_in_body;
     for (int k = 0; k < 3; ++k) {
       state.pose[k] = vector[k];
       state.pose[k + 3] = position[k];
     }
     if (i) {
-      intervals.push_back(
-          imu.Between(frames[i - 1].timestamp, frames[i].timestamp));
+      intervals.push_back(imu.Between(frames[i - 1].timestamp + offset,
+                                      frames[i].timestamp + offset));
     }
   }
-  Vector3 gravity = inertial::InitializeNavigation(states, frames, intervals,
-                                                   imu, config, stationary);
+  Vector3 gravity;
+  if (calibrated) {
+    gravity = inertial::VislamWindow::Gravity();
+    for (auto& state : states) state.BiasValues() = calibrated->bias;
+    for (size_t i = 0; i < intervals.size(); ++i) {
+      const auto d = integrate(intervals[i], imu.noise(), calibrated->bias);
+      states[i].Velocity() =
+          (states[i + 1].Position() - states[i].Position() -
+           .5 * gravity * d.dt * d.dt - states[i].Rotation() * d.position) /
+          d.dt;
+    }
+    states.back().Velocity() = states[states.size() - 2].Velocity();
+  } else {
+    gravity = inertial::InitializeNavigation(states, frames, intervals, imu,
+                                             config, stationary);
+  }
+  NavigationAnchor anchor{states.front(), Eigen::Matrix2d::Zero()};
+  if (calibrated) anchor.weak_tilt = inertial::WeakTiltProjector(states);
   Bias shared_bias = states.front().BiasValues();
   // Solver point parameters contain only residual-participating IDs. Stage
   // them once and compare at writeback; do not copy the archival point vector.
@@ -104,7 +163,7 @@ inertial::Solution SolveInertialBatch(
             point_slots.emplace(feature.point, positions.size());
         if (!inserted.second) continue;
         point_ids.push_back(feature.point);
-        positions.push_back(points.at(feature.point).position);
+        positions.push_back(scale * points.at(feature.point).position);
       }
   bool geometry_changed = false, points_changed = false;
   // Reintegrate at the updated biases between outer rounds; first-order bias
@@ -125,14 +184,14 @@ inertial::Solution SolveInertialBatch(
                       new ceres::AutoDiffCostFunction<NavigationReprojection, 3,
                                                       9, 3>(
                           new NavigationReprojection{
-                              {reader.camera(), rectified_from_body,
-                               camera_in_body, feature, visual_sigma}}))
+                              {camera, rectified_from_body, camera_in_body,
+                               feature, visual_sigma}}))
                 : static_cast<ceres::CostFunction*>(
                       new ceres::AutoDiffCostFunction<NavigationReprojection, 3,
                                                       15, 3>(
                           new NavigationReprojection{
-                              {reader.camera(), rectified_from_body,
-                               camera_in_body, feature, visual_sigma}}));
+                              {camera, rectified_from_body, camera_in_body,
+                               feature, visual_sigma}}));
         problem.AddResidualBlock(visual, new ceres::HuberLoss(2),
                                  state.pose.data(), point);
         ordering->AddElementToGroup(point, 0);
@@ -140,7 +199,7 @@ inertial::Solution SolveInertialBatch(
       if (!i) continue;
       auto& previous = states[i - 1];
       const auto integration =
-          Preintegrate(intervals[i - 1], imu.noise(), previous.BiasValues());
+          integrate(intervals[i - 1], imu.noise(), previous.BiasValues());
       if (constant_bias) {
         problem.AddResidualBlock(
             new ceres::AutoDiffCostFunction<SharedBiasResidual, 15, 9, 9, 6, 3>(
@@ -150,7 +209,8 @@ inertial::Solution SolveInertialBatch(
       } else
         problem.AddResidualBlock(
             new ceres::AutoDiffCostFunction<NavigationResidual, 15, 15, 15, 3>(
-                new NavigationResidual{{integration, imu.noise()}}),
+                new NavigationResidual{
+                    {integration, imu.noise(), calibrated != nullptr}}),
             nullptr, previous.pose.data(), state.pose.data(), gravity.data());
     }
     for (const auto& window : stationary) {
@@ -189,28 +249,39 @@ inertial::Solution SolveInertialBatch(
                                states[a].pose.data(), states[b].pose.data());
     }
     ordering->AddElementToGroup(gravity.data(), 1);
-    problem.SetParameterization(
-        states.front().pose.data(),
-        new ceres::SubsetParameterization(constant_bias ? 9 : 15,
-                                          {0, 1, 2, 3, 4, 5}));
-    if (gravity_sigma == 0)
+    if (calibrated) {
+      problem.SetParameterBlockConstant(gravity.data());
       problem.SetParameterization(
-          gravity.data(), new ceres::HomogeneousVectorParameterization(3));
-    else
+          states.front().pose.data(),
+          new ceres::SubsetParameterization(15, {3, 4, 5}));
       problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<GravityNorm, 1, 3>(
-              new GravityNorm{gravity_sigma}),
-          nullptr, gravity.data());
-    if (constant_bias) {
-      ordering->AddElementToGroup(shared_bias.data(), 1);
-      problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<BiasPrior, 6, 6>(new BiasPrior),
-          nullptr, shared_bias.data());
-    } else
-      problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<NavigationBiasPrior, 6, 15>(
-              new NavigationBiasPrior),
+          new ceres::AutoDiffCostFunction<NavigationAnchor, 9, 15>(
+              new NavigationAnchor(anchor)),
           nullptr, states.front().pose.data());
+    } else {
+      problem.SetParameterization(
+          states.front().pose.data(),
+          new ceres::SubsetParameterization(constant_bias ? 9 : 15,
+                                            {0, 1, 2, 3, 4, 5}));
+      if (gravity_sigma == 0)
+        problem.SetParameterization(
+            gravity.data(), new ceres::HomogeneousVectorParameterization(3));
+      else
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<GravityNorm, 1, 3>(
+                new GravityNorm{gravity_sigma}),
+            nullptr, gravity.data());
+      if (constant_bias) {
+        ordering->AddElementToGroup(shared_bias.data(), 1);
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<BiasPrior, 6, 6>(new BiasPrior),
+            nullptr, shared_bias.data());
+      } else
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<NavigationBiasPrior, 6, 15>(
+                new NavigationBiasPrior),
+            nullptr, states.front().pose.data());
+    }
     ceres::Solver::Options options;
     options.max_num_iterations = iterations;
     options.linear_solver_type =
@@ -251,9 +322,7 @@ inertial::Solution SolveInertialBatch(
           for (size_t i = 0; i < states.size(); ++i) {
             const Vector3 position =
                 states[i].Position() + states[i].Rotation() * camera_in_body;
-            const Eigen::Quaterniond q(
-                states[i].Rotation() *
-                reader.body_from_camera().topLeftCorner<3, 3>());
+            const Eigen::Quaterniond q(states[i].Rotation() * body_from_physical);
             progress << frames[i].timestamp << "," << position.x() << ","
                      << position.y() << "," << position.z() << "," << q.x()
                      << "," << q.y() << "," << q.z() << "," << q.w() << ",1\n";
@@ -274,8 +343,9 @@ inertial::Solution SolveInertialBatch(
       throw std::runtime_error("Stereo inertial optimization failed");
     for (size_t slot = 0; slot < positions.size(); ++slot) {
       auto& position = points[point_ids[slot]].position;
-      points_changed |= position != positions[slot];
-      position = positions[slot];
+      const Vector3 map_point = positions[slot] / scale;
+      points_changed |= position != map_point;
+      position = map_point;
     }
     for (size_t i = 0; i < frames.size(); ++i) {
       if (constant_bias) states[i].BiasValues() = shared_bias;
@@ -283,7 +353,7 @@ inertial::Solution SolveInertialBatch(
       const Vector3 center =
           states[i].Position() + states[i].Rotation() * camera_in_body;
       const CameraPose pose{rotation.transpose(),
-                            -rotation.transpose() * center};
+                            -rotation.transpose() * center / scale};
       geometry_changed |= frames[i].pose.rotation != pose.rotation ||
                           frames[i].pose.translation != pose.translation;
       frames[i].pose = pose;

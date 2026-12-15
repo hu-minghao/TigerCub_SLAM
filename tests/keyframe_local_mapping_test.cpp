@@ -163,6 +163,23 @@ void AdmissionAndAtomicPromotion() {
           backend.CurrentToken().revision == 2 &&
           backend.CurrentToken().geometry_generation == 0,
       "ordinary append must retain contiguous chronology and anchor relation");
+  const auto token = backend.CurrentToken();
+  const auto original = backend.Read().points[0].position;
+  CameraPose anchor, current;
+  anchor.translation = Vector3(.5, 0, 0);
+  current.translation = Vector3(1.25, 0, 0);
+  const std::vector<std::pair<int, CameraPose>> poses{{0, anchor}, {1, current}};
+  const Vector3 adjusted = original + Vector3(.5, 0, 0);
+  Check(!backend.CommitVislamGeometry(token, poses, {{0, adjusted}, {30, adjusted}}) &&
+            backend.Read().points[0].position == original &&
+            backend.Read().frames[1].pose.translation == ordinary.pose.translation,
+        "Invalid VISLAM write partially changed map geometry");
+  Check(backend.CommitVislamGeometry(token, poses, {{0, adjusted}}) &&
+            backend.Read().points[0].position == adjusted &&
+            backend.Read().frames[1].from_anchor.translation == Vector3(.75, 0, 0) &&
+            backend.CurrentToken().geometry_generation == 1 &&
+            !backend.CommitVislamGeometry(token, poses, {}),
+        "VISLAM geometry write must update relative poses and invalidate old tokens");
 }
 // Partial seeds and too-small initialization must leave both formal vectors
 // empty.

@@ -1,0 +1,3 @@
+# Online stereo + IMU. The EuRoC adapter reads imu0/data.csv and sensor.yaml.
+use_imu: true
+preintegration: tangent  # tangent or midpoint

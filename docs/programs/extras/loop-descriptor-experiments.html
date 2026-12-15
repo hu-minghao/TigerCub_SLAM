@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TigerCub VSLAM 描述子与回环匹配实验</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.55; }
+    body { margin: 0 auto; max-width: 66rem; padding: 2rem 1rem 4rem; }
+    h1 { line-height: 1.2; }
+    section { margin-top: 2rem; }
+    nav ul { display: flex; flex-wrap: wrap; gap: .35rem 1.5rem; padding-left: 1.2rem; }
+    .table-scroll { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { padding: .55rem .75rem; border-bottom: 1px solid GrayText; text-align: left; }
+    td:not(:first-child), thead th:not(:first-child) { white-space: nowrap; }
+    caption { text-align: left; font-weight: 600; margin-bottom: .4rem; }
+    code { overflow-wrap: anywhere; }
+    figure { padding: .8rem 1rem; margin: 1rem 0; border: 1px solid GrayText; border-radius: .35rem; }
+    figcaption { margin-bottom: .6rem; font-weight: 600; }
+    .bar-row { display: grid; grid-template-columns: minmax(7.5rem, 12rem) 1fr 4.5rem; gap: .5rem; align-items: center; margin: .3rem 0; }
+    progress { width: 100%; accent-color: #4777bd; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>TigerCub VSLAM 描述子与回环匹配实验</h1>
+    <p><strong>决定：重定位和回环继续使用原来的 ORB 描述子与汉明距离匹配。</strong> ALIKED 和 LightGlue 在独立构建中完成测试。源码基线为 <code>c57858e</code>。</p>
+    <nav aria-label="目录">
+      <ul>
+        <li><a href="#setup">实验设置</a></li>
+        <li><a href="#trajectory">双目轨迹</a></li>
+        <li><a href="#relocalization">重定位与长期地图</a></li>
+        <li><a href="#pairs">回环帧对</a></li>
+        <li><a href="#legacy">旧版单目</a></li>
+        <li><a href="#decision">结果与原始记录</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <section id="setup">
+    <h2>实验设置</h2>
+    <p>主实验使用真实 EuRoC MH_01_easy 的前 1100 帧，三组均输出 1100 帧有效位姿，1078 帧有对应真值。绝对轨迹误差（ATE）采用 SE(3) 对齐，平移相对位姿误差（RPE）使用 1 秒间隔。各配置在本机各运行一次。</p>
+    <ol>
+      <li><strong>ORB 基线。</strong> 原分辨率提取 ORB，按原实现进行汉明匹配。回环候选检索使用同语料重新训练的 ORB FBoW 词袋。</li>
+      <li><strong>ALIKED + 双向 L2。</strong> 用 ALIKED-N16 替换在线回环与最终补检的特征提取和匹配，同时覆盖双目重定位、长期地图和旧版单目的描述子路径。主配置使用 384 像素长边、L2 绝对距离上限 0.75 和最近邻比值 0.75。ALIKED 坐标映射回原图后再做双目几何。两套 FBoW 词袋都用 MH_04_difficult 的同一批 100 张左图，各取 28,336 个描述子训练。</li>
+      <li><strong>ALIKED + LightGlue。</strong> 沿用第二组的特征、词袋和重定位方式，只替换回环候选验证中的跨帧匹配，覆盖在线候选、用于一致性检查的邻近帧对和最终补检。使用 ALIKED 专用预训练权重，默认匹配置信度门限 0.1。</li>
+    </ol>
+    <p>三组沿用原有的双目观测、PnP、重投影检查和姿态图验收。ALIKED 与 LightGlue 通过独立的 PyTorch CPU 推理进程运行，各进程使用 2 个线程。端到端计时包含通信和最终回环补检。</p>
+  </section>
+
+  <section id="trajectory">
+    <h2>双目轨迹与在线回环</h2>
+    <div class="table-scroll">
+      <table id="trajectory-metrics">
+        <caption>EuRoC MH_01_easy 前 1100 帧</caption>
+        <thead><tr><th scope="col">指标</th><th scope="col">ORB</th><th scope="col">ALIKED + L2</th><th scope="col">ALIKED + LightGlue</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">最终 ATE RMSE</th><td>0.439 cm</td><td>0.427 cm</td><td>0.650 cm</td></tr>
+          <tr><th scope="row">在线结束时 ATE RMSE</th><td>0.424 cm</td><td>0.441 cm</td><td>0.638 cm</td></tr>
+          <tr><th scope="row">1 秒平移 RPE RMSE</th><td>0.574 cm</td><td>0.571 cm</td><td>0.583 cm</td></tr>
+          <tr><th scope="row">完整运行耗时</th><td>68.2 s</td><td>215.1 s</td><td>254.5 s</td></tr>
+          <tr><th scope="row">前端跑完时间</th><td>30.2 s</td><td>100.1 s</td><td>104.1 s</td></tr>
+          <tr><th scope="row">在线回环检索次数</th><td>185</td><td>250</td><td>190</td></tr>
+          <tr><th scope="row">因队列预算跳过检索</th><td>70</td><td>4</td><td>65</td></tr>
+          <tr><th scope="row">在线回环写回次数</th><td>1</td><td>2</td><td>3</td></tr>
+          <tr><th scope="row">最终补检新增回环</th><td>1</td><td>1</td><td>1</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <figure>
+      <figcaption>完整运行耗时（秒）</figcaption>
+      <div class="bar-row"><span>ORB</span><progress aria-label="ORB 耗时 68.2 秒" value="68.2" max="260"></progress><span>68.2 s</span></div>
+      <div class="bar-row"><span>ALIKED + L2</span><progress aria-label="ALIKED 加 L2 耗时 215.1 秒" value="215.1" max="260"></progress><span>215.1 s</span></div>
+      <div class="bar-row"><span>ALIKED + LightGlue</span><progress aria-label="ALIKED 加 LightGlue 耗时 254.5 秒" value="254.5" max="260"></progress><span>254.5 s</span></div>
+    </figure>
+    <p>ALIKED + L2 的最终误差与 ORB 接近，CPU 完整耗时约为 ORB 的 3.15 倍。LightGlue 比同配置的 L2 多写回一次在线回环，最终 ATE 从 0.427 cm 升到 0.650 cm，完整耗时增加约 18%。在线回环是异步的，各组实际检索次数不同，写回次数同时受到匹配和调度的影响。</p>
+  </section>
+
+  <section id="relocalization">
+    <h2>重定位与长期地图</h2>
+    <p>在前 240 帧中的帧号 40、45、…、235 额外调用重定位，通过双目重匹配和位姿验证才计入成功。测试结果没有写入正常轨迹。长期地图试验用前 240 帧建图，导出后重新加载，再定位同一序列的前 50 帧。</p>
+    <div class="table-scroll">
+      <table id="relocalization-metrics">
+        <thead><tr><th scope="col">历史描述子生成方式</th><th scope="col">受控重定位</th><th scope="col">恢复含验证中位耗时</th><th scope="col">长期地图定位</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">ORB 固定尺度与灰度质心方向</th><td>15 / 40</td><td>47.2 ms</td><td>38 / 50</td></tr>
+          <tr><th scope="row">ALIKED 在原观测像素提取</th><td>0 / 40</td><td>270.8 ms</td><td>0 / 50</td></tr>
+          <tr><th scope="row">ALIKED 自行检测，再在 4 px 内关联地图点</th><td>0 / 40</td><td>167.8 ms</td><td>2 / 50</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>两种 ALIKED 缓存方式在本次受控重定位中均未通过。结果对应 384 像素输入和本次 L2 门限。LightGlue 试验仅覆盖回环匹配，因此没有用它重新测量重定位。</p>
+  </section>
+
+  <section id="pairs">
+    <h2>同一批回环帧对复测</h2>
+    <p>两种 ALIKED 匹配器共用同一批关键点、描述子及双目观测。样本包括过去已写回的 3 对候选，以及过去因双向双目内点不足而被拒绝的 16 对候选。这一步直接运行双目几何验证。16 对困难候选没有人工标注真值。</p>
+    <div class="table-scroll">
+      <table id="paired-metrics">
+        <thead><tr><th scope="col">指标（384 像素长边）</th><th scope="col">ALIKED + L2</th><th scope="col">ALIKED + LightGlue</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">此前写回的帧对通过</th><td>3 / 3</td><td>2 / 3</td></tr>
+          <tr><th scope="row">此前拒绝的帧对通过</th><td>0 / 16</td><td>0 / 16</td></tr>
+          <tr><th scope="row">此前写回的 3 对帧的匹配数</th><td>63、100、130</td><td>167、186、217</td></tr>
+          <tr><th scope="row">此前写回的 3 对帧的几何内点</th><td>53、80、84</td><td>86、123、111</td></tr>
+          <tr><th scope="row">匹配与几何验证中位耗时（19 对）</th><td>1.44 ms</td><td>129.47 ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>帧对 2441 与 2946 的内点由 80 个增至 123 个，LightGlue 的结果仍因重投影误差中位数超过 0.8 px 被拒绝。用 752 像素原分辨率重新测试这 3 对后，仍是同一对未通过。将 LightGlue 置信度门限调到 0.3 或 0.5 后，384 像素配置都通过 1/3，752 像素配置都通过 2/3。</p>
+    <p>同一组 19 对候选使用原分辨率 ORB 时，此前写回的 3 对全部通过，其余 16 对均未通过。比较 ORB 和缩图后的 ALIKED 时，两组的检测点数量也有差异，按唯一图像统计的特征数中位数分别为 2000 和 404。</p>
+  </section>
+
+  <section id="legacy">
+    <h2>旧版单目补充实验</h2>
+    <p>从 MH_01_easy 左图每 3 帧取 1 帧，共 180 帧。ORB 和 ALIKED 的有效输出分别为 146 帧和 121 帧，描述子提取中位耗时分别为 9.6 ms 和 128.3 ms。对两组共同有效且有真值的 89 帧进行 Sim(3) 对齐，ATE 分别为 15.84 cm 和 13.68 cm。这一绝对误差使用了尺度拟合，覆盖率按全部 180 帧计算。</p>
+  </section>
+
+  <section id="decision">
+    <h2>结果与原始记录</h2>
+    <p>按当前实验设置，ORB 的重定位通过数更高，端到端耗时更低。ALIKED + LightGlue 可以通过现有回环验收并写回，也能增加部分帧对的几何内点。本轮中，它没有带来轨迹精度收益，并提高了回环线程负载。继续使用原来的 ORB 方案无需修改或回退正式实现。</p>
+    <ul>
+      <li><a href="../../../results/aliked-ab.5G2Ph0/report.md">ALIKED 对照完整报告</a> · <a href="../../../results/aliked-ab.5G2Ph0/summary.json">ALIKED 原始统计</a> · <a href="../../../results/aliked-ab.5G2Ph0/aliked-1100/global_loop_events.csv">ALIKED 回环事件</a></li>
+      <li><a href="../../../results/lightglue-loop.CJnEfw/report.md">LightGlue 对照完整报告</a> · <a href="../../../results/lightglue-loop.CJnEfw/summary.json">LightGlue 原始统计</a> · <a href="../../../results/lightglue-loop.CJnEfw/replay-384.csv">逐帧对结果</a> · <a href="../../../results/lightglue-loop.CJnEfw/online/global_loop_events.csv">LightGlue 回环事件</a></li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

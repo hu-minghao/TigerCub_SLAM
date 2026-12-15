@@ -5,6 +5,7 @@ namespace keyframe {
 struct ImuSample {
   int64_t timestamp = 0;
   Vector3 gyro = Vector3::Zero(), acceleration = Vector3::Zero();
+  bool interpolated = false;
 };
 struct ImuNoise {
   double gyro = 0, acceleration = 0, gyro_walk = 0, acceleration_walk = 0;
@@ -34,6 +35,10 @@ Preintegration Preintegrate(const std::vector<ImuSample>& samples,
                             const ImuNoise& noise,
                             const Eigen::Matrix<double, 6, 1>& bias =
                                 Eigen::Matrix<double, 6, 1>::Zero());
+Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
+                                  const ImuNoise& noise,
+                                  const Eigen::Matrix<double, 6, 1>& bias =
+                                      Eigen::Matrix<double, 6, 1>::Zero());
 bool OptimizeStereoInertial(const EurocReader& reader,
                             const std::filesystem::path& dataset,
                             const std::filesystem::path& output,

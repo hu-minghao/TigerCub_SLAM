@@ -21,6 +21,8 @@ TigerCub SLAM 是一个基于传统多视图几何的视觉 SLAM 框架，支持
 
 本仓库面向希望学习、评估或集成视觉 SLAM 的开发者。提交反馈或改进前可查看[贡献指南](CONTRIBUTING.md)。
 
+双目建图通过 YAML 中的 `use_imu` 选择后端。`--config config/visual.yaml` 使用原有视觉优化，即使数据集包含 IMU。`--config config/vislam.yaml` 在带原始 IMU 的 EuRoC 双目输入上启用[视觉惯性联合滑窗](docs/design/online-vislam.md)和高频里程计。未传配置或惯性参数时默认纯视觉。随附短序列仅含图像和参考轨迹。
+
 ## 快速开始
 
 观看 [TigerCub SLAM 项目解说视频（哔哩哔哩）](https://www.bilibili.com/video/BV1MXkYzNEXS/?vd_source=2fef83441356049d855bb45b76cbf3a4)。

@@ -1,0 +1,237 @@
+#include "tiger_vslam/vislam_calibration.h"
+
+#include <Eigen/QR>
+#include <Eigen/SVD>
+#include <algorithm>
+
+namespace keyframe::inertial {
+namespace {
+Vector3 LogRotation(const Matrix3& r) {
+  const Eigen::AngleAxisd a(r);
+  return a.axis() * a.angle();
+}
+Matrix3 ExpRotation(const Vector3& v) {
+  if (v.norm() < 1e-12) return Matrix3::Identity();
+  return Eigen::AngleAxisd(v.norm(), v.normalized()).toRotationMatrix();
+}
+
+// Check sensitivity after eliminating nuisance columns, without including
+// prior rows. A stationary or single-axis startup must not invent calibration.
+bool Observable(const Eigen::MatrixXd& nuisance, const Eigen::MatrixXd& target,
+                double threshold) {
+  const Eigen::MatrixXd projected =
+      target - nuisance * nuisance.colPivHouseholderQr().solve(target);
+  return projected.jacobiSvd().singularValues().minCoeff() > threshold;
+}
+
+void FitRotation(const std::vector<StereoFrame>& poses, const ImuData& imu,
+                 const StereoConfig& config, Calibration& cal) {
+  const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
+                             ? TangentPreintegrate
+                             : Preintegrate;
+  // Disjoint two-frame spans. Skip both endpoints so the offset derivative
+  // needs no samples after the most recently observed frame.
+  const int spans = (poses.size() - 3) / 2;
+  Eigen::MatrixXd j(3 * spans, 7);
+  Eigen::VectorXd r(3 * spans);
+  const int64_t nominal = cal.offset_ns;
+  const Matrix3 initial = cal.body_from_camera.rotation;
+  for (int step = 0; step < 5; ++step) {
+    const Matrix3 bc = cal.body_from_camera.rotation;
+    for (int i = 0; i < spans; ++i) {
+      const auto& a = poses[1 + 2 * i];
+      const auto& b = poses[3 + 2 * i];
+      const auto delta = [&](int64_t offset) {
+        return integrate(
+            imu.Between(a.timestamp + offset, b.timestamp + offset),
+            imu.noise(), cal.bias);
+      };
+      const Matrix3 visual = a.pose.rotation * b.pose.rotation.transpose();
+      const auto d = delta(cal.offset_ns);
+      const auto error = [&](const Matrix3& rot, const Preintegration& m) {
+        return LogRotation(m.rotation.toRotationMatrix().transpose() * rot *
+                           visual * rot.transpose());
+      };
+      const Vector3 e = error(bc, d);
+      const double weight = std::sqrt(.003 / std::max(.003, e.norm()));
+      r.segment<3>(3 * i) = weight * e;
+      j.block<3, 3>(3 * i, 0) = -weight * d.bias_jacobian.topLeftCorner<3, 3>();
+      for (int k = 0; k < 3; ++k)
+        j.block<3, 1>(3 * i, 3 + k) =
+            weight * (error(ExpRotation(Vector3::Unit(k) * 1e-6) * bc, d) - e) /
+            1e-6;
+      j.block<3, 1>(3 * i, 6).setZero();
+      if (config.estimate_time_offset)
+        j.block<3, 1>(3 * i, 6) = weight *
+                                  (error(bc, delta(cal.offset_ns + 500000)) -
+                                   error(bc, delta(cal.offset_ns - 500000))) /
+                                  .001;
+    }
+    if (!step) {
+      cal.rotation_observable =
+          config.estimate_imu_extrinsics &&
+          Observable(j.leftCols(3), j.middleCols(3, 3), .08);
+      cal.offset_observable =
+          config.estimate_time_offset &&
+          Observable(j.leftCols(cal.rotation_observable ? 6 : 3),
+                     j.rightCols(1), .4);
+    }
+    if (!cal.rotation_observable) j.middleCols(3, 3).setZero();
+    if (!cal.offset_observable) j.col(6).setZero();
+    Eigen::MatrixXd system = Eigen::MatrixXd::Zero(r.size() + 7, 7);
+    Eigen::VectorXd rhs(r.size() + 7);
+    system.topRows(r.size()) = j;
+    rhs.head(r.size()) = -r;
+    // 1 mrad visual rotation error, 0.1 rad/s bias, 0.01 rad mounting
+    // and 3 ms delay priors relative to the supplied calibration.
+    system.bottomRows(7).diagonal() << .01, .01, .01, .1, .1, .1, 1. / 3;
+    rhs.tail(7) << -.01 * cal.bias.head<3>(),
+        -.1 * LogRotation(bc * initial.transpose()),
+        (nominal - cal.offset_ns) * 1e-9 / 3;
+    const Eigen::VectorXd dx = system.colPivHouseholderQr().solve(rhs);
+    cal.bias.head<3>() += dx.head<3>();
+    if (cal.rotation_observable)
+      cal.body_from_camera.rotation = ExpRotation(dx.segment<3>(3)) * bc;
+    if (cal.offset_observable) cal.offset_ns += std::llround(dx[6] * 1e9);
+    if (std::abs(cal.offset_ns - nominal) > 10000000) {
+      cal.offset_ns = nominal;
+      cal.offset_observable = false;
+    }
+    if (LogRotation(cal.body_from_camera.rotation * initial.transpose())
+            .norm() > .03) {
+      cal.body_from_camera.rotation = initial;
+      cal.rotation_observable = false;
+    }
+  }
+}
+
+std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
+                                       const ImuData& imu,
+                                       const StereoConfig& config,
+                                       Calibration& cal,
+                                       bool refinement = false) {
+  const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
+                             ? TangentPreintegrate
+                             : Preintegrate;
+  // Double-integrated specific force. Stack [v0, gravity, accel bias,
+  // camera lever-arm correction] directly in the visual metric frame.
+  const auto body = [&](const StereoFrame& f) {
+    return Inverse(Compose(cal.body_from_camera, f.pose));
+  };
+  const auto first = body(poses.front());
+  const int n = 3 * (poses.size() - 1);
+  Eigen::MatrixXd a = Eigen::MatrixXd::Zero(n + 7, 13);
+  Eigen::VectorXd y = Eigen::VectorXd::Zero(n + 7);
+  double time = 0;
+  Vector3 dp = Vector3::Zero(), dv = Vector3::Zero();
+  Matrix3 jp = Matrix3::Zero(), jv = Matrix3::Zero();
+  for (size_t i = 1; i < poses.size(); ++i) {
+    const auto prev = body(poses[i - 1]), next = body(poses[i]);
+    const auto d = integrate(imu.Between(poses[i - 1].timestamp + cal.offset_ns,
+                                         poses[i].timestamp + cal.offset_ns),
+                             imu.noise(), cal.bias);
+    dp += dv * d.dt + prev.rotation * d.position;
+    dv += prev.rotation * d.velocity;
+    jp += jv * d.dt + prev.rotation * d.bias_jacobian.bottomRightCorner<3, 3>();
+    jv += prev.rotation * d.bias_jacobian.block<3, 3>(3, 3);
+    time += d.dt;
+    const int k = 3 * (i - 1);
+    a.block<3, 3>(k, 0) = time * Matrix3::Identity();
+    a.block<3, 3>(k, 3) = .5 * time * time * Matrix3::Identity();
+    a.block<3, 3>(k, 6) = jp;
+    a.block<3, 3>(k, 9) = next.rotation - first.rotation;
+    // delta_s multiplies the camera centre displacement, never the
+    // physical IMU-camera lever arm.
+    a.block<3, 1>(k, 12) = poses.front().pose.Center() - poses[i].pose.Center();
+    y.segment<3>(k) = next.translation - first.translation - dp;
+  }
+  // A weak axis must not disable the other two bias directions. Project
+  // out velocity and gravity before inspecting the excitation spectrum.
+  const auto nuisance = a.topLeftCorner(n, 6);
+  const auto accel = a.block(0, 6, n, 3);
+  const Eigen::MatrixXd projected =
+      accel - nuisance * nuisance.colPivHouseholderQr().solve(accel);
+  const auto svd = projected.jacobiSvd(Eigen::ComputeFullV);
+  const int rank = (svd.singularValues().array() > .035).count();
+  if (refinement && svd.singularValues().minCoeff() < .15) return std::nullopt;
+  const Matrix3 active =
+      svd.matrixV().leftCols(rank) * svd.matrixV().leftCols(rank).transpose();
+  cal.acceleration_observable = rank > 0;
+  a.block(0, 6, n, 3) = (accel * active).eval();
+  cal.translation_observable =
+      !refinement && config.estimate_imu_extrinsics &&
+      Observable(a.topLeftCorner(n, 9), a.block(0, 9, n, 3), .15);
+  if (!cal.translation_observable) a.middleCols(9, 3).setZero();
+  cal.scale_observable = !refinement && Observable(a.topLeftCorner(n, 12),
+                                                   a.topRightCorner(n, 1), .05);
+  if (!cal.scale_observable) a.col(12).setZero();
+  // Conservative 5 mm visual-position noise, 0.2 m/s² and 1 cm priors.
+  a.bottomRows(7).rightCols(7).diagonal() << .025, .025, .025, .5, .5, .5,
+      1.;  // sigma_s = 0.005
+  Eigen::VectorXd x = a.colPivHouseholderQr().solve(y);
+  // Constrain gravity during the joint fit, before committing scale and
+  // bias. Each iteration solves for absolute parameters in a tangent plane.
+  if (rank && std::abs(x.segment<3>(3).norm() - 9.81) < 1.5) {
+    const Eigen::MatrixXd gravity_columns = a.middleCols(3, 3);
+    for (int k = 0; k < 4; ++k) {
+      const Vector3 down = x.segment<3>(3).normalized();
+      const Matrix3 horizontal = Matrix3::Identity() - down * down.transpose();
+      a.middleCols(3, 3) = gravity_columns * horizontal;
+      x = a.colPivHouseholderQr().solve(y - gravity_columns * (9.81 * down));
+      x.segment<3>(3) = (9.81 * down + horizontal * x.segment<3>(3)).eval();
+    }
+  }
+  if (refinement) {
+    if (!x.allFinite() || std::abs(x.segment<3>(3).norm() - 9.81) > .01 ||
+        x.segment<3>(6).norm() > .5)
+      return std::nullopt;
+    cal.bias.tail<3>() += x.segment<3>(6);
+    if (cal.bias.tail<3>().norm() > .8) return std::nullopt;
+    return x.segment<3>(3);
+  }
+  if (cal.acceleration_observable && x.segment<3>(6).norm() < .8)
+    cal.bias.tail<3>() = x.segment<3>(6);
+  else
+    cal.acceleration_observable = false;
+  if (cal.translation_observable && x.segment<3>(9).norm() < .03)
+    cal.body_from_camera.translation += x.segment<3>(9);
+  else
+    cal.translation_observable = false;
+  if (cal.scale_observable && std::abs(x[12]) < .02)
+    cal.scale += x[12];
+  else
+    cal.scale_observable = false;
+  return std::nullopt;
+}
+}  // namespace
+std::optional<Vector3> RefineGravity(const std::vector<StereoFrame>& poses,
+                                     const ImuData& imu,
+                                     const StereoConfig& config,
+                                     Calibration& calibration) {
+  if (poses.size() < 15 || !config.online_vislam) return std::nullopt;
+  auto fit = calibration;
+  // Integrate around the last accepted window bias. Fit only its increment.
+  const auto g = FitAcceleration(poses, imu, config, fit, true);
+  if (!g || g->normalized().z() < std::cos(.05)) return std::nullopt;
+  calibration.bias.tail<3>() = fit.bias.tail<3>();
+  calibration.acceleration_observable = true;
+  return g;
+}
+
+std::optional<Calibration> Calibrate(const std::vector<StereoFrame>& poses,
+                                     const ImuData& imu,
+                                     const StereoConfig& config,
+                                     const CameraPose& nominal) {
+  if (poses.size() < 15 || !config.online_vislam) return std::nullopt;
+  Calibration cal;
+  cal.body_from_camera = nominal;
+  cal.offset_ns = std::llround(config.camera_imu_offset_s * 1e9);
+  // Gyroscope bias and timing must be resolved before constructing any
+  // acceleration equations. FitAcceleration re-slices the corrected spans.
+  FitRotation(poses, imu, config, cal);
+  if (!cal.bias.allFinite() || cal.bias.head<3>().norm() > .3)
+    return std::nullopt;
+  FitAcceleration(poses, imu, config, cal);
+  return cal;
+}
+}  // namespace keyframe::inertial

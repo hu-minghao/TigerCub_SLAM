@@ -14,6 +14,7 @@ LocalBaController::LocalBaController(
     Camera camera, const StereoConfig& config,
     std::shared_ptr<const StereoFactorFactory> factory,
     std::filesystem::path output) {
+  if (config.online_vislam) return;
   if (config.bundle_adjustment && !config.dense_local_adjustment)
     owned_worker_ = std::make_unique<BundleWorker>(
         camera, config.ba_window, EffectiveLocalBaIterations(config), factory,
@@ -75,6 +76,7 @@ void LocalBaController::ScheduleKeyframe(LocalMappingBackend& backend,
                                          const PipelineHooks& hooks,
                                          bool keyframe, int frame,
                                          FrontendTelemetry& telemetry) {
+  if (config.online_vislam) return;
   if (scheduler_) {
     const auto serviced = telemetry.Measure(FrontendStage::kLocalBa, [&] {
       if (keyframe) scheduler_->Request(backend);

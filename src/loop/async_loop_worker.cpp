@@ -34,7 +34,8 @@ void AsyncLoopWorker::Enqueue(const AsyncLoopTask& task) {
   bool clone_images = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (input_closed_ || cancel_requested_ || failure_ || finished_)
+    if (failure_) std::rethrow_exception(failure_);
+    if (input_closed_ || cancel_requested_ || finished_)
       throw std::logic_error("Cannot enqueue into a closed async loop worker");
     clone_images =
         task.images && statistics_.cached_images < image_cache_limit_;
@@ -46,7 +47,8 @@ void AsyncLoopWorker::Enqueue(const AsyncLoopTask& task) {
   queued.enqueued_at = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (input_closed_ || cancel_requested_ || failure_ || finished_)
+    if (failure_) std::rethrow_exception(failure_);
+    if (input_closed_ || cancel_requested_ || finished_)
       throw std::logic_error("Cannot enqueue into a closed async loop worker");
     if (cloned_images && statistics_.cached_images < image_cache_limit_) {
       queued.task.images = std::move(cloned_images);

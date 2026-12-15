@@ -57,6 +57,26 @@ int main(int argc, char** argv) {
     Check(!std::filesystem::exists(output), "rejection output must not exist");
     Cli({"tiger_vslam", "--lk-orb-threshold", "257"},
         "--lk-orb-threshold must be between 0 and 256");
+    StereoConfig vi;
+    vi.estimate_imu_extrinsics = true;
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "require --vislam");
+    vi.online_vislam = PreintegrationMethod::kTangent;
+    vi.ba_window = 1;
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "two keyframes");
+    vi.ba_window = 3;
+    vi.defer_local_ba = true;
+    Check(!ValidateStereoPipelineConfig(vi).defer_local_ba,
+          "VISLAM must not submit a second visual local solve");
+    vi.monocular = true;
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "live stereo");
+    vi.monocular = false;
+    vi.inertial_adjustment = true;
+    vi.inertial_stride = 2;
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "stride 1");
+    vi.inertial_stride = 1;
+    vi.inertial_adjustment = false;
+    vi.camera_imu_offset_s = std::numeric_limits<double>::quiet_NaN();
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "IMU time offset");
     if (LoopVocabulary::Available() &&
         std::filesystem::is_regular_file(kDefaultMapVocabularyPath)) {
       StereoConfig mono;

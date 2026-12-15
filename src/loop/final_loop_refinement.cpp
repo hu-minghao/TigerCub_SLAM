@@ -332,7 +332,7 @@ bool RefineFinalLoopMap(const EurocPipelineFinishContext& c) {
   }
   if (!c.async_session ||
       !c.async_session->HasDetectionBackend() || c.config.photometric_bundle ||
-      c.config.inertial_adjustment) {
+      (c.config.inertial_adjustment && !c.batch_seed)) {
     if (c.hooks.final_loop_comparison)
       c.hooks.final_loop_comparison(FinalLoopStatus::kUnavailable, {}, {});
     return false;

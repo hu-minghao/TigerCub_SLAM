@@ -11,6 +11,7 @@
 namespace keyframe {
 class CrossKeyframeTracker;
 class LocalBaController;
+class OnlineVislam;
 struct EurocPipelineUpdates {
   const StereoConfig& config;
   const PipelineHooks& hooks;
@@ -24,6 +25,7 @@ struct EurocPipelineUpdates {
   std::ostream* landmark_maintenance = nullptr;
   const StereoFactorFactory* factory = nullptr;
   size_t* model_multiview_cursor = nullptr;
+  OnlineVislam* vislam = nullptr;
 };
 void RefreshBackendLoad(LocalMappingBackend& backend,
                         LocalBaController* local_ba, const StereoConfig& config,

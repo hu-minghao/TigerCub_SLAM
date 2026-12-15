@@ -20,6 +20,7 @@
 #include "tiger_vslam/frontend_telemetry.h"
 #include "tiger_vslam/image_input_log.h"
 #include "tiger_vslam/imu.h"
+#include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/local_ba_controller.h"
 #include "tiger_vslam/local_mapping_worker.h"
 #include "tiger_vslam/map_export.h"
@@ -68,6 +69,9 @@ static void ProcessStereo(const StereoSequence& reader,
     pending << "{\"completed\":false}\n";
   }
   std::filesystem::remove(output / "final_loop_refinement.json");
+  for (const auto* file : {"vislam.csv", "trajectory_imu.csv", "trajectory_imu.tum",
+                            "imu_odometry.csv"})
+    std::filesystem::remove(output / file);
   for (const auto* stage : {"final_loop_graph_candidate", "post_final_loop"}) {
     const auto directory = output / "optimization_stages" / stage;
     for (const auto* file : {"trajectory.csv", "trajectory.tum", "stage.json"})
@@ -129,6 +133,10 @@ static void ProcessStereo(const StereoSequence& reader,
     if (hooks.tracking) hooks.tracking(result);
   };
   FeatureParallelExecutor feature_pool(config.frontend_threads);
+  std::unique_ptr<OnlineVislam> vislam;
+  if (config.online_vislam)
+    vislam = std::make_unique<OnlineVislam>(dataset, output, factory,
+                                             config, hooks.imu_odometry);
   FrameTracker tracker(reader.camera(), config, &feature_pool, raw_context,
                        factory);
   auto& frontend = tracker.frontend();
@@ -225,7 +233,7 @@ static void ProcessStereo(const StereoSequence& reader,
         cross_keyframe.get(),
         landmark_maintenance.is_open() ? &landmark_maintenance : nullptr,
         factory.get(),
-        &model_multiview_cursor};
+        &model_multiview_cursor, vislam.get()};
   };
   StereoImages previous;
   int count = static_cast<int>(reader.timestamps().size());
@@ -469,6 +477,7 @@ static void ProcessStereo(const StereoSequence& reader,
     };
     FrameTrackingCallbacks callbacks;
     callbacks.prepare = stamp;
+    callbacks.vislam = vislam.get();
     const bool publish_map =
         hooks.frame &&
         (id + 1 == count || !hooks.frame_snapshot_requested ||
@@ -782,7 +791,11 @@ static void ProcessStereo(const StereoSequence& reader,
                          session,
                          noise,
                          diagnostics_log.get(),
-                         [&] { mapping_worker.DrainLandmarkCreation(); }});
+                         [&] { mapping_worker.DrainLandmarkCreation(); },
+                         vislam ? vislam->GravityFromMap() : std::nullopt,
+                         vislam ? vislam->BodyFromCamera() : CameraPose{},
+                         vislam ? vislam->Scale() : 1.,
+                         vislam ? vislam->FinalSeed() : nullptr});
   });
 }
 
@@ -802,8 +815,8 @@ void RunStereo(const StereoSequence& sequence,
   if (config.monocular && !sequence.monocular())
     throw std::invalid_argument("A monocular run requires a monocular sequence");
   config.monocular = sequence.monocular();
-  if (config.inertial_adjustment || config.inertial_initialization ||
-      config.inertial_stationary)
+  if (config.online_vislam || config.inertial_adjustment ||
+      config.inertial_initialization || config.inertial_stationary)
     throw std::invalid_argument("Inertial input requires the EuRoC adapter");
   ProcessStereo(sequence, {}, output, ValidateStereoPipelineConfig(config),
                 hooks);

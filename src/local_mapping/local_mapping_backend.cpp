@@ -292,6 +292,41 @@ bool LocalMappingBackend::CommitGlobalCorrection(
   return true;
 }
 
+bool LocalMappingBackend::CommitVislamGeometry(
+    const LocalMapToken& source,
+    const std::vector<std::pair<int, CameraPose>>& poses,
+    const std::vector<std::pair<int, Vector3>>& points) {
+  CheckAvailable();
+  if (pending_ || !SameToken(source, token_) || poses.empty() ||
+      poses.back().first != token_.reference_frame) return false;
+  int previous = -1;
+  for (const auto& [id, pose] : poses) {
+    if (id <= previous || !pose.rotation.allFinite() ||
+        !pose.translation.allFinite() ||
+        !(pose.rotation.transpose() * pose.rotation).isIdentity(1e-6) ||
+        pose.rotation.determinant() <= 0) return false;
+    previous = id;
+  }
+  for (const auto& [id, p] : points)
+    if (id < 0 || static_cast<size_t>(id) >= points_.size() || !p.allFinite())
+      return false;
+  // All validation precedes mutation. Ordinary frames outside the live
+  // window follow their anchor. Active ones get new relative transforms.
+  for (const auto& [id, pose] : poses) {
+    auto& frame = frames_[id];
+    frame.pose = pose;
+    if (!frame.keyframe) {
+      frame.from_anchor = Compose(pose, Inverse(frames_[frame.anchor].pose));
+    } else {
+      for (size_t j = id + 1; j < frames_.size() && !frames_[j].keyframe; ++j)
+        if (frames_[j].anchor == id)
+          frames_[j].pose = Compose(frames_[j].from_anchor, pose);
+    }
+  }
+  for (const auto& [id, position] : points) points_[id].position = position;
+  Advance(true);
+  return true;
+}
 bool LocalMappingBackend::CommitGlobalGeometry(
     const LocalMapToken& source, const StereoGraphGeometry& geometry) {
   CheckAvailable();

@@ -72,10 +72,12 @@ ImuSample ImuData::Interpolate(int64_t timestamp) const {
       [](const ImuSample& a, int64_t t) { return a.timestamp < t; });
   if (b->timestamp == timestamp) return *b;
   const auto a = b - 1;
+  if (b->timestamp - a->timestamp > 20000000)
+    throw std::runtime_error("IMU gap at image timestamp");
   const double fraction =
       double(timestamp - a->timestamp) / (b->timestamp - a->timestamp);
   return {timestamp, a->gyro + fraction * (b->gyro - a->gyro),
-          a->acceleration + fraction * (b->acceleration - a->acceleration)};
+          a->acceleration + fraction * (b->acceleration - a->acceleration), true};
 }
 std::vector<ImuSample> ImuData::Between(int64_t begin, int64_t end) const {
   if (end <= begin)

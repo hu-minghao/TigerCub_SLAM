@@ -12,6 +12,9 @@
 #include "tiger_vslam/stereo_run_summary.h"
 namespace keyframe {
 class LocalBaController;
+namespace inertial {
+struct BatchSeed;
+}  // namespace inertial
 struct PipelineHooks;
 struct EurocPipelineFinishContext {
   const std::filesystem::path& dataset;
@@ -38,6 +41,10 @@ struct EurocPipelineFinishContext {
   std::shared_ptr<const ObservationNoise> noise;
   PipelineDiagnostics* diagnostics = nullptr;
   std::function<void()> drain_landmark_creation;
+  std::optional<CameraPose> gravity_from_map = std::nullopt;
+  CameraPose body_from_camera = {};
+  double metric_scale = 1;
+  const inertial::BatchSeed* batch_seed = nullptr;
 };
 void FinishEurocPipeline(const EurocPipelineFinishContext& context);
 }  // namespace keyframe

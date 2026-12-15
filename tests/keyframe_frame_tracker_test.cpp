@@ -11,6 +11,36 @@
 namespace {
 using namespace keyframe;
 using keyframe_test::Check;
+void InertialSeedsForFastMotion() {
+  cv::Mat image(480, 640, CV_8UC1),
+      shifted = cv::Mat::zeros(image.size(), image.type());
+  cv::RNG rng(381);
+  rng.fill(image, cv::RNG::UNIFORM, 0, 256);
+  const cv::Point2f delta(88, 32);
+  image(cv::Rect(0, 0, 552, 448)).copyTo(shifted(cv::Rect(88, 32, 552, 448)));
+  StereoFrontend frontend(Camera{});
+  std::vector<Observation> features;
+  std::vector<cv::Point2f> predictions;
+  for (int y = 120; y <= 320; y += 40)
+    for (int x = 120; x <= 400; x += 40) {
+      const cv::Point2f p(x, y);
+      features.push_back({static_cast<int>(features.size()), p});
+      predictions.push_back(p + delta + cv::Point2f(.8f, -.5f));
+    }
+  const auto correct = [&](const std::vector<cv::Point2f>& seeds) {
+    const auto tracks = frontend.Track(image, shifted, features, 1., seeds);
+    return std::count_if(tracks.begin(), tracks.end(), [&](const auto& o) {
+      return cv::norm(o.pixel - features.at(o.point).pixel - delta) < .5;
+    });
+  };
+  const auto guided = correct(predictions);
+  Check(guided >= 44 && guided > correct({}),
+        "Predicted LK seeds must recover large displacements");
+  std::fill(predictions.begin(), predictions.end(), cv::Point2f(-1, -1));
+  Check(frontend.Track(image, image, features, 1., predictions).size() ==
+            features.size(),
+        "Out-of-view projections must fall back to the visual seed");
+}
 void AppearanceRejectsDrift() {
   cv::Mat initial(120, 160, CV_8UC1), different(initial.size(), initial.type());
   cv::RNG random(17);
@@ -364,6 +394,7 @@ int main(int argc, char** argv) {
     Check(argc == 2, "root required");
     keyframe_test::Fixture(argv[1]);
     cv::setNumThreads(1);
+    InertialSeedsForFastMotion();
     AppearanceRejectsDrift();
     for (auto mode :
          {StereoImageMode::kRawModel, StereoImageMode::kRectified}) {

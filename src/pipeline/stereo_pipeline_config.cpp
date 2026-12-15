@@ -1,5 +1,7 @@
 #include "tiger_vslam/stereo_pipeline_config.h"
 
+#include <yaml-cpp/yaml.h>
+
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -33,6 +35,54 @@ int EffectiveLocalBaIterations(const StereoConfig& config) {
       config.monocular && config.image_mode == StereoImageMode::kRawModel;
   return config.ba_iterations.value_or(raw_monocular ? 16 : 8);
 }
+StereoConfig LoadBackendConfig(const std::filesystem::path& path,
+                               StereoConfig requested) {
+  try {
+    const auto yaml = YAML::LoadFile(path.string());
+    if (!yaml.IsMap())
+      throw std::invalid_argument("Expected use_imu: true or false");
+    bool has_switch = false, has_method = false;
+    for (const auto& item : yaml) {
+      const auto key = item.first.as<std::string>();
+      if (key == "use_imu" && !has_switch)
+        has_switch = true;
+      else if (key == "preintegration" && !has_method)
+        has_method = true;
+      else
+        throw std::invalid_argument("Unknown or duplicate backend key " + key);
+    }
+    if (!has_switch || !yaml["use_imu"].IsScalar())
+      throw std::invalid_argument("Expected use_imu: true or false");
+    const auto enabled = yaml["use_imu"].Scalar();
+    if (enabled != "true" && enabled != "false" && enabled != "1" &&
+        enabled != "0")
+      throw std::invalid_argument("Expected use_imu: true or false");
+    if (has_method && !yaml["preintegration"].IsScalar())
+      throw std::invalid_argument("Expected preintegration: tangent or midpoint");
+    const auto method = has_method ? yaml["preintegration"].Scalar() : "tangent";
+    if (method != "tangent" && method != "midpoint")
+      throw std::invalid_argument("Expected preintegration: tangent or midpoint");
+    if (enabled == "false" || enabled == "0") {
+      if (requested.online_vislam || requested.inertial_adjustment ||
+          requested.inertial_initialization || requested.inertial_stationary ||
+          requested.camera_imu_offset_s != 0 || !requested.estimate_time_offset ||
+          requested.estimate_imu_extrinsics)
+        throw std::invalid_argument("use_imu: false conflicts with IMU options");
+      return requested;
+    }
+    const auto selected = method == "tangent" ? PreintegrationMethod::kTangent
+                                               : PreintegrationMethod::kMidpoint;
+    if (has_method && requested.online_vislam &&
+        requested.online_vislam != selected)
+      throw std::invalid_argument("Conflicting preintegration options");
+    requested.online_vislam = requested.online_vislam.value_or(selected);
+    return requested;
+  } catch (const YAML::Exception& e) {
+    throw std::invalid_argument("Cannot read backend config " + path.string() +
+                                ": " + e.what());
+  }
+}
+
 StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   StereoConfig config = requested;
   config.ba_iterations = EffectiveLocalBaIterations(config);
@@ -40,6 +90,22 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
       config.temporal_orb_max_hamming > kTemporalOrbDescriptorBits)
     throw std::invalid_argument("--lk-orb-threshold must be between 0 and 256");
   const bool live = IsLiveStereoMapping(config);
+  if (!std::isfinite(config.camera_imu_offset_s) ||
+      std::abs(config.camera_imu_offset_s) > 1.)
+    throw std::invalid_argument("Invalid camera to IMU time offset");
+  if (!config.online_vislam &&
+      (config.camera_imu_offset_s != 0 || !config.estimate_time_offset ||
+       config.estimate_imu_extrinsics))
+    throw std::invalid_argument("IMU calibration options require --vislam");
+  if (config.online_vislam && config.ba_window < 2)
+    throw std::invalid_argument("--vislam requires at least two keyframes");
+  if (config.online_vislam && (!live || config.monocular))
+    throw std::invalid_argument("--vislam requires live stereo mapping");
+  if (config.online_vislam && config.inertial_adjustment &&
+      (config.inertial_stride != 1 || config.constant_inertial_bias ||
+       config.gravity_sigma != 0 || config.inertial_rounds < 1))
+    throw std::invalid_argument(
+        "VISLAM final BA requires per-frame biases, stride 1 and fixed gravity");
   if (config.monocular) {
     if (!live ||
         !config.long_term_fallback_input.empty() ||
@@ -75,7 +141,9 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   const double queue_wait_ms =
       config.async_loop_max_queue_wait_ms.value_or(priority ? 300.0 : 0.0);
   config.async_loop_max_queue_wait_ms = queue_wait_ms;
-  if (live && config.bundle_adjustment && !config.dense_local_adjustment)
+  if (config.online_vislam) config.defer_local_ba = false;
+  if (live && !config.online_vislam && config.bundle_adjustment &&
+      !config.dense_local_adjustment)
     config.defer_local_ba = true;
   if (!std::isfinite(queue_wait_ms) || queue_wait_ms < 0)
     throw std::invalid_argument(

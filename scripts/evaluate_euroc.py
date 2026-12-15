@@ -90,7 +90,7 @@ def reference_segments(dataset, times):
     return segments
 
 
-def read_truth(dataset, times):
+def read_truth(dataset, times, *, body=False):
     with (dataset / "state_groundtruth_estimate0/data.csv").open() as stream:
         rows = [row for row in csv.reader(stream) if row and not row[0].startswith("#")]
     stamps = np.array([int(row[0]) for row in rows], dtype=np.int64)
@@ -101,6 +101,8 @@ def read_truth(dataset, times):
     source = (stamps - stamps[0]).astype(float) * 1e-9
     positions = np.column_stack([np.interp(query, source, values[:, i]) for i in range(3)])
     rotations = matrix(Slerp(source, Rotation.from_quat(values[:, [4, 5, 6, 3]]))(query))
+    if body:
+        return selected, positions, rotations
     body_from_camera = read_calibration(dataset / "cam0/sensor.yaml")
     positions += np.einsum("nij,j->ni", rotations, body_from_camera[:3, 3])
     rotations = rotations @ body_from_camera[:3, :3]

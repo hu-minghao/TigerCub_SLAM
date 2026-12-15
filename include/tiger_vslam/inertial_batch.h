@@ -6,6 +6,7 @@
 #include "tiger_vslam/imu_stationary.h"
 namespace keyframe {
 namespace inertial {
+struct Calibration;
 using Bias = Eigen::Matrix<double, 6, 1>;
 struct State {
   std::array<double, 15> pose{};
@@ -56,7 +57,8 @@ inertial::Solution SolveInertialBatch(
     const std::filesystem::path& output, std::vector<StereoFrame>& frames,
     std::vector<Landmark>& points, const StereoConfig& config,
     const std::vector<StationaryWindow>& stationary,
-    const std::function<void()>& checkpoint);
+    const std::function<void()>& checkpoint,
+    const inertial::Calibration* calibrated = nullptr);
 void WriteInertialSolution(const std::filesystem::path& path,
                            const std::vector<StereoFrame>& frames,
                            const inertial::Solution& solution);

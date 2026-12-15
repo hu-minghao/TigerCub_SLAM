@@ -184,14 +184,15 @@ void PropagationUsesRawMotion() {
         "Estimated coarse endpoint constraints must preserve position, "
         "velocity and rotation continuity");
 }
-void NonCommutingCovariance() {
+void NonCommutingCovariance(bool tangent) {
+  const auto integrate = tangent ? keyframe::TangentPreintegrate : Preintegrate;
   const ImuNoise noise{.002, .03, 1e-5, .001};
   const Vector3 omega(1, -.5, .8), acceleration(.4, .3, 9.81);
   const double dt = .005;
   std::vector<ImuSample> samples;
   for (int i = 0; i < 4; ++i)
     samples.push_back({1000000000 + i * 5000000, omega, acceleration});
-  const auto original = Preintegrate(samples, noise);
+  const auto original = integrate(samples, noise, inertial::Bias::Zero());
   Eigen::Matrix<double, 9, 18> jacobian;
   // Independent interval-averaged white-noise perturbations. Adjust the raw
   // endpoints recursively so exactly one interval mean changes at a time.
@@ -212,7 +213,7 @@ void NonCommutingCovariance() {
       perturbed[i].gyro += previous_gyro;
       perturbed[i].acceleration += previous_accel;
     }
-    const auto shifted = Preintegrate(perturbed, noise);
+    const auto shifted = integrate(perturbed, noise, inertial::Bias::Zero());
     const Eigen::AngleAxisd rotation(original.rotation.conjugate() *
                                      shifted.rotation);
     jacobian.block<3, 1>(0, j) = rotation.axis() * rotation.angle() / epsilon;
@@ -230,11 +231,11 @@ void NonCommutingCovariance() {
   const Eigen::Matrix<double, 9, 9> inverse = original.information.inverse();
   const Eigen::Matrix<double, 9, 9> covariance = inverse * inverse.transpose();
   Check((covariance - expected).norm() / expected.norm() < 1e-7,
-        "Midpoint covariance must match noncommuting multi-step numerical "
+        "Preintegration covariance must match noncommuting multi-step numerical "
         "noise propagation");
   const Eigen::Matrix<double, 6, 1> shift =
       (Eigen::Matrix<double, 6, 1>() << 2e-5, -1e-5, 3e-5, 0, 0, 0).finished();
-  const auto shifted = Preintegrate(samples, noise, shift);
+  const auto shifted = integrate(samples, noise, shift);
   const Eigen::AngleAxisd rotation(original.rotation.conjugate() *
                                    shifted.rotation);
   Check((rotation.axis() * rotation.angle() -
@@ -299,7 +300,8 @@ int main() {
     PreintegrationAndResidual();
     BodyCameraProjection();
     PropagationUsesRawMotion();
-    NonCommutingCovariance();
+    NonCommutingCovariance(false);
+    NonCommutingCovariance(true);
     StationaryRequiresVisualAndImuEvidence();
     std::cout << "Raw IMU preintegration, covariance and body-frame residuals "
                  "passed\n";

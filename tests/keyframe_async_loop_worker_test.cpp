@@ -267,6 +267,13 @@ void TestWorkerExceptionIsPropagated() {
     propagated = std::string(error.what()) == "processor failure sentinel";
   }
   Check(propagated, "Worker exception must reach the frontend thread");
+  propagated = false;
+  try {
+    worker.Enqueue(Task(2));
+  } catch (const std::runtime_error& error) {
+    propagated = std::string(error.what()) == "processor failure sentinel";
+  }
+  Check(propagated, "Enqueue must preserve the original processor failure");
   const auto stats = worker.Statistics();
   Check(stats.enqueued == 1 && stats.processed == 0 && stats.cancelled == 0 &&
             stats.failed_tasks == 1,

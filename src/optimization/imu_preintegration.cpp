@@ -106,4 +106,88 @@ Preintegration Preintegrate(const std::vector<ImuSample>& samples,
   }
   return result;
 }
+
+Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
+                                   const ImuNoise& noise,
+                                   const Eigen::Matrix<double, 6, 1>& bias) {
+  if (samples.size() < 2) throw std::runtime_error("Insufficient IMU samples");
+  using Covariance = Eigen::Matrix<double, 9, 9>;
+  Preintegration result;
+  result.bias = bias;
+  Vector3 theta = Vector3::Zero();
+  Covariance p = Covariance::Zero();
+  for (size_t i = 1; i < samples.size(); ++i) {
+    const double dt = (samples[i].timestamp - samples[i - 1].timestamp) * 1e-9;
+    if (dt <= 0 || dt > .02)
+      throw std::runtime_error("IMU gap or unordered samples");
+    const Vector3 w =
+        .5 * (samples[i].gyro + samples[i - 1].gyro) - bias.head<3>();
+    const Vector3 a =
+        .5 * (samples[i].acceleration + samples[i - 1].acceleration) -
+        bias.tail<3>();
+    // Integrate rotation coordinates in the initial tangent chart:
+    // theta_dot = Jr(theta)^-1 w. Differentiate the same discrete update
+    // for the process covariance and both bias Jacobians.
+    const double t = theta.norm();
+    const Matrix3 h = Skew(theta);
+    double c = 1. / 12 + t * t / 720;
+    double dc_over_t = 1. / 360 + t * t / 7560;
+    if (t > .01) {
+      const double half = .5 * t;
+      const double cot = 1 / std::tan(half);
+      c = (1 - half * cot) / (t * t);
+      dc_over_t = (half * half * (1 + cot * cot) - half * cot - 2 * t * t * c) /
+                  (t * t * t * t);
+    }
+    const Matrix3 inverse = Matrix3::Identity() + .5 * h + c * h * h;
+    const Matrix3 derivative = -.5 * Skew(w) - c * (Skew(h * w) + h * Skew(w)) +
+                               dc_over_t * (h * h * w) * theta.transpose();
+    // Evaluate specific force at the same instant as the averaged samples.
+    // Include the half-step gyro contribution in both F and G.
+    const Vector3 half_step = (.5 * dt) * w;
+    const Matrix3 half_rotation = Exp(half_step).toRotationMatrix();
+    const Matrix3 r = Exp(theta).toRotationMatrix() * half_rotation;
+    const Matrix3 da =
+        -r * Skew(a) * half_rotation.transpose() * RightJacobian(theta);
+    const Matrix3 dw =
+        -.5 * dt * r * Skew(a) * RightJacobian(half_step);
+    Covariance f = Covariance::Identity();
+    f.topLeftCorner<3, 3>() += derivative * dt;
+    f.block<3, 3>(3, 0) = da * dt;
+    f.block<3, 3>(6, 0) = da * (.5 * dt * dt);
+    f.block<3, 3>(6, 3) = Matrix3::Identity() * dt;
+    Eigen::Matrix<double, 9, 6> g = Eigen::Matrix<double, 9, 6>::Zero();
+    g.topLeftCorner<3, 3>() = inverse * dt;
+    g.block<3, 3>(3, 0) = dw * dt;
+    g.block<3, 3>(6, 0) = dw * (.5 * dt * dt);
+    g.block<3, 3>(3, 3) = r * dt;
+    g.block<3, 3>(6, 3) = r * (.5 * dt * dt);
+    result.bias_jacobian = (f * result.bias_jacobian - g).eval();
+    Eigen::Matrix<double, 6, 1> variance;
+    variance.head<3>().setConstant(noise.gyro * noise.gyro / dt);
+    variance.tail<3>().setConstant(noise.acceleration * noise.acceleration /
+                                   dt);
+    p = (f * p * f.transpose() + g * variance.asDiagonal() * g.transpose())
+            .eval();
+    result.position += result.velocity * dt + .5 * r * a * dt * dt;
+    result.velocity += r * a * dt;
+    theta += inverse * w * dt;
+    if (!theta.allFinite() || theta.norm() >= std::acos(-1.))
+      throw std::runtime_error("IMU rotation outside tangent chart");
+    result.dt += dt;
+  }
+  result.rotation = Exp(theta);
+  // The shared residual uses right rotation perturbations, not additive
+  // rotation-vector errors. Transport all off-diagonal blocks as well.
+  Covariance transport = Covariance::Identity();
+  transport.topLeftCorner<3, 3>() = RightJacobian(theta);
+  result.bias_jacobian = (transport * result.bias_jacobian).eval();
+  p = (transport * p * transport.transpose()).eval();
+  p.diagonal().array() += 1e-14;
+  Eigen::LLT<Covariance> llt(p);
+  if (!p.allFinite() || llt.info() != Eigen::Success)
+    throw std::runtime_error("Invalid tangent IMU covariance");
+  result.information = llt.matrixL().solve(Covariance::Identity());
+  return result;
+}
 }  // namespace keyframe

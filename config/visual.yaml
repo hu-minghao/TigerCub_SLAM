@@ -1,0 +1,2 @@
+# Keep the original visual tracking and local BA even with imu0 present.
+use_imu: false

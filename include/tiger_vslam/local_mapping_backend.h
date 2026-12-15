@@ -171,6 +171,12 @@ class LocalMappingBackend {
   bool CommitGlobalCorrection(const LocalMapToken& source,
                               std::vector<StereoFrame>& candidate_frames,
                               std::vector<Landmark>& candidate_points);
+  // Geometry-only owner transaction. Pose IDs are chronological and include
+  // the current frame. Update attached ordinary frames without touching pixels.
+  bool CommitVislamGeometry(
+      const LocalMapToken& source,
+      const std::vector<std::pair<int, CameraPose>>& poses,
+      const std::vector<std::pair<int, Vector3>>& points);
   bool CommitGlobalGeometry(const LocalMapToken& source,
                             const StereoGraphGeometry& geometry);
   bool SynchronizeLandmarkAliases(const StereoMapFusion& fusion);
