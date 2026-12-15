@@ -37,7 +37,28 @@ struct Calibration {
   Eigen::Matrix4d body_from_camera;
   cv::Size size;
   bool equidistant = false;
+  double row_delay_s = 0;
+  double time_offset_s = 0;
+  bool has_row_delay = false;
+  bool has_time_offset = false;
 };
+bool ParseScalarMetadata(const std::string& text, const std::string& key,
+                         double* value) {
+  std::istringstream lines(text);
+  for (std::string line; std::getline(lines, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const auto first = line.find_first_not_of(" \t");
+    if (first == std::string::npos) continue;
+    if (line.compare(first, key.size() + 1, key + ":") != 0) continue;
+    std::istringstream value_stream(line.substr(first + key.size() + 1));
+    double parsed;
+    if (value_stream >> parsed && std::isfinite(parsed)) {
+      *value = parsed;
+      return true;
+    }
+  }
+  return false;
+}
 Calibration ReadCalibration(const std::filesystem::path& path) {
   std::ifstream stream(path);
   if (!stream) throw std::runtime_error("Cannot read " + path.string());
@@ -67,6 +88,10 @@ Calibration ReadCalibration(const std::filesystem::path& path) {
   for (int row = 0; row < 4; ++row)
     for (int col = 0; col < 4; ++col)
       result.body_from_camera(row, col) = extrinsic[4 * row + col];
+  result.has_row_delay =
+      ParseScalarMetadata(text, "row_delay", &result.row_delay_s);
+  result.has_time_offset =
+      ParseScalarMetadata(text, "time_offset", &result.time_offset_s);
   return result;
 }
 CameraCalibration PhysicalCalibration(const Calibration& c) {
@@ -125,30 +150,38 @@ CameraPose Inverse(const CameraPose& pose) {
   return {pose.rotation.transpose(), pose.Center()};
 }
 StereoSequence::StereoSequence(const std::filesystem::path& directory,
-                               StereoImageMode mode, bool monocular)
+                               StereoImageMode mode, bool monocular,
+                               RollingShutterOptions rolling_shutter)
     : image_mode_(mode) {
   const auto left = ImageList(directory / "cam0/data.csv");
   if (monocular) {
     if (left.empty()) throw std::runtime_error("Monocular image list is empty");
     const auto calibration = ReadCalibration(directory / "cam0/sensor.yaml");
-    Configure({PhysicalCalibration(calibration), {},
-               calibration.body_from_camera, Eigen::Matrix4d::Identity(),
-               mode, true});
+    Configure({PhysicalCalibration(calibration),
+               {},
+               calibration.body_from_camera,
+               Eigen::Matrix4d::Identity(),
+               mode,
+               true,
+               std::nullopt});
     const bool raw = mode == StereoImageMode::kRawModel;
     std::vector<std::string> names;
     for (const auto& [timestamp, name] : left) {
       timestamps_.push_back(timestamp);
       names.push_back(name);
     }
-    auto exposures = raw ? ReadRawExposures(directory / "cam0/exposure.csv",
-                                            timestamps_)
-                         : std::vector<double>{};
-    loader_ = [directory, raw, size = calibration.size, names = std::move(names),
+    auto exposures =
+        raw ? ReadRawExposures(directory / "cam0/exposure.csv", timestamps_)
+            : std::vector<double>{};
+    loader_ = [directory, raw, size = calibration.size,
+               names = std::move(names),
                exposures = std::move(exposures)](int index) {
       const auto path = directory / "cam0/data" / names.at(index);
       if (raw)
-        return StereoImages{ReadRawImage(path, size), {},
-                            exposures.empty() ? 0 : exposures.at(index), 0};
+        return StereoImages{ReadRawImage(path, size),
+                            {},
+                            exposures.empty() ? 0 : exposures.at(index),
+                            0};
       return StereoImages{cv::imread(path.string(), cv::IMREAD_GRAYSCALE), {}};
     };
     return;
@@ -180,8 +213,49 @@ StereoSequence::StereoSequence(const std::filesystem::path& directory,
                  timestamps_.size(), left.size(), right.size());
   const auto a = ReadCalibration(directory / "cam0/sensor.yaml");
   const auto b = ReadCalibration(directory / "cam1/sensor.yaml");
-  Configure({PhysicalCalibration(a), PhysicalCalibration(b), a.body_from_camera,
-             b.body_from_camera, mode});
+  StereoRigCalibration rig{PhysicalCalibration(a),
+                           PhysicalCalibration(b),
+                           a.body_from_camera,
+                           b.body_from_camera,
+                           mode,
+                           false,
+                           std::nullopt};
+  if (rolling_shutter.enabled) {
+    RollingShutterSpec spec;
+    const double left_delay = rolling_shutter.row_delay_s.value_or(
+        a.has_row_delay ? a.row_delay_s : 0.0);
+    if (!(left_delay > 0))
+      throw std::runtime_error(
+          "--rolling-shutter requires row_delay in cam0/sensor.yaml or "
+          "--rs-row-delay-us");
+    const double right_delay = rolling_shutter.row_delay_s.value_or(
+        b.has_row_delay ? b.row_delay_s : left_delay);
+    const double left_offset = rolling_shutter.time_offset_s.value_or(
+        a.has_time_offset ? a.time_offset_s : 0.0);
+    const double right_offset = rolling_shutter.time_offset_s.value_or(
+        b.has_time_offset ? b.time_offset_s : left_offset);
+    spec.left_row_delay_s = left_delay;
+    spec.right_row_delay_s = right_delay > 0 ? right_delay : left_delay;
+    spec.left_time_offset_s = left_offset;
+    spec.right_time_offset_s = right_offset;
+    spec.imu_csv = directory / "imu0/data.csv";
+    std::ifstream imu_calibration(directory / "imu0/sensor.yaml");
+    if (!imu_calibration || !std::filesystem::exists(spec.imu_csv))
+      throw std::runtime_error(
+          "--rolling-shutter requires imu0/data.csv and imu0/sensor.yaml "
+          "under " +
+          directory.string());
+    const std::string imu_text(
+        (std::istreambuf_iterator<char>(imu_calibration)), {});
+    const auto extrinsic = Array(imu_text, "T_BS");
+    if (extrinsic.size() != 16)
+      throw std::runtime_error("Invalid imu0/sensor.yaml T_BS");
+    for (int row = 0; row < 4; ++row)
+      for (int col = 0; col < 4; ++col)
+        spec.body_from_imu(row, col) = extrinsic[4 * row + col];
+    rig.rolling_shutter = spec;
+  }
+  Configure(rig);
   const bool raw = mode == StereoImageMode::kRawModel;
   auto left_exposures =
       raw ? ReadRawExposures(directory / "cam0/exposure.csv", timestamps_)
@@ -231,15 +305,28 @@ void StereoSequence::Configure(const StereoRigCalibration& calibration) {
     throw std::runtime_error("Stereo image sizes differ");
   if (image_mode_ == StereoImageMode::kRectified &&
       (a.projection == CameraProjection::kKannalaBrandt4 ||
-       (!calibration.monocular && b.projection == CameraProjection::kKannalaBrandt4)))
+       (!calibration.monocular &&
+        b.projection == CameraProjection::kKannalaBrandt4)))
     throw std::runtime_error(
-        "Rectified image mode is unavailable for fisheye cameras; use --image-mode raw");
+        "Rectified image mode is unavailable for fisheye cameras; use "
+        "--image-mode raw");
   physical_model_is_mono_ = calibration.monocular;
   body_from_camera_ = calibration.body_from_left;
-  physical_model_ = calibration.monocular
-      ? std::make_shared<StereoModelContext>(a, body_from_camera_)
-      : std::make_shared<StereoModelContext>(a, b, body_from_camera_,
-                                             calibration.body_from_right);
+  physical_model_ =
+      calibration.monocular
+          ? std::make_shared<StereoModelContext>(a, body_from_camera_)
+          : std::make_shared<StereoModelContext>(a, b, body_from_camera_,
+                                                 calibration.body_from_right);
+  if (calibration.rolling_shutter && calibration.rolling_shutter->valid()) {
+    const auto& rig = physical_model_->rig();
+    const CameraModel* right_model =
+        calibration.monocular ? nullptr : &rig.right();
+    rolling_shutter_ = std::make_shared<RollingShutterModel>(
+        *calibration.rolling_shutter, rig.left(), right_model,
+        physical_model_->bodyFromLeft(),
+        calibration.monocular ? physical_model_->bodyFromLeft()
+                              : physical_model_->bodyFromRight());
+  }
   if (calibration.monocular && image_mode_ == StereoImageMode::kRectified) {
     camera_ = physical_model_->nominalCamera();
     rectification_.setIdentity();
@@ -365,11 +452,20 @@ const ImageGeometry& StereoSequence::rightGeometry() const {
   return *right_geometry_;
 }
 StereoImages StereoSequence::Read(int index) const {
-  timestamps_.at(index);
+  const int64_t timestamp = timestamps_.at(index);
   auto input = loader_(index);
   const cv::Size size(physical_model_->width(), physical_model_->height());
   input.left = NormalizeSensorImage(input.left, size);
   if (!monocular()) input.right = NormalizeSensorImage(input.right, size);
+  if (rolling_shutter_) {
+    cv::Mat corrected_left, corrected_right;
+    if (rolling_shutter_->CorrectImage(0, timestamp, input.left,
+                                       corrected_left))
+      input.left = corrected_left;
+    if (!monocular() && rolling_shutter_->CorrectImage(
+                            1, timestamp, input.right, corrected_right))
+      input.right = corrected_right;
+  }
   if (image_mode_ == StereoImageMode::kRawModel) return input;
   StereoImages result;
   cv::remap(input.left, result.left, left_x_, left_y_, cv::INTER_LINEAR);

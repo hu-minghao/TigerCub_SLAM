@@ -17,6 +17,7 @@
 
 #include "tiger_vslam/camera_model.h"
 #include "tiger_vslam/observation_noise.h"
+#include "tiger_vslam/rolling_shutter.h"
 #include "tiger_vslam/temporal_orb_appearance.h"
 #include "tiger_vslam/tracking_budget.h"
 
@@ -141,6 +142,11 @@ struct StereoConfig {
   std::optional<bool> cross_keyframe_landmarks;
   bool cross_keyframe_association = false;
   bool model_multiview = false;
+  bool rolling_shutter = false;
+  // Optional overrides for the rolling-shutter row delay (seconds per image
+  // row) and timestamp->optical-centre offset (seconds); unset uses metadata.
+  std::optional<double> rolling_shutter_row_delay_s;
+  std::optional<double> rolling_shutter_time_offset_s;
 };
 struct BundleTiming {
   double build_ms = 0;
@@ -178,6 +184,7 @@ struct StereoRigCalibration {
   Eigen::Matrix4d body_from_right = Eigen::Matrix4d::Identity();
   StereoImageMode image_mode = StereoImageMode::kRectified;
   bool monocular = false;
+  std::optional<RollingShutterSpec> rolling_shutter;
 };
 
 // An indexed, read-only source. Loader calls can overlap between tracking and
@@ -187,7 +194,8 @@ class StereoSequence {
   using Loader = std::function<StereoImages(int)>;
   explicit StereoSequence(const std::filesystem::path& directory,
                           StereoImageMode mode = StereoImageMode::kRectified,
-                          bool monocular = false);
+                          bool monocular = false,
+                          RollingShutterOptions rolling_shutter = {});
   StereoSequence(const StereoRigCalibration& calibration,
                  std::vector<int64_t> timestamps, Loader loader);
   StereoImageMode imageMode() const { return image_mode_; }
@@ -206,6 +214,10 @@ class StereoSequence {
   const ImageGeometry& leftGeometry() const;
   const ImageGeometry& rightGeometry() const;
   const Eigen::Matrix4d& body_from_camera() const { return body_from_camera_; }
+  const std::shared_ptr<const RollingShutterModel>& rollingShutter() const {
+    return rolling_shutter_;
+  }
+  bool rollingShutterEnabled() const { return bool(rolling_shutter_); }
 
  private:
   void Configure(const StereoRigCalibration& calibration);
@@ -219,6 +231,8 @@ class StereoSequence {
   cv::Mat left_x_, left_y_, right_x_, right_y_;
   std::shared_ptr<const StereoModelContext> physical_model_, rectified_model_;
   std::shared_ptr<const ImageGeometry> left_geometry_, right_geometry_;
+  // Null when rolling-shutter correction is disabled.
+  std::shared_ptr<const RollingShutterModel> rolling_shutter_;
 };
 using EurocReader = StereoSequence;
 
@@ -232,11 +246,10 @@ class StereoFrontend {
         raw_context_(std::move(raw_context)),
         photometric_stereo_(photometric_stereo),
         parallel_(parallel) {}
-  std::vector<Observation> Track(const cv::Mat& previous,
-                                 const cv::Mat& current,
-                                 const std::vector<Observation>& features,
-                                 double exposure_gain = 1,
-                                 const std::vector<cv::Point2f>& predictions = {}) const;
+  std::vector<Observation> Track(
+      const cv::Mat& previous, const cv::Mat& current,
+      const std::vector<Observation>& features, double exposure_gain = 1,
+      const std::vector<cv::Point2f>& predictions = {}) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;
@@ -259,15 +272,14 @@ class StereoFrontend {
                            std::vector<cv::Point2f>* drifted = nullptr,
                            int max_hamming = kDefaultTemporalOrbHamming);
   size_t RedetectDriftedCorners(const cv::Mat& image,
-                               const std::vector<Observation>& mapped,
-                               const std::vector<cv::Point2f>& drifted,
-                               size_t candidate_limit);
+                                const std::vector<Observation>& mapped,
+                                const std::vector<cv::Point2f>& drifted,
+                                size_t candidate_limit);
   void RefillMonoCandidates(const cv::Mat& image,
-                            const std::vector<Observation>& mapped,
-                            int target);
+                            const std::vector<Observation>& mapped, int target);
   void RefillTemporalCandidates(const cv::Mat& image,
-                            const std::vector<Observation>& mapped,
-                            int capacity);
+                                const std::vector<Observation>& mapped,
+                                int capacity);
   const std::vector<MonoCandidate>& monoCandidates() const {
     return mono_candidates_;
   }
@@ -355,10 +367,9 @@ class Relocalizer {
       const std::function<Vector3(int)>& point_lookup,
       const StereoOptimizer& optimizer,
       const std::function<void(StereoFrame&)>& prepare) const;
-  SnapshotRequirements Requirements(size_t max_entries,
-                                    size_t max_observations,
-                                    size_t max_points =
-                                        std::numeric_limits<size_t>::max()) const;
+  SnapshotRequirements Requirements(
+      size_t max_entries, size_t max_observations,
+      size_t max_points = std::numeric_limits<size_t>::max()) const;
   bool Recover(const cv::Mat& image, StereoFrame& frame,
                const LocalMapSnapshot& snapshot,
                const StereoOptimizer& optimizer,

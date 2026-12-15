@@ -18,7 +18,8 @@ namespace keyframe {
 namespace {
 void WriteLiveFrame(const std::filesystem::path& directory,
                     std::ostream& records, const StereoImages& images,
-                    const StereoFrame& frame, const FrameDiagnostics& diagnostics) {
+                    const StereoFrame& frame,
+                    const FrameDiagnostics& diagnostics) {
   if (!cv::imwrite((directory / (std::to_string(frame.id) + ".pgm")).string(),
                    images.left))
     throw std::runtime_error("Cannot write live preview image");
@@ -35,7 +36,8 @@ void WriteLiveFrame(const std::filesystem::path& directory,
   bool first = true;
   for (const auto& observation : frame.observations) {
     const auto& pixel = observation.pixel;
-    if (!observation.binding || !std::isfinite(pixel.x) || !std::isfinite(pixel.y))
+    if (!observation.binding || !std::isfinite(pixel.x) ||
+        !std::isfinite(pixel.y))
       continue;
     if (!first) records << ',';
     records << '[' << observation.binding->track << ',' << pixel.x << ','
@@ -95,7 +97,8 @@ int RunEuroc(int argc, char** argv) {
              "--gui --no-gui "
              "--monocular  Monocular frontend (EuRoC cam0, arbitrary scale)\n"
              "  --baseline --dense-local-ba "
-             "--anchor-tracking --lk-orb-check --no-lk-orb-check --lk-orb-threshold BITS "
+             "--anchor-tracking --lk-orb-check --no-lk-orb-check "
+             "--lk-orb-threshold BITS "
              "--multiview --model-multiview --photometric-stereo "
              "--photometric-ba "
              "--stereo-cycle --local-map "
@@ -114,6 +117,8 @@ int RunEuroc(int argc, char** argv) {
              "--frontend-threads N --backend-threads N --cv-threads N "
              "--loop-features N "
              "--map-vocabulary FILE "
+             "--rolling-shutter --no-rolling-shutter "
+             "--rs-row-delay-us US --rs-time-offset-ms MS "
              "--profile-frontend "
              "--record-online-odometry --record-optimization-stages "
              "--loop-vocabulary FILE "
@@ -286,6 +291,14 @@ int RunEuroc(int argc, char** argv) {
       config.backend_threads = std::stoi(value());
     else if (arg == "--loop-features")
       config.loop_features = std::stoi(value());
+    else if (arg == "--rolling-shutter")
+      config.rolling_shutter = true;
+    else if (arg == "--no-rolling-shutter")
+      config.rolling_shutter = false;
+    else if (arg == "--rs-row-delay-us")
+      config.rolling_shutter_row_delay_s = std::stod(value()) * 1e-6;
+    else if (arg == "--rs-time-offset-ms")
+      config.rolling_shutter_time_offset_s = std::stod(value()) * 1e-3;
     else if (arg == "--profile-frontend")
       config.profile_frontend = true;
     else if (arg == "--record-optimization-stages")
@@ -381,10 +394,28 @@ int RunEuroc(int argc, char** argv) {
         folders.right.empty())
       throw std::invalid_argument(
           "Use --calibration, --left-dir and --right-dir together");
-    const auto rig = LoadStereoCalibration(calibration);
+    auto rig = LoadStereoCalibration(calibration);
     if (mode_explicit && rig.image_mode != config.image_mode)
       throw std::invalid_argument(
           "--image-mode conflicts with the calibration");
+    if (config.rolling_shutter) {
+      if (!rig.rolling_shutter)
+        throw std::invalid_argument(
+            "--rolling-shutter requires a rolling_shutter section in " +
+            calibration.string());
+      if (config.rolling_shutter_row_delay_s) {
+        rig.rolling_shutter->left_row_delay_s =
+            rig.rolling_shutter->right_row_delay_s =
+                *config.rolling_shutter_row_delay_s;
+      }
+      if (config.rolling_shutter_time_offset_s) {
+        rig.rolling_shutter->left_time_offset_s =
+            rig.rolling_shutter->right_time_offset_s =
+                *config.rolling_shutter_time_offset_s;
+      }
+    } else {
+      rig.rolling_shutter.reset();
+    }
     config.image_mode = rig.image_mode;
     sequence =
         std::make_shared<const StereoSequence>(OpenStereoFolders(folders, rig));
@@ -442,7 +473,8 @@ int RunEuroc(int argc, char** argv) {
       std::this_thread::sleep_until(next);
       next = Clock::now() + interval;
     };
-    hooks.frame_images = [&](const StereoImages& images, const StereoFrame& frame,
+    hooks.frame_images = [&](const StereoImages& images,
+                             const StereoFrame& frame,
                              const FrameDiagnostics& diagnostics) {
       WriteLiveFrame(preview_directory, records, images, frame, diagnostics);
     };

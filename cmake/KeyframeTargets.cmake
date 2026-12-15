@@ -68,6 +68,7 @@ add_library(tiger_vslam_stereo STATIC
   src/camera/pinhole_camera.cpp
   src/camera/fisheye/camera_model.cpp
   src/io/euroc_reader.cpp
+  src/io/rolling_shutter.cpp
   src/io/stereo_input.cpp
   src/io/stereo_image_prefetch.cpp
   src/io/image_input_log.cpp

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <opencv2/core.hpp>
@@ -11,7 +12,6 @@
 #include "tiger_vslam/bundle_worker.h"
 #include "tiger_vslam/cross_keyframe_landmarks.h"
 #include "tiger_vslam/euroc_keyframe_mapping.h"
-#include "tiger_vslam/mono_initializer.h"
 #include "tiger_vslam/euroc_long_term_pipeline.h"
 #include "tiger_vslam/euroc_pipeline_finish.h"
 #include "tiger_vslam/euroc_pipeline_updates.h"
@@ -23,6 +23,7 @@
 #include "tiger_vslam/local_ba_controller.h"
 #include "tiger_vslam/local_mapping_worker.h"
 #include "tiger_vslam/map_export.h"
+#include "tiger_vslam/mono_initializer.h"
 #include "tiger_vslam/online_odometry.h"
 #include "tiger_vslam/runtime_cancellation.h"
 #include "tiger_vslam/stereo.h"
@@ -88,6 +89,50 @@ static void ProcessStereo(const StereoSequence& reader,
        {"landmark_quality.json", "landmark_quality.json.pending",
         "landmark_quality.csv", "landmark_maintenance.csv"})
     std::filesystem::remove(output / name);
+  if (const auto& rolling_shutter = reader.rollingShutter()) {
+    const auto& timestamps = reader.timestamps();
+    std::vector<double> shifts;
+    shifts.reserve(timestamps.size() * 2);
+    int covered = 0;
+    const int sides = reader.monocular() ? 1 : 2;
+    for (const int64_t stamp : timestamps) {
+      if (stamp >= rolling_shutter->firstTimestampNs() &&
+          stamp <= rolling_shutter->lastTimestampNs())
+        ++covered;
+      for (int side = 0; side < sides; ++side)
+        shifts.push_back(rolling_shutter->MaxPixelShift(side, stamp));
+    }
+    std::sort(shifts.begin(), shifts.end());
+    const auto percentile = [&](double q) {
+      if (shifts.empty()) return 0.0;
+      const size_t index = std::min(
+          shifts.size() - 1, static_cast<size_t>(q * (shifts.size() - 1)));
+      return shifts[index];
+    };
+    std::ofstream summary(output / "rs_summary.json");
+    if (summary) {
+      summary << std::setprecision(10);
+      summary << "{\"enabled\":true,\"row_delay_s\":["
+              << rolling_shutter->rowDelay(0);
+      if (sides > 1) summary << "," << rolling_shutter->rowDelay(1);
+      summary << "],\"time_offset_s\":[" << rolling_shutter->timeOffset(0);
+      if (sides > 1) summary << "," << rolling_shutter->timeOffset(1);
+      summary << "],\"imu_samples\":" << rolling_shutter->imuSamples()
+              << ",\"frames\":" << timestamps.size()
+              << ",\"imu_coverage_frames\":" << covered
+              << ",\"max_pixel_shift\":{\"median\":" << percentile(.5)
+              << ",\"p90\":" << percentile(.9)
+              << ",\"max\":" << (shifts.empty() ? 0.0 : shifts.back())
+              << "}}\n";
+    }
+    std::cout << "rolling_shutter: row_delay_s=" << rolling_shutter->rowDelay(0)
+              << " time_offset_s=" << rolling_shutter->timeOffset(0)
+              << " imu_samples=" << rolling_shutter->imuSamples()
+              << " frames=" << timestamps.size() << " covered=" << covered
+              << " max_shift_px(med/p90/max)=" << percentile(.5) << "/"
+              << percentile(.9) << "/" << (shifts.empty() ? 0.0 : shifts.back())
+              << std::endl;
+  }
   const auto started = std::chrono::steady_clock::now();
   std::unique_ptr<StereoSupportLog> support_log;
   if (config.support_diagnostics)
@@ -100,7 +145,8 @@ static void ProcessStereo(const StereoSequence& reader,
          "snapshot_frames,snapshot_points,snapshot_observations,"
          "observations_dropped,projection_attempts,added_observations,"
          "skipped_hosts,truncated,soft_time_exceeded,quality_ranked_frames,"
-         "orb_appearance_compared,orb_appearance_rejected,orb_corners_redetected,"
+         "orb_appearance_compared,orb_appearance_rejected,orb_corners_"
+         "redetected,"
          "orb_anchor_changes,orb_geometry_retained\n";
   const auto write_budget = [&](const TrackingResult& result) {
     const auto& w = result.work;
@@ -111,11 +157,10 @@ static void ProcessStereo(const StereoSequence& reader,
                << w.snapshot_observations << "," << w.observations_dropped
                << "," << w.projection_attempts << "," << w.added_observations
                << "," << w.skipped_hosts << "," << w.truncated << ","
-               << w.soft_time_exceeded << "," << w.quality_ranked_frames
-               << "," << w.orb_appearance_compared << "," << w.orb_appearance_rejected
-               << "," << w.orb_corners_redetected
-               << "," << w.orb_anchor_changes << "," << w.orb_geometry_retained
-               << "\n";
+               << w.soft_time_exceeded << "," << w.quality_ranked_frames << ","
+               << w.orb_appearance_compared << "," << w.orb_appearance_rejected
+               << "," << w.orb_corners_redetected << "," << w.orb_anchor_changes
+               << "," << w.orb_geometry_retained << "\n";
     budget_log.flush();
   };
   std::unique_ptr<PipelineDiagnostics> diagnostics_log;
@@ -311,8 +356,8 @@ static void ProcessStereo(const StereoSequence& reader,
             auto next = reader.Read(check);
             verified.id = check;
             verified.timestamp = reader.timestamps()[check];
-            verified.observations = frontend.Track(
-                last_image.left, next.left, verified.observations);
+            verified.observations = frontend.Track(last_image.left, next.left,
+                                                   verified.observations);
             publisher.Stamp(verified, next.left_exposure_seconds);
             supported = verified.observations.size() >= minimum_support &&
                         optimizer.Track(verified, seed_map) &&
@@ -338,7 +383,8 @@ static void ProcessStereo(const StereoSequence& reader,
     }
     if (init_frame < 0)
       throw std::runtime_error(
-          "Monocular initialization found no pair with sustained tracking support");
+          "Monocular initialization found no pair with sustained tracking "
+          "support");
     // Keep input frame IDs without publishing poses for unused images.
     std::vector<StereoFrame> frames(init_frame + 1);
     for (int i = 0; i <= init_frame; ++i) {
@@ -390,7 +436,8 @@ static void ProcessStereo(const StereoSequence& reader,
     std::cout << "[mono] initialized at frame " << init_frame
               << " points=" << init.triangulated << "\n";
   }
-  const int first_frame = static_cast<int>(read_map(ReadMapMessage{}).frame_count);
+  const int first_frame =
+      static_cast<int>(read_map(ReadMapMessage{}).frame_count);
   const size_t capacity =
       std::max(size_t{1},
                std::min(StereoImagePrefetcher::CapacityForDimensions(
@@ -470,9 +517,8 @@ static void ProcessStereo(const StereoSequence& reader,
     FrameTrackingCallbacks callbacks;
     callbacks.prepare = stamp;
     const bool publish_map =
-        hooks.frame &&
-        (id + 1 == count || !hooks.frame_snapshot_requested ||
-         hooks.frame_snapshot_requested(id));
+        hooks.frame && (id + 1 == count || !hooks.frame_snapshot_requested ||
+                        hooks.frame_snapshot_requested(id));
     callbacks.capture_candidates =
         publish_map || hooks.frame_images || hooks.display_frame;
     callbacks.deadline = MakeFrontendDeadline(
@@ -583,7 +629,8 @@ static void ProcessStereo(const StereoSequence& reader,
     }
     message.capture_points =
         bool(support_log) || tracked.tracking.frame.id == 0;
-    message.capture_display_map = hooks.display_frame &&
+    message.capture_display_map =
+        hooks.display_frame &&
         (id == first_frame || id + 1 == count || !hooks.display_map_requested ||
          hooks.display_map_requested(id));
     message.after_admission = [&] {
@@ -668,7 +715,8 @@ static void ProcessStereo(const StereoSequence& reader,
       ReadMapMessage summary_request;
       summary_request.frames = true;
       summary_request.points = summary_request.keyframes = publish_map;
-      summary_request.landmark_display = publish_map && bool(hooks.landmark_display);
+      summary_request.landmark_display =
+          publish_map && bool(hooks.landmark_display);
       auto summary = read_map(std::move(summary_request));
       frames_copy = std::move(summary.frames);
       points_copy = std::move(summary.points);
@@ -689,7 +737,8 @@ static void ProcessStereo(const StereoSequence& reader,
           std::chrono::duration<double, std::milli>(
               std::chrono::steady_clock::now() - frame_started)
               .count();
-      if (publish_map || hooks.frame_summary || hooks.frame_images || hooks.display_frame) {
+      if (publish_map || hooks.frame_summary || hooks.frame_images ||
+          hooks.display_frame) {
         diagnostics.backend =
             RuntimeBackendDiagnostics{snapshot_wait_ms, commit_wait_ms,
                                       snapshot_value->resources.optimization};
@@ -702,8 +751,8 @@ static void ProcessStereo(const StereoSequence& reader,
         if (hooks.display_frame) {
           if (result.display_map) display_map = std::move(result.display_map);
           result.committed.pose = result.published_row.pose;
-          auto display_frame = std::make_shared<const StereoFrame>(
-              std::move(result.committed));
+          auto display_frame =
+              std::make_shared<const StereoFrame>(std::move(result.committed));
           hooks.display_frame({images, display_frame,
                                std::move(previous_display_frame),
                                std::move(diagnostics), display_map,
@@ -790,7 +839,12 @@ void ProcessEuroc(const std::filesystem::path& dataset,
                   const std::filesystem::path& output,
                   const StereoConfig& requested, const PipelineHooks& hooks) {
   const auto config = ValidateStereoPipelineConfig(requested);
-  const StereoSequence sequence(dataset, config.image_mode, config.monocular);
+  RollingShutterOptions rolling_shutter;
+  rolling_shutter.enabled = config.rolling_shutter;
+  rolling_shutter.row_delay_s = config.rolling_shutter_row_delay_s;
+  rolling_shutter.time_offset_s = config.rolling_shutter_time_offset_s;
+  const StereoSequence sequence(dataset, config.image_mode, config.monocular,
+                                rolling_shutter);
   ProcessStereo(sequence, dataset, output, config, hooks);
 }
 
@@ -800,7 +854,8 @@ void RunStereo(const StereoSequence& sequence,
   auto config = requested;
   config.image_mode = sequence.imageMode();
   if (config.monocular && !sequence.monocular())
-    throw std::invalid_argument("A monocular run requires a monocular sequence");
+    throw std::invalid_argument(
+        "A monocular run requires a monocular sequence");
   config.monocular = sequence.monocular();
   if (config.inertial_adjustment || config.inertial_initialization ||
       config.inertial_stationary)

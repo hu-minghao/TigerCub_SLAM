@@ -45,6 +45,13 @@ python3 scripts/prepare_worldcode_stereo.py \
 输出 `<out>/left|right/*.png`、`stereo.csv`（左侧逐帧时间戳）与 `stereo.yaml`。
 fpv 对基线约 59.7 mm；左右帧时间戳偏差 < 0.5 ms，`_960.json` 可直接配对。
 
+脚本同时解析该对的 `datacore_record/*_imu.record`（fpv → `fpv_imu.record`/`fpv-imu`，
+手部 → `left_imu.record`/`gripper-left-imu`、`right_imu.record`/`gripper-right-imu`），
+写出 `mav0/imu0/data.csv` + `mav0/imu0/sensor.yaml`（`T_BS = T_body_from_imu`），并在
+cam0/cam1 `sensor.yaml` 与 `stereo.yaml` 写入卷帘参数 `row_delay`（每图像行秒数，
+默认全分辨率 `--rs-row-delay-fullres-us 19.02` 按 `--scale` 换算）和 `time_offset`
+（帧时间戳→光学中心偏移，默认 −17.1 ms，可用 `--rs-time-offset-ms` 指定）。
+
 ## 4. 带界面运行
 
 ```bash
@@ -85,6 +92,24 @@ python3 scripts/prepare_worldcode_stereo.py \
 ATE 0.38 cm）。注意 mocap 真值 TUM 的四元数是 `qx qy qz qw`，而 mav0 的
 `state_groundtruth_estimate0/data.csv` 要求 `q_RS_w q_RS_x q_RS_y q_RS_z`，脚本负责换序；
 顺序错了界面仍能跑，但 RPE 会虚高（曾出现 4.79 cm / 7.95°）。
+
+## 4.2 卷帘快门动态去畸变（`--rolling-shutter`）
+
+ISuit-V3 相机为卷帘快门，快速转动时帧内各行曝光时刻不同。实现与用法见
+[`docs/rolling-shutter.md`](../rolling-shutter.md)：`StereoSequence::Read` 用 IMU 陀螺
+积分出的相机系角速度对每帧图像做逐行旋转校正（回到主点行参考系的全球快门图），
+下游 KLT 跟踪、三角化、BA 与界面自动一致。默认关闭，加 `--rolling-shutter` 启用：
+
+```bash
+./build/extras/tiger_vslam --euroc-dir <out>/mav0 \
+  --image-mode raw --anchor-tracking --stereo-cycle \
+  --rolling-shutter --gui --autoplay --output <run_dir>
+```
+
+本数据实测（全分辨率 19.02 µs/行；fpv/lh/rh 的 time_offset 取 −16.0/−12.25/−13.25 ms）：
+右手 2 s RPE 平移 2.47→1.39 cm、ATE 3.09→1.82 cm；FPV 平移 0.387→0.331 cm、
+ATE 0.395→0.367 cm；左手平均跟踪帧数 292→299（仍会跟丢），平移 RPE 2.76→2.56 cm。
+开启后运行目录会写 `rs_summary.json`，记录 τ、时间偏移、IMU 覆盖与各帧最大像素位移统计。
 
 ## 5. 本机编译注意
 

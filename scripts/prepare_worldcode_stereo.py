@@ -15,6 +15,10 @@ This script:
 2. Writes `stereo.csv` from the left camera's per-frame timestamps.
 3. Fetches the official calibration YAML (or reuses `--calib-yaml`) and writes
    `stereo.yaml` for `tiger_vslam --calibration`.
+4. Parses the pair's IMU `datacore_record/*.record` and writes `mav0/imu0`
+   (data.csv + sensor.yaml with T_body_from_imu) plus rolling-shutter metadata
+   (`row_delay`, `time_offset`) on cam0/cam1 and in `stereo.yaml`; pass
+   `--rolling-shutter` to `tiger_vslam` to enable the RS correction.
 
 Camera pairs (`--pair`):
 
@@ -36,6 +40,7 @@ Example:
 import argparse
 import json
 import re
+import struct
 import subprocess
 import sys
 import urllib.request
@@ -54,6 +59,156 @@ PAIRS = {
     "left-hand": ("camera-rtsp-ll-hand", "camera-rtsp-lr-hand"),
     "right-hand": ("camera-rtsp-rl-hand", "camera-rtsp-rr-hand"),
 }
+
+# per-pair IMU: (record basename, calibration imu name, gyro scale, accel scale).
+# fpv uses rk_fpv_imu raw counts (16.4 LSB/(deg/s), 4096 LSB/g); hand IMUs are SI.
+IMUS = {
+    "fpv": ("fpv_imu.record", "fpv-imu",
+            0.0010642251536550791, 9.80665 / 4096.0),
+    "left-hand": ("left_imu.record", "gripper-left-imu", 1.0, 1.0),
+    "right-hand": ("right_imu.record", "gripper-right-imu", 1.0, 1.0),
+}
+
+
+# ------------------------------------------------------- CyberRT IMU record
+def _read_varint(data, i):
+    value = shift = 0
+    while True:
+        byte = data[i]
+        i += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, i
+        shift += 7
+
+
+def _parse_fields(data):
+    out = []
+    i = 0
+    while i < len(data):
+        try:
+            tag, i = _read_varint(data, i)
+        except IndexError:
+            break
+        field, wire = tag >> 3, tag & 7
+        if wire == 0:
+            value, i = _read_varint(data, i)
+        elif wire == 2:
+            length, i = _read_varint(data, i)
+            value = data[i:i + length]
+            i += length
+        elif wire == 1:
+            value = struct.unpack('<d', data[i:i + 8])[0]
+            i += 8
+        elif wire == 5:
+            value = struct.unpack('<f', data[i:i + 4])[0]
+            i += 4
+        else:
+            break
+        out.append((field, wire, value))
+    return out
+
+
+def _imu_payload(content, depth=0):
+    """Find the innermost ImuData message (timestamp, acc, gyro) in a message."""
+    if depth > 5:
+        return None
+    fields = {ff: (ww, vv) for ff, ww, vv in _parse_fields(content)}
+    if (3 in fields and fields[3][0] in (0, 1) and
+            4 in fields and 5 in fields and
+            isinstance(fields[4][1], bytes) and isinstance(fields[5][1], bytes)):
+        acc_fields = {ff: vv for ff, ww, vv in _parse_fields(fields[4][1])}
+        gyro_fields = {ff: vv for ff, ww, vv in _parse_fields(fields[5][1])}
+        return (int(fields[3][1]),
+                [gyro_fields.get(1), gyro_fields.get(2), gyro_fields.get(3)],
+                [acc_fields.get(1), acc_fields.get(2), acc_fields.get(3)])
+    for _, (_, value) in fields.items():
+        if isinstance(value, bytes):
+            found = _imu_payload(value, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def read_imu_record(path: Path):
+    """Parse a CyberRT IMU record -> (timestamps_ns, gyro, acc) sorted by time."""
+    if not path.exists():
+        raise FileNotFoundError(path)
+    full = path.read_bytes()
+    header_size = struct.unpack('<Q', full[8:16])[0]
+    header = {ff: vv for ff, ww, vv in _parse_fields(full[16:16 + header_size])}
+    index_pos = header.get(6)
+    if index_pos is None:
+        raise SystemExit(f"Unsupported record layout: {path}")
+    index = full[index_pos:]
+    size = struct.unpack('<Q', index[8:16])[0]
+    payload = index[16:16 + size]
+    bodies, channel_name, channel_msgs = [], None, 0
+    i = 0
+    while i < len(payload):
+        tag, i = _read_varint(payload, i)
+        if tag & 7 != 2:
+            break
+        length, i = _read_varint(payload, i)
+        sub = payload[i:i + length]
+        i += length
+        fields = {ff: vv for ff, ww, vv in _parse_fields(sub)}
+        oneof = next((ff for ff in (101, 102, 103) if ff in fields), None)
+        if oneof == 103:
+            bodies.append(fields.get(2))
+        elif oneof == 101:
+            channel = {ff: vv for ff, ww, vv in _parse_fields(fields.get(101))}
+            name, count = channel.get(2), channel.get(1) or 0
+            if count > channel_msgs:
+                channel_msgs = count
+                channel_name = name.decode() if isinstance(name, bytes) else name
+    stamps, gyros, accs = [], [], []
+    for pos in bodies:
+        size2 = struct.unpack('<Q', full[pos + 8:pos + 16])[0]
+        chunk = full[pos + 16:pos + 16 + size2]
+        i2 = 0
+        while i2 < len(chunk):
+            tag, i2 = _read_varint(chunk, i2)
+            if tag & 7 != 2:
+                break
+            length, i2 = _read_varint(chunk, i2)
+            sub = chunk[i2:i2 + length]
+            i2 += length
+            fields = {ff: vv for ff, ww, vv in _parse_fields(sub)}
+            name = fields.get(1)
+            if isinstance(name, bytes):
+                name = name.decode('utf-8', 'replace')
+            content = fields.get(3)
+            if isinstance(content, bytes) and name == channel_name:
+                found = _imu_payload(content)
+                if found is not None:
+                    stamps.append(found[0])
+                    gyros.append(found[1])
+                    accs.append(found[2])
+    if not stamps:
+        raise SystemExit(f"No IMU samples in {path}")
+    order = np.argsort(np.asarray(stamps, dtype=np.int64))
+    stamps = np.asarray(stamps, dtype=np.int64)[order]
+    gyro = np.asarray(gyros, dtype=float)[order]
+    acc = np.asarray(accs, dtype=float)[order]
+    keep = np.concatenate([[True], np.diff(stamps) > 0])
+    return stamps[keep], gyro[keep], acc[keep]
+
+
+def frame_transform(frames: dict, name: str, body_name: str) -> np.ndarray:
+    """Compose Ext entries along the ParentName chain from a child to body."""
+    transform = np.eye(4)
+    current = name
+    for _ in range(16):
+        if current == body_name:
+            return transform
+        entry = frames[current]
+        parent = entry.get("ParentName")
+        if not parent or parent not in frames:
+            raise SystemExit(f"Frame {name} has no calibration chain to {body_name}")
+        transform = extrinsic(entry) @ transform
+        current = parent
+    raise SystemExit(f"Calibration parent chain cycle at {name}")
 
 
 def parse_worldcode_name(path: Path):
@@ -148,12 +303,14 @@ def pick_video(datacore: Path, channel: str, want_width: int):
     return min(candidates, key=lambda item: item[0])[2:]
 
 
-def write_mav0(out: Path, stereo: dict, timestamps, gt_tum):
+def write_mav0(out: Path, stereo: dict, timestamps, gt_tum, rolling_shutter=None):
     """Write a EuRoC-style mav0/ layout so `--euroc-dir` runs show truth.
 
     cam0 T_BS is identity: the body frame is defined as the left camera, which
     is also the coordinate frame of the exported trajectory and of the mocap
     camera-center truth. Images are symlinked to the prepared folders.
+    When rolling_shutter is given it also writes imu0/data.csv + sensor.yaml
+    (T_BS = T_body_from_imu) and per-camera row_delay / time_offset metadata.
     """
     mav0 = out / "mav0"
     for side, key, folder in (("cam0", "cam0", "left"), ("cam1", "cam1", "right")):
@@ -175,6 +332,11 @@ def write_mav0(out: Path, stereo: dict, timestamps, gt_tum):
                 f"distortion_coefficients: {inline(camera['distortion'])}\n")
             stream.write(f"resolution: {inline(camera['resolution'])}\n")
             stream.write(f"T_BS:\n  data: {inline(transform.reshape(-1))}\n")
+            if rolling_shutter is not None:
+                stream.write(
+                    f"row_delay: {rolling_shutter['row_delay_s']!r}\n")
+                stream.write(
+                    f"time_offset: {rolling_shutter['time_offset_s']!r}\n")
         with open(directory / "data.csv", "w") as stream:
             stream.write("#timestamp [ns],filename\n")
             for index, stamp in enumerate(timestamps):
@@ -190,6 +352,35 @@ def write_mav0(out: Path, stereo: dict, timestamps, gt_tum):
                         stale.unlink()
                     link.rmdir()
             link.symlink_to((out / folder).resolve())
+    if rolling_shutter is not None:
+        imu_dir = mav0 / "imu0"
+        imu_dir.mkdir(parents=True, exist_ok=True)
+        with open(imu_dir / "data.csv", "w") as stream:
+            stream.write(
+                "#timestamp [ns],w_RS_S_x [rad s^-1],w_RS_S_y [rad s^-1],"
+                "w_RS_S_z [rad s^-1],a_RS_S_x [m s^-2],a_RS_S_y [m s^-2],"
+                "a_RS_S_z [m s^-2]\n")
+            for stamp, gyro, acc in rolling_shutter["imu_rows"]:
+                stream.write(
+                    f"{stamp}," +
+                    ",".join(repr(float(v)) for v in (*gyro, *acc)) + "\n")
+        with open(imu_dir / "sensor.yaml", "w") as stream:
+            stream.write("T_BS:\n  data: [" +
+                         ", ".join(repr(float(v)) for v in
+                                   np.asarray(rolling_shutter["body_from_imu"],
+                                              dtype=float).reshape(-1)) + "]\n")
+            stream.write("rate_hz: 200\n")
+            stream.write("gyroscope_noise_density: " +
+                         repr(float(rolling_shutter["noise"]["gyro"])) + "\n")
+            stream.write("accelerometer_noise_density: " +
+                         repr(float(rolling_shutter["noise"]["acc"])) + "\n")
+            stream.write("gyroscope_random_walk: " +
+                         repr(float(rolling_shutter["noise"]["gyro_walk"])) + "\n")
+            stream.write("accelerometer_random_walk: " +
+                         repr(float(rolling_shutter["noise"]["acc_walk"])) + "\n")
+        print(f"[imu] {len(rolling_shutter['imu_rows'])} samples -> "
+              f"{imu_dir / 'data.csv'} (row_delay={rolling_shutter['row_delay_s']:.3e}s, "
+              f"time_offset={rolling_shutter['time_offset_s'] * 1e3:+.2f}ms)")
     if gt_tum is None:
         return None
     truth_dir = mav0 / "state_groundtruth_estimate0"
@@ -220,6 +411,44 @@ def write_mav0(out: Path, stereo: dict, timestamps, gt_tum):
     return mav0
 
 
+def build_rolling_shutter(args, worldcode: Path, calibration: dict,
+                          cameras: dict, body_name: str, pair: str,
+                          scale: float):
+    """Parse the pair's IMU record and assemble rolling-shutter metadata."""
+    record_name, imu_name, gyro_scale, acc_scale = IMUS[pair]
+    record = worldcode / "datacore_record" / record_name
+    if not record.exists():
+        print(f"[rs] no {record}; skipping rolling-shutter metadata")
+        return None
+    imus = {entry["name"]: entry["calibration"]
+            for entry in calibration.get("sensors", {}).get("imu", [])}
+    if imu_name not in imus:
+        print(f"[rs] calibration has no IMU {imu_name}; skipping")
+        return None
+    stamps, gyro, acc = read_imu_record(record)
+    gyro = gyro * gyro_scale
+    acc = acc * acc_scale
+    frames = dict(cameras)
+    frames.update(imus)
+    body_from_imu = frame_transform(frames, imu_name, body_name)
+    noise = imus[imu_name].get("Noise") or {}
+    return {
+        # row_delay is seconds per image row at the prepared image resolution
+        "row_delay_s": (args.rs_row_delay_us * 1e-6) / scale,
+        "time_offset_s": args.rs_time_offset_ms * 1e-3,
+        "imu_rows": [(int(stamp), g, a)
+                     for stamp, g, a in zip(stamps, gyro.tolist(), acc.tolist())],
+        "body_from_imu": body_from_imu,
+        "imu_name": imu_name,
+        "noise": {
+            "gyro": noise.get("GyroscopeNoiseDensity", 0.005),
+            "acc": noise.get("AccelerometerNoiseDensity", 0.01),
+            "gyro_walk": noise.get("GyroscopeRandomWalk", 4.0e-6),
+            "acc_walk": noise.get("AccelerometerRandomWalk", 0.0002),
+        },
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--worldcode", required=True, type=Path)
@@ -248,6 +477,15 @@ def main():
                         help="keep only the first N frame pairs (0 = all)")
     parser.add_argument("--keep-frames", action="store_true",
                         help="reuse frames already present in the output folders")
+    parser.add_argument("--rs-row-delay-fullres-us", "--rs-row-delay-us",
+                        dest="rs_row_delay_us", type=float, default=19.02,
+                        help="rolling-shutter row delay at full resolution "
+                             "(us per sensor row, default 19.02 = physical "
+                             "1920x1536 readout 29.2 ms; scaled by --scale for "
+                             "the prepared image rows)")
+    parser.add_argument("--rs-time-offset-ms", type=float, default=-17.1,
+                        help="offset from frame timestamp to optical center / "
+                             "center-row exposure time (ms, default -17.1)")
     args = parser.parse_args()
 
     datacore = args.worldcode / "datacore_data"
@@ -327,6 +565,8 @@ def main():
     body_left = body_from_camera(cameras, left_channel, left_channel)
     body_right = body_from_camera(cameras, right_channel, left_channel)
     baseline = np.linalg.norm(body_right[:3, 3] - body_left[:3, 3])
+    rs = build_rolling_shutter(args, args.worldcode, calibration, cameras,
+                               left_channel, args.pair, scale)
     stereo = {
         "version": 1,
         "image_mode": "raw",
@@ -335,6 +575,14 @@ def main():
         "T_body_from_cam0": body_left.tolist(),
         "T_body_from_cam1": body_right.tolist(),
     }
+    if rs is not None:
+        stereo["rolling_shutter"] = {
+            "row_delay_s": float(rs["row_delay_s"]),
+            "time_offset_s": float(rs["time_offset_s"]),
+            "imu_csv": "mav0/imu0/data.csv",
+            "T_body_from_imu": np.asarray(rs["body_from_imu"]).tolist(),
+            "gyro_bias": [0.0, 0.0, 0.0],
+        }
     with open(args.out / "stereo.yaml", "w") as stream:
         yaml.safe_dump(stereo, stream, sort_keys=False)
 
@@ -342,7 +590,7 @@ def main():
         with open(args.out / "calibration_official.yaml", "w") as stream:
             yaml.safe_dump(calibration, stream, sort_keys=False)
 
-    mav0 = write_mav0(args.out, stereo, timestamps, args.gt_tum)
+    mav0 = write_mav0(args.out, stereo, timestamps, args.gt_tum, rs)
 
     print(f"[calib] baseline {baseline * 1000:.1f} mm, image {width}x{height}")
     print(f"[done] dataset ready: {args.out}")
@@ -351,9 +599,10 @@ def main():
           f"{args.out}/right --timestamps {args.out}/stereo.csv --image-mode raw "
           f"--anchor-tracking --stereo-cycle --gui --autoplay")
     if mav0 is not None:
+        rs_flag = " --rolling-shutter" if rs is not None else ""
         print(f"       gui with truth: ./build/extras/tiger_vslam --euroc-dir "
-              f"{mav0} --image-mode raw --anchor-tracking --stereo-cycle "
-              f"--gui --autoplay --output {args.out}/gui_online")
+              f"{mav0} --image-mode raw --anchor-tracking --stereo-cycle"
+              f"{rs_flag} --gui --autoplay --output {args.out}/gui_online")
     return 0
 
 
