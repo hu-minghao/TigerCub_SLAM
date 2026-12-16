@@ -10,6 +10,7 @@
 #include "tiger_vslam/stereo_anchor.h"
 #include "tiger_vslam/stereo_local_map.h"
 #include "tiger_vslam/stereo_temporal_cycle.h"
+#include "tiger_vslam/track_ray_outlier.h"
 #include "tiger_vslam/tracking_result.h"
 
 namespace keyframe {
@@ -76,6 +77,7 @@ class FrameTracker {
   RecentMapTracker local_map_;
   Relocalizer relocalizer_;
   TemporalOrbAppearance temporal_appearance_;
+  TrackRayOutlierFilter track_ray_filter_;
   struct MapPatch {
     cv::Point2f pixel;
     cv::Mat patch;

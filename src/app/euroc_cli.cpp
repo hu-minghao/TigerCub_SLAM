@@ -119,6 +119,8 @@ int RunEuroc(int argc, char** argv) {
              "--map-vocabulary FILE "
              "--rolling-shutter --no-rolling-shutter "
              "--rs-row-delay-us US --rs-time-offset-ms MS "
+             "--track-ray-check --no-track-ray-check "
+             "--track-ray-threshold-deg DEG --track-ray-window-s SEC "
              "--profile-frontend "
              "--record-online-odometry --record-optimization-stages "
              "--loop-vocabulary FILE "
@@ -157,6 +159,7 @@ int RunEuroc(int argc, char** argv) {
       config.map_vocabulary.clear();
       config.stereo_temporal_cycle = false;
       config.local_map_tracking = false;
+      config.track_ray_check = false;
     } else if (arg == "--euroc-dir")
       dataset = value();
     else if (arg == "--left-dir")
@@ -291,6 +294,14 @@ int RunEuroc(int argc, char** argv) {
       config.backend_threads = std::stoi(value());
     else if (arg == "--loop-features")
       config.loop_features = std::stoi(value());
+    else if (arg == "--track-ray-check")
+      config.track_ray_check = true;
+    else if (arg == "--no-track-ray-check")
+      config.track_ray_check = false;
+    else if (arg == "--track-ray-threshold-deg")
+      config.track_ray_threshold_deg = std::stod(value());
+    else if (arg == "--track-ray-window-s")
+      config.track_ray_window_s = std::stod(value());
     else if (arg == "--rolling-shutter")
       config.rolling_shutter = true;
     else if (arg == "--no-rolling-shutter")

@@ -39,6 +39,12 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   if (config.temporal_orb_max_hamming < 0 ||
       config.temporal_orb_max_hamming > kTemporalOrbDescriptorBits)
     throw std::invalid_argument("--lk-orb-threshold must be between 0 and 256");
+  if (!std::isfinite(config.track_ray_threshold_deg) ||
+      config.track_ray_threshold_deg <= 0 ||
+      config.track_ray_threshold_deg > 10 ||
+      !std::isfinite(config.track_ray_window_s) ||
+      config.track_ray_window_s <= 0 || config.track_ray_window_s > 2)
+    throw std::invalid_argument("Invalid track ray outlier filter options");
   const bool live = IsLiveStereoMapping(config);
   if (config.monocular) {
     if (!live ||

@@ -47,6 +47,7 @@ add_library(tiger_vslam_stereo STATIC
   include/tiger_vslam/keyframe_policy.h
   include/tiger_vslam/local_mapping_types.h
   src/frontend/frame_tracker.cpp
+  src/frontend/track_ray_outlier.cpp
   src/frontend/temporal_orb_appearance.cpp
   src/frontend/mono_initializer.cpp
   include/tiger_vslam/mono_initializer.h

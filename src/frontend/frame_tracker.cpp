@@ -22,7 +22,9 @@ FrameTracker::FrameTracker(
       optimizer_(camera, factory_, config_.tracking_budget),
       anchors_(camera, parallel, raw_context),
       local_map_(camera, raw_context, factory_, config_.tracking_budget,
-                 raw_context ? parallel : nullptr) {
+                 raw_context ? parallel : nullptr),
+      track_ray_filter_(TrackRayOutlierOptions{
+          config_.track_ray_window_s, config_.track_ray_threshold_deg}) {
   const bool raw = config_.image_mode == StereoImageMode::kRawModel;
   if (!factory_ || !factory_->geometry() || !factory_->noise() ||
       raw != bool(raw_context) ||
@@ -466,6 +468,16 @@ FrameTrackingOutput FrameTracker::Process(
       frontend_.RefillTemporalCandidates(images.left, frame.observations, capacity);
   }
   stamp(frame);
+  if (config_.track_ray_check && factory_->geometry() && !expired() &&
+      !frame.observations.empty()) {
+    const auto stats = track_ray_filter_.Filter(
+        frame, *snapshot, *factory_->geometry()->workingModel());
+    work.track_ray_checked = stats.observations_checked;
+    work.track_ray_rejected = stats.observations_rejected;
+    work.track_ray_right_cleared = stats.right_rays_cleared;
+    if (stats.observations_rejected || stats.right_rays_cleared)
+      cohort = CaptureTrackingCohort(frame);
+  }
   if (callbacks.capture_candidates) diagnostics.accepted = frame.observations;
 
   // DescribeTracking copies the final frame before assignment replaces storage.

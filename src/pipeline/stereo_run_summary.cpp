@@ -160,6 +160,9 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"ba_iterations\":" << EffectiveLocalBaIterations(config)
       << ",\"temporal_orb_check\":" << (config.temporal_orb_check ? "true" : "false")
       << ",\"temporal_orb_max_hamming\":" << config.temporal_orb_max_hamming
+      << ",\"track_ray_check\":" << (config.track_ray_check ? "true" : "false")
+      << ",\"track_ray_threshold_deg\":" << config.track_ray_threshold_deg
+      << ",\"track_ray_window_s\":" << config.track_ray_window_s
       << ",\"global_iterations\":" << config.global_iterations
       << ",\"ordinary_refine_ms\":" << c.ordinary_refine_ms
       << ",\"final_loop_refinement_committed\":"

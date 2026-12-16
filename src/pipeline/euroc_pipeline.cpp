@@ -147,7 +147,8 @@ static void ProcessStereo(const StereoSequence& reader,
          "skipped_hosts,truncated,soft_time_exceeded,quality_ranked_frames,"
          "orb_appearance_compared,orb_appearance_rejected,orb_corners_"
          "redetected,"
-         "orb_anchor_changes,orb_geometry_retained\n";
+         "orb_anchor_changes,orb_geometry_retained,"
+         "track_ray_checked,track_ray_rejected,track_ray_right_cleared\n";
   const auto write_budget = [&](const TrackingResult& result) {
     const auto& w = result.work;
     budget_log << result.frame.id << "," << result.map_version.value_or(0)
@@ -160,7 +161,9 @@ static void ProcessStereo(const StereoSequence& reader,
                << w.soft_time_exceeded << "," << w.quality_ranked_frames << ","
                << w.orb_appearance_compared << "," << w.orb_appearance_rejected
                << "," << w.orb_corners_redetected << "," << w.orb_anchor_changes
-               << "," << w.orb_geometry_retained << "\n";
+               << "," << w.orb_geometry_retained << "," << w.track_ray_checked
+               << "," << w.track_ray_rejected << ","
+               << w.track_ray_right_cleared << "\n";
     budget_log.flush();
   };
   std::unique_ptr<PipelineDiagnostics> diagnostics_log;

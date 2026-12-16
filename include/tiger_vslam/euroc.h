@@ -147,6 +147,10 @@ struct StereoConfig {
   // row) and timestamp->optical-centre offset (seconds); unset uses metadata.
   std::optional<double> rolling_shutter_row_delay_s;
   std::optional<double> rolling_shutter_time_offset_s;
+  // Temporal world-ray smoothness outlier gate (see track_ray_outlier.h).
+  bool track_ray_check = true;
+  double track_ray_threshold_deg = 1.0;
+  double track_ray_window_s = 0.25;
 };
 struct BundleTiming {
   double build_ms = 0;
