@@ -510,6 +510,7 @@ def main():
 
     left_size = cameras[left_channel]["ImageSize"]
     want_width = int(round(left_size[0] * args.scale))
+    want_height = int(round(left_size[1] * args.scale))
     left_video, left_frames = pick_video(datacore, left_channel, want_width)
     right_video, right_frames = pick_video(datacore, right_channel, want_width)
     frame_count = min(len(left_frames), len(right_frames))
@@ -517,15 +518,25 @@ def main():
         frame_count = min(frame_count, args.max_frames)
     timestamps = [f["frame_timestamps_ns"] for f in left_frames[:frame_count]]
 
-    width, height = left_frames[0]["width"], left_frames[0]["height"]
-    if (right_frames[0]["width"], right_frames[0]["height"]) != (width, height):
+    native_width = left_frames[0]["width"]
+    native_height = left_frames[0]["height"]
+    if (right_frames[0]["width"], right_frames[0]["height"]) != (
+            native_width, native_height):
         raise SystemExit("Left and right videos have different resolutions")
+    width, height = want_width, want_height
+    if native_width < want_width or native_height < want_height:
+        raise SystemExit(
+            f"Wanted {want_width}x{want_height} larger than source "
+            f"{native_width}x{native_height}")
     scale = width / left_size[0]
+    resized = (native_width, native_height) != (width, height)
     print(f"[video] {left_video.name} + {right_video.name}: {frame_count} frames "
-          f"{width}x{height}")
+          f"{native_width}x{native_height} -> {width}x{height}")
 
     args.out.mkdir(parents=True, exist_ok=True)
     left_dir, right_dir = args.out / "left", args.out / "right"
+    video_filter = (f"scale={width}:{height},format=gray" if resized
+                    else "format=gray")
     for source, target in ((left_video, left_dir), (right_video, right_dir)):
         target.mkdir(exist_ok=True)
         existing = len(list(target.glob("*.png")))
@@ -535,7 +546,7 @@ def main():
         for stale in target.glob("*.png"):
             stale.unlink()
         command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i",
-                   str(source), "-vf", "format=gray", "-vsync", "0"]
+                   str(source), "-vf", video_filter, "-vsync", "0"]
         if args.max_frames > 0:
             command += ["-frames:v", str(args.max_frames)]
         command += ["-start_number", "0", str(target / "%06d.png")]

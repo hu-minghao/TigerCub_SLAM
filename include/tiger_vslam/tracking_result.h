@@ -27,7 +27,7 @@ struct TrackingWorkStatistics {
   size_t orb_corners_redetected = 0;
   size_t orb_anchor_changes = 0, orb_geometry_retained = 0;
   size_t track_ray_checked = 0, track_ray_rejected = 0;
-  size_t track_ray_right_cleared = 0;
+  size_t track_ray_right_cleared = 0, track_ray_bypassed = 0;
   bool truncated = false, soft_time_exceeded = false;
 };
 struct TrackingResult {

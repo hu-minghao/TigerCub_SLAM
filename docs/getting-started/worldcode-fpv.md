@@ -5,8 +5,10 @@
 
 ## 1. 数据对应关系
 
-worldcode 的 `datacore_data/` 每路相机都有三档编码：`<channel>.mp4`（原始）、`<channel>_960.mp4`、
-`<channel>_480.mp4`，并附 `<channel>_960.json` 逐帧索引（`frame_timestamps_ns`）。
+worldcode 的 `datacore_data/` 每路相机一般有 `<channel>.mp4`（原始）、`<channel>_960.mp4`、
+`<channel>_480.mp4` 多档编码，并附 `<channel>_960.json` 逐帧索引（`frame_timestamps_ns`）；
+部分 worldcode（如 `problem_viz` 下的数据）只有 1920×1536 原始 `mp4` + `.json`，此时
+脚本会按 `--scale` 用 ffmpeg 缩放到 960×768 再解码。
 标定分辨率是 1920×1536，`_960` 视频为 960×768，因此内参要按 0.5 缩放。
 
 可选双目对（`scripts/prepare_worldcode_stereo.py --pair`）：

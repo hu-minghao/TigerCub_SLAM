@@ -104,6 +104,115 @@ TrackRayOutlierStatistics TrackRayOutlierFilter::Filter(
   const bool mono = context.monocular();
   const int64_t window_ns =
       static_cast<int64_t>(std::llround(options_.window_s * 1e9));
+  struct Decision {
+    Observation observation;
+    bool valid = false;
+    bool reject_left = false;
+    bool reject_right = false;
+    bool right_cleared = false;
+    bool left_unassessable = false;
+    bool right_unassessable = false;
+    uint64_t left_key = 0, right_key = 0;
+    Sample left_sample{}, right_sample{};
+  };
+  std::vector<Decision> decisions;
+  decisions.reserve(frame.observations.size());
+  uint64_t left_assessable = 0, right_assessable = 0;
+  uint64_t left_rejected = 0, right_rejected = 0;
+  for (const auto& observation : frame.observations) {
+    Decision decision;
+    decision.observation = observation;
+    if (observation.binding && observation.binding->track) {
+      const uint64_t track = observation.binding->track;
+      decision.left_key = track << 1;
+      Eigen::Vector3d left_bearing;
+      if (!rig.UnprojectLeft({observation.pixel.x, observation.pixel.y},
+                             left_bearing) ||
+          !left_bearing.allFinite()) {
+        decision.valid = true;
+        decision.reject_left = true;
+        ++left_assessable;
+        ++left_rejected;
+      } else {
+        decision.valid = true;
+        left_bearing.normalize();
+        decision.left_sample = {frame.id, frame.timestamp, left_bearing};
+        const Eigen::Vector3d left_ray =
+            WorldRay(frame.pose, left_bearing);
+        const Verdict left = Evaluate(decision.left_key, decision.left_sample,
+                                      snapshot, window_ns, left_ray);
+        if (left == Verdict::kUnassessable) {
+          decision.left_unassessable = true;
+        } else {
+          ++left_assessable;
+          if (left == Verdict::kRejected) {
+            decision.reject_left = true;
+            ++left_rejected;
+          }
+        }
+      }
+      if (!mono && !decision.reject_left && observation.right >= 0 &&
+          observation.right_y >= 0) {
+        decision.right_key = decision.left_key | 1u;
+        Eigen::Vector3d right_bearing;
+        if (!rig.UnprojectRight({observation.right, observation.right_y},
+                                right_bearing) ||
+            !right_bearing.allFinite()) {
+          decision.right_cleared = true;
+        } else {
+          // right ray direction in the working left camera frame
+          right_bearing = rig.rotation().transpose() * right_bearing;
+          right_bearing.normalize();
+          decision.right_sample = {frame.id, frame.timestamp, right_bearing};
+          const Eigen::Vector3d right_ray =
+              WorldRay(frame.pose, right_bearing);
+          const Verdict right = Evaluate(decision.right_key,
+                                         decision.right_sample, snapshot,
+                                         window_ns, right_ray);
+          if (right == Verdict::kUnassessable) {
+            decision.right_unassessable = true;
+          } else {
+            ++right_assessable;
+            if (right == Verdict::kRejected) {
+              decision.reject_right = true;
+              decision.right_cleared = true;
+              ++right_rejected;
+            }
+          }
+        }
+      }
+    }
+    decisions.push_back(std::move(decision));
+  }
+  // Judge each side separately: right rays are usually clean, and pooling
+  // them would dilute a mass left-ray rejection (e.g. a bad pose frame).
+  const uint64_t min_assessable =
+      static_cast<uint64_t>(options_.bypass_min_assessable);
+  const auto mass_rejection = [&](uint64_t assessable, uint64_t rejected) {
+    return assessable >= min_assessable &&
+           static_cast<double>(rejected) >
+               options_.max_rejection_fraction *
+                   static_cast<double>(assessable);
+  };
+  const bool bypass = mass_rejection(left_assessable, left_rejected) ||
+                      mass_rejection(right_assessable, right_rejected);
+  const auto trim_history = [&] {
+    for (auto it = history_.begin(); it != history_.end();) {
+      auto& entries = it->second;
+      while (!entries.empty() &&
+             frame.timestamp - entries.front().timestamp_ns > window_ns)
+        entries.pop_front();
+      if (entries.empty())
+        it = history_.erase(it);
+      else
+        ++it;
+    }
+  };
+  if (bypass) {
+    stats.frames_bypassed = 1;
+    trim_history();
+    return stats;
+  }
   std::vector<Observation> kept;
   kept.reserve(frame.observations.size());
   const auto store = [&](uint64_t key, const Sample& sample) {
@@ -112,74 +221,34 @@ TrackRayOutlierStatistics TrackRayOutlierFilter::Filter(
     while (static_cast<int>(entries.size()) > options_.history)
       entries.pop_front();
   };
-  for (const auto& observation : frame.observations) {
-    if (!observation.binding || !observation.binding->track) {
-      kept.push_back(observation);
+  for (auto& decision : decisions) {
+    if (!decision.valid) {
+      kept.push_back(std::move(decision.observation));
       continue;
     }
-    const uint64_t track = observation.binding->track;
-    const uint64_t left_key = track << 1;
-    Eigen::Vector3d left_bearing;
-    if (!rig.UnprojectLeft({observation.pixel.x, observation.pixel.y},
-                           left_bearing) ||
-        !left_bearing.allFinite()) {
+    if (decision.reject_left) {
       ++stats.observations_rejected;
       continue;
     }
-    left_bearing.normalize();
-    Sample left_sample{frame.id, frame.timestamp, left_bearing};
-    const Eigen::Vector3d left_ray = WorldRay(frame.pose, left_bearing);
-    const Verdict left =
-        Evaluate(left_key, left_sample, snapshot, window_ns, left_ray);
-    if (left == Verdict::kRejected) {
-      ++stats.observations_rejected;
-      continue;
-    }
-    if (left == Verdict::kUnassessable)
+    if (decision.left_unassessable)
       ++stats.unassessable;
     else
       ++stats.observations_checked;
-    store(left_key, left_sample);
-    Observation accepted = observation;
-    if (!mono && accepted.right >= 0 && accepted.right_y >= 0) {
-      const uint64_t right_key = left_key | 1u;
-      Eigen::Vector3d right_bearing;
-      if (!rig.UnprojectRight({accepted.right, accepted.right_y},
-                              right_bearing) ||
-          !right_bearing.allFinite()) {
+    store(decision.left_key, decision.left_sample);
+    Observation accepted = std::move(decision.observation);
+    if (!mono && (accepted.right >= 0 || decision.right_cleared)) {
+      if (decision.right_cleared) {
         accepted.right = accepted.right_y = -1;
         ++stats.right_rays_cleared;
       } else {
-        // right ray direction in the working left camera frame
-        right_bearing = rig.rotation().transpose() * right_bearing;
-        right_bearing.normalize();
-        Sample right_sample{frame.id, frame.timestamp, right_bearing};
-        const Eigen::Vector3d right_ray = WorldRay(frame.pose, right_bearing);
-        const Verdict right =
-            Evaluate(right_key, right_sample, snapshot, window_ns, right_ray);
-        if (right == Verdict::kRejected) {
-          accepted.right = accepted.right_y = -1;
-          ++stats.right_rays_cleared;
-        } else {
-          if (right == Verdict::kAccepted) ++stats.right_rays_checked;
-          store(right_key, right_sample);
-        }
+        if (!decision.right_unassessable) ++stats.right_rays_checked;
+        store(decision.right_key, decision.right_sample);
       }
     }
     kept.push_back(std::move(accepted));
   }
   frame.observations = std::move(kept);
-  // Drop samples that can no longer be within any window.
-  for (auto it = history_.begin(); it != history_.end();) {
-    auto& entries = it->second;
-    while (!entries.empty() &&
-           frame.timestamp - entries.front().timestamp_ns > window_ns)
-      entries.pop_front();
-    if (entries.empty())
-      it = history_.erase(it);
-    else
-      ++it;
-  }
+  trim_history();
   return stats;
 }
 }  // namespace keyframe

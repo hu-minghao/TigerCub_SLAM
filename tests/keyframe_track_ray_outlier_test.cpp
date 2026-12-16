@@ -120,11 +120,46 @@ void RightRayKinkClearsOnlyRight() {
     history.push_back(frame);
   }
 }
+void MassRejectionBypassesFrame() {
+  Camera camera{500, 500, 320, 240, 0.1};
+  StereoModelContext context(camera, 640, 480);
+  TrackRayOutlierFilter filter;
+  const int64_t dt = 33000000;
+  std::vector<StereoFrame> history;
+  for (int i = 0; i < 5; ++i) {
+    const int64_t timestamp = dt * (i + 1);
+    StereoFrame frame;
+    frame.id = i;
+    frame.timestamp = timestamp;
+    frame.pose.rotation = Matrix3::Identity();
+    frame.pose.translation = Vector3(-0.02 * i, 0, 0);
+    for (int track = 0; track < 6; ++track) {
+      const Vector3 point(0.2 + 0.06 * track, 0.1 - 0.03 * track, 2.0);
+      auto synthetic =
+          MakeFrame(context, i, timestamp, 0.02 * i,
+                    static_cast<uint64_t>(100 + track), point,
+                    i == 4 ? 40.f : 0.f, 0.f);
+      frame.observations.push_back(synthetic.observation);
+    }
+    const auto stats = filter.Filter(
+        frame, *SnapshotOf(history, i), context);
+    if (i == 4) {
+      Check(stats.frames_bypassed == 1 && stats.observations_rejected == 0 &&
+                frame.observations.size() == 6,
+            "mass rejection must be bypassed instead of wiping the frame");
+    } else {
+      Check(stats.frames_bypassed == 0 && stats.observations_rejected == 0,
+            "smooth frames must not be bypassed");
+    }
+    history.push_back(frame);
+  }
+}
 }  // namespace
 int main() {
   try {
     LeftRayKinkIsRejected();
     RightRayKinkClearsOnlyRight();
+    MassRejectionBypassesFrame();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

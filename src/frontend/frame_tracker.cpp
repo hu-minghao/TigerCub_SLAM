@@ -475,6 +475,7 @@ FrameTrackingOutput FrameTracker::Process(
     work.track_ray_checked = stats.observations_checked;
     work.track_ray_rejected = stats.observations_rejected;
     work.track_ray_right_cleared = stats.right_rays_cleared;
+    work.track_ray_bypassed = stats.frames_bypassed;
     if (stats.observations_rejected || stats.right_rays_cleared)
       cohort = CaptureTrackingCohort(frame);
   }

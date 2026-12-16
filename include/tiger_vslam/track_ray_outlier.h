@@ -22,6 +22,11 @@ struct TrackRayOutlierOptions {
   int history = 8;
   // Most recent accepted samples used as prediction neighbours.
   int max_neighbours = 4;
+  // If a frame would reject more than this fraction of the assessable
+  // observations, the pose estimate is suspected and the frame is left
+  // unfiltered (keeps a bad pose from wiping the frame).
+  double max_rejection_fraction = 0.5;
+  int bypass_min_assessable = 4;
 };
 
 struct TrackRayOutlierStatistics {
@@ -30,6 +35,7 @@ struct TrackRayOutlierStatistics {
   uint64_t unassessable = 0;
   uint64_t right_rays_checked = 0;
   uint64_t right_rays_cleared = 0;
+  uint64_t frames_bypassed = 0;
 };
 
 // Temporal world-ray smoothness gate, migrated from sensehub-forge's
