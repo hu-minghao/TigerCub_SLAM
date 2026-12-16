@@ -194,8 +194,17 @@ TrackRayOutlierStatistics TrackRayOutlierFilter::Filter(
                options_.max_rejection_fraction *
                    static_cast<double>(assessable);
   };
-  const bool bypass = mass_rejection(left_assessable, left_rejected) ||
-                      mass_rejection(right_assessable, right_rejected);
+  const uint64_t total_frame_rejected = left_rejected + right_rejected;
+  const bool frame_wide_rejection =
+      total_frame_rejected >=
+          static_cast<uint64_t>(options_.min_frame_rejections) &&
+      !frame.observations.empty() &&
+      static_cast<double>(total_frame_rejected) / frame.observations.size() >
+          options_.max_frame_rejection_fraction;
+  const bool bypass =
+      mass_rejection(left_assessable, left_rejected) ||
+      mass_rejection(right_assessable, right_rejected) ||
+      frame_wide_rejection;
   const auto trim_history = [&] {
     for (auto it = history_.begin(); it != history_.end();) {
       auto& entries = it->second;

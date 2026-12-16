@@ -154,12 +154,48 @@ void MassRejectionBypassesFrame() {
     history.push_back(frame);
   }
 }
+void SparseRejectionIsBypassed() {
+  Camera camera{500, 500, 320, 240, 0.1};
+  StereoModelContext context(camera, 640, 480);
+  TrackRayOutlierFilter filter;
+  const int64_t dt = 33000000;
+  std::vector<StereoFrame> history;
+  for (int i = 0; i < 6; ++i) {
+    const int64_t timestamp = dt * (i + 1);
+    StereoFrame frame;
+    frame.id = i;
+    frame.timestamp = timestamp;
+    frame.pose.rotation = Matrix3::Identity();
+    frame.pose.translation = Vector3(-0.02 * i, 0, 0);
+    // Twenty smooth tracks; on frame 4, four of them (20% > 10%) kink.
+    for (int track = 0; track < 20; ++track) {
+      const Vector3 point(0.15 + 0.04 * track, -0.1 + 0.01 * (track % 7), 2.0);
+      const bool kink = i >= 4 && track < 4;
+      auto synthetic = MakeFrame(context, i, timestamp, 0.02 * i,
+                                 static_cast<uint64_t>(200 + track), point,
+                                 kink ? 40.f : 0.f, 0.f);
+      frame.observations.push_back(synthetic.observation);
+    }
+    const auto stats =
+        filter.Filter(frame, *SnapshotOf(history, i), context);
+    if (i >= 4) {
+      Check(stats.frames_bypassed == 1 && stats.observations_rejected == 0 &&
+                frame.observations.size() == 20,
+            "a frame with a non-trivial rejected fraction must be bypassed");
+    } else {
+      Check(stats.frames_bypassed == 0 && stats.observations_rejected == 0,
+            "smooth frames must not be bypassed");
+    }
+    history.push_back(frame);
+  }
+}
 }  // namespace
 int main() {
   try {
     LeftRayKinkIsRejected();
     RightRayKinkClearsOnlyRight();
     MassRejectionBypassesFrame();
+    SparseRejectionIsBypassed();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

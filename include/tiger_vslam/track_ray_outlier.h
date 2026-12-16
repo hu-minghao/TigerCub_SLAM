@@ -27,6 +27,11 @@ struct TrackRayOutlierOptions {
   // unfiltered (keeps a bad pose from wiping the frame).
   double max_rejection_fraction = 0.5;
   int bypass_min_assessable = 4;
+  // A frame-level guard: the filter is meant for isolated outliers; a frame
+  // with a non-trivial fraction of its observations flagged (either side)
+  // signals a pose/rotation error, not outliers, and is left unfiltered.
+  double max_frame_rejection_fraction = 0.10;
+  int min_frame_rejections = 4;
 };
 
 struct TrackRayOutlierStatistics {
