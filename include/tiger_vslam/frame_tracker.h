@@ -5,6 +5,7 @@
 #include <unordered_map>
 
 #include "tiger_vslam/frontend_telemetry.h"
+#include "tiger_vslam/gyro_rotation.h"
 #include "tiger_vslam/local_map_snapshot.h"
 #include "tiger_vslam/runtime_data.h"
 #include "tiger_vslam/stereo_anchor.h"
@@ -45,7 +46,8 @@ class FrameTracker {
   FrameTracker(Camera camera, const StereoConfig& config,
                FeatureParallelExecutor* parallel,
                std::shared_ptr<const StereoModelContext> raw_context,
-               std::shared_ptr<const StereoFactorFactory> factory);
+               std::shared_ptr<const StereoFactorFactory> factory,
+               std::shared_ptr<GyroRotation> gyro = nullptr);
   FrameTrackingOutput Process(const TrackingFrameInput& input,
                               std::shared_ptr<const LocalMapSnapshot> snapshot,
                               const FrameTrackingCallbacks& callbacks,
@@ -78,6 +80,10 @@ class FrameTracker {
   Relocalizer relocalizer_;
   TemporalOrbAppearance temporal_appearance_;
   TrackRayOutlierFilter track_ray_filter_;
+  std::shared_ptr<GyroRotation> gyro_;
+  std::vector<std::pair<int64_t, Eigen::Matrix3d>> gyro_calibration_;
+  bool gyro_time_offset_locked_ = false;
+  void UpdateGyroTimeOffset(const StereoFrame& frame);
   struct MapPatch {
     cv::Point2f pixel;
     cv::Mat patch;

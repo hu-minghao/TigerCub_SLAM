@@ -1,8 +1,12 @@
+#include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <vector>
 
+#include "tiger_vslam/gyro_rotation.h"
 #include "tiger_vslam/local_map_snapshot.h"
 #include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/track_ray_outlier.h"
@@ -189,6 +193,57 @@ void SparseRejectionIsBypassed() {
     history.push_back(frame);
   }
 }
+void GyroRotationSynthetic() {
+  const auto dir = std::filesystem::temp_directory_path() / "tiger_gyro_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir / "imu0");
+  std::filesystem::create_directories(dir / "cam0");
+  {
+    std::ofstream sensor(dir / "imu0/sensor.yaml");
+    sensor << "T_BS:\n  data: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]\n";
+    std::ofstream cam(dir / "cam0/sensor.yaml");
+    cam << "time_offset: 0.0\n";
+    std::ofstream data(dir / "imu0/data.csv");
+    data << "#timestamp [ns],wx,wy,wz\n";
+    const double pi = std::acos(-1.0);
+    for (int i = 0; i < 600; ++i) {
+      const double t = i * 0.005;
+      const double wz = 0.5 + 0.6 * std::sin(2 * pi * 0.5 * t);
+      data << (1000000000LL + i * 5000000LL) << ",0,0," << wz << "\n";
+    }
+  }
+  const auto gyro = LoadGyroRotation(dir, Eigen::Matrix4d::Identity());
+  Check(bool(gyro), "synthetic gyro rotation must load");
+  Check(gyro->samples() == 600, "gyro sample count");
+  // True quarter turn around z over 0.5 s with average rate ~0.5 rad/s.
+  Eigen::Matrix3d r;
+  Check(gyro->rotationAt(1000000000LL + 500000000LL, r), "rotation query");
+  const double angle = Eigen::AngleAxisd(r).angle();
+  Check(angle > 0.1 && angle < 1.0, "integrated rotation angle range");
+  Eigen::Vector3d ray;
+  Check(gyro->worldRay(1000000000LL + 500000000LL, Eigen::Vector3d::UnitX(),
+                       ray) &&
+            std::abs(ray.norm() - 1) < 1e-9,
+        "world ray is unit");
+  // Visual camera-to-world rotations sampled 20 ms after the image timestamp.
+  const double truth_offset = -0.02;
+  std::vector<std::pair<int64_t, Eigen::Matrix3d>> visual;
+  for (int i = 60; i < 600; i += 10) {
+    const int64_t t = 1000000000LL + i * 5000000LL;
+    Eigen::Matrix3d rv;
+    Check(gyro->rotationAt(
+              t + static_cast<int64_t>(std::llround(truth_offset * 1e9)), rv),
+          "visual reference rotation");
+    visual.emplace_back(t, rv);
+  }
+  const auto estimate = gyro->EstimateTimeOffset(visual);
+  Check(estimate.valid && estimate.pairs >= 8,
+        "time offset estimation must be assessable");
+  Check(std::abs(estimate.offset_s - truth_offset) < 0.003,
+        "time offset scan must recover the injected offset");
+  Check(estimate.median_deg < 0.5, "time offset residual must be small");
+  std::filesystem::remove_all(dir);
+}
 }  // namespace
 int main() {
   try {
@@ -196,6 +251,7 @@ int main() {
     RightRayKinkClearsOnlyRight();
     MassRejectionBypassesFrame();
     SparseRejectionIsBypassed();
+    GyroRotationSynthetic();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

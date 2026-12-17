@@ -11,6 +11,7 @@
 namespace keyframe {
 class LocalMapSnapshot;
 class StereoModelContext;
+class GyroRotation;
 
 struct TrackRayOutlierOptions {
   // Time window over which accepted neighbours predict the current ray.
@@ -64,9 +65,13 @@ class TrackRayOutlierFilter {
   // `frame` must be stamped (bindings carry stable TrackIds). `snapshot`
   // supplies corrected poses for historical frames; `context` is the working
   // camera model context (left/right models and stereo rig rotation).
+  // When `gyro` covers the frame timestamps, camera-to-world rotations come
+  // from the IMU-integrated orientation instead of the visual poses, so the
+  // check is independent of local BA corrections.
   TrackRayOutlierStatistics Filter(StereoFrame& frame,
                                    const LocalMapSnapshot& snapshot,
-                                   const StereoModelContext& context);
+                                   const StereoModelContext& context,
+                                   const GyroRotation* gyro = nullptr);
 
   void Reset();
 
@@ -81,7 +86,8 @@ class TrackRayOutlierFilter {
 
   Verdict Evaluate(uint64_t key, const Sample& current,
                    const LocalMapSnapshot& snapshot, int64_t window_ns,
-                   const Eigen::Vector3d& current_ray);
+                   const Eigen::Vector3d& current_ray, bool use_gyro,
+                   const GyroRotation* gyro);
 
   TrackRayOutlierOptions options_;
   std::unordered_map<uint64_t, std::deque<Sample>> history_;

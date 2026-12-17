@@ -18,6 +18,7 @@
 #include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/frame_tracker.h"
 #include "tiger_vslam/frontend_telemetry.h"
+#include "tiger_vslam/gyro_rotation.h"
 #include "tiger_vslam/image_input_log.h"
 #include "tiger_vslam/imu.h"
 #include "tiger_vslam/local_ba_controller.h"
@@ -178,9 +179,19 @@ static void ProcessStereo(const StereoSequence& reader,
     write_budget(result);
     if (hooks.tracking) hooks.tracking(result);
   };
+  std::shared_ptr<GyroRotation> gyro_rotation;
+  if (config.track_ray_check && config.track_ray_use_imu && !dataset.empty())
+    gyro_rotation =
+        LoadGyroRotation(dataset, reader.body_from_camera());
+  if (gyro_rotation)
+    std::cout << "track_ray_rotation=imu samples=" << gyro_rotation->samples()
+              << " bias=" << gyro_rotation->gyroBias().transpose()
+              << " source=" << gyro_rotation->biasSource()
+              << " time_offset_ms=" << gyro_rotation->timeOffsetSeconds() * 1e3
+              << std::endl;
   FeatureParallelExecutor feature_pool(config.frontend_threads);
   FrameTracker tracker(reader.camera(), config, &feature_pool, raw_context,
-                       factory);
+                       factory, gyro_rotation);
   auto& frontend = tracker.frontend();
   auto& optimizer = tracker.optimizer();
   auto& relocalizer = tracker.relocalizer();

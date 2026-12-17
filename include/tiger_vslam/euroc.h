@@ -151,6 +151,9 @@ struct StereoConfig {
   bool track_ray_check = true;
   double track_ray_threshold_deg = 1.0;
   double track_ray_window_s = 0.25;
+  // Use IMU-integrated camera rotations for the world-ray gate when the
+  // dataset has an `imu0/` stream (decouples the check from visual poses/BA).
+  bool track_ray_use_imu = true;
 };
 struct BundleTiming {
   double build_ms = 0;

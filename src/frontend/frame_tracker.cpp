@@ -2,6 +2,8 @@
 #include "tiger_vslam/raw_stereo_frontend.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <opencv2/imgproc.hpp>
 #include <stdexcept>
 #include <unordered_set>
@@ -14,7 +16,8 @@ FrameTracker::FrameTracker(
     Camera camera, const StereoConfig& config,
     FeatureParallelExecutor* parallel,
     std::shared_ptr<const StereoModelContext> raw_context,
-    std::shared_ptr<const StereoFactorFactory> factory)
+    std::shared_ptr<const StereoFactorFactory> factory,
+    std::shared_ptr<GyroRotation> gyro)
     : config_(ValidateStereoPipelineConfig(config)),
       factory_(std::move(factory)),
       parallel_(parallel),
@@ -24,7 +27,8 @@ FrameTracker::FrameTracker(
       local_map_(camera, raw_context, factory_, config_.tracking_budget,
                  raw_context ? parallel : nullptr),
       track_ray_filter_(TrackRayOutlierOptions{
-          config_.track_ray_window_s, config_.track_ray_threshold_deg}) {
+          config_.track_ray_window_s, config_.track_ray_threshold_deg}),
+      gyro_(std::move(gyro)) {
   const bool raw = config_.image_mode == StereoImageMode::kRawModel;
   if (!factory_ || !factory_->geometry() || !factory_->noise() ||
       raw != bool(raw_context) ||
@@ -471,7 +475,7 @@ FrameTrackingOutput FrameTracker::Process(
   if (config_.track_ray_check && factory_->geometry() && !expired() &&
       !frame.observations.empty()) {
     const auto stats = track_ray_filter_.Filter(
-        frame, *snapshot, *factory_->geometry()->workingModel());
+        frame, *snapshot, *factory_->geometry()->workingModel(), gyro_.get());
     work.track_ray_checked = stats.observations_checked;
     work.track_ray_rejected = stats.observations_rejected;
     work.track_ray_right_cleared = stats.right_rays_cleared;
@@ -479,6 +483,8 @@ FrameTrackingOutput FrameTracker::Process(
     if (stats.observations_rejected || stats.right_rays_cleared)
       cohort = CaptureTrackingCohort(frame);
   }
+  if (gyro_ && frame.pose.rotation.allFinite())
+    UpdateGyroTimeOffset(frame);
   if (callbacks.capture_candidates) diagnostics.accepted = frame.observations;
 
   // DescribeTracking copies the final frame before assignment replaces storage.
@@ -492,6 +498,24 @@ FrameTrackingOutput FrameTracker::Process(
   if (temporal_cycle) output.cycle_statistics = temporal_cycle->statistics();
   return output;
 }
+void FrameTracker::UpdateGyroTimeOffset(const StereoFrame& frame) {
+  if (!gyro_ || gyro_time_offset_locked_) return;
+  gyro_calibration_.emplace_back(frame.timestamp,
+                                 Eigen::Matrix3d(frame.pose.rotation.transpose()));
+  if (gyro_calibration_.size() > 60) gyro_calibration_.erase(gyro_calibration_.begin());
+  if (gyro_calibration_.size() < 15 || gyro_calibration_.size() % 10 != 0)
+    return;
+  const auto estimate = gyro_->EstimateTimeOffset(gyro_calibration_);
+  if (!estimate.valid) return;
+  if (estimate.pairs >= 12) {
+    gyro_->setTimeOffsetSeconds(estimate.offset_s);
+    gyro_time_offset_locked_ = true;
+    std::fprintf(stderr,
+                 "[track-ray] gyro time offset=%.1f ms median=%.3f deg pairs=%d\n",
+                 estimate.offset_s * 1e3, estimate.median_deg, estimate.pairs);
+  }
+}
+
 SnapshotRequirements FrameTracker::Requirements(
     const TrackingBudget& budget) const {
   auto requirements = anchors_.Requirements(budget.max_frames);

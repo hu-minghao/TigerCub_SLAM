@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "tiger_vslam/gyro_rotation.h"
 #include "tiger_vslam/local_map_snapshot.h"
 #include "tiger_vslam/stereo_model_context.h"
 
@@ -36,7 +37,8 @@ void TrackRayOutlierFilter::Reset() {
 
 TrackRayOutlierFilter::Verdict TrackRayOutlierFilter::Evaluate(
     uint64_t key, const Sample& current, const LocalMapSnapshot& snapshot,
-    int64_t window_ns, const Eigen::Vector3d& current_ray) {
+    int64_t window_ns, const Eigen::Vector3d& current_ray, bool use_gyro,
+    const GyroRotation* gyro) {
   if (current_ray.squaredNorm() < 0.5) return Verdict::kRejected;
   const auto found = history_.find(key);
   if (found == history_.end()) return Verdict::kUnassessable;
@@ -50,10 +52,16 @@ TrackRayOutlierFilter::Verdict TrackRayOutlierFilter::Evaluate(
        ++it) {
     if (it->timestamp_ns >= current.timestamp_ns) continue;
     if (current.timestamp_ns - it->timestamp_ns > window_ns) continue;
-    const StereoFrame* past = snapshot.FindFrame(it->frame_id);
-    if (!past || !past->pose.rotation.allFinite()) continue;
-    const Eigen::Vector3d ray = WorldRay(past->pose, it->bearing);
-    if (ray.squaredNorm() < 0.5) continue;
+    Eigen::Vector3d ray = Eigen::Vector3d::Zero();
+    if (use_gyro) {
+      if (!gyro || !gyro->worldRay(it->timestamp_ns, it->bearing, ray))
+        continue;
+    } else {
+      const StereoFrame* past = snapshot.FindFrame(it->frame_id);
+      if (!past || !past->pose.rotation.allFinite()) continue;
+      ray = WorldRay(past->pose, it->bearing);
+      if (ray.squaredNorm() < 0.5) continue;
+    }
     usable.emplace_back(it->timestamp_ns, ray);
   }
   if (usable.size() < 2) return Verdict::kUnassessable;
@@ -83,9 +91,11 @@ TrackRayOutlierFilter::Verdict TrackRayOutlierFilter::Evaluate(
 
 TrackRayOutlierStatistics TrackRayOutlierFilter::Filter(
     StereoFrame& frame, const LocalMapSnapshot& snapshot,
-    const StereoModelContext& context) {
+    const StereoModelContext& context, const GyroRotation* gyro) {
   TrackRayOutlierStatistics stats;
-  if (!frame.pose.rotation.allFinite() || !frame.pose.translation.allFinite())
+  const bool use_gyro = gyro && gyro->covers(frame.timestamp);
+  if (!use_gyro && (!frame.pose.rotation.allFinite() ||
+                    !frame.pose.translation.allFinite()))
     return stats;
   const auto& token = snapshot.token();
   // Local BA / loop corrections update the historical frame poses exposed by
@@ -137,10 +147,14 @@ TrackRayOutlierStatistics TrackRayOutlierFilter::Filter(
         decision.valid = true;
         left_bearing.normalize();
         decision.left_sample = {frame.id, frame.timestamp, left_bearing};
-        const Eigen::Vector3d left_ray =
-            WorldRay(frame.pose, left_bearing);
+        Eigen::Vector3d left_ray = Eigen::Vector3d::Zero();
+        if (use_gyro)
+          gyro->worldRay(frame.timestamp, left_bearing, left_ray);
+        else
+          left_ray = WorldRay(frame.pose, left_bearing);
         const Verdict left = Evaluate(decision.left_key, decision.left_sample,
-                                      snapshot, window_ns, left_ray);
+                                      snapshot, window_ns, left_ray, use_gyro,
+                                      gyro);
         if (left == Verdict::kUnassessable) {
           decision.left_unassessable = true;
         } else {
@@ -164,11 +178,14 @@ TrackRayOutlierStatistics TrackRayOutlierFilter::Filter(
           right_bearing = rig.rotation().transpose() * right_bearing;
           right_bearing.normalize();
           decision.right_sample = {frame.id, frame.timestamp, right_bearing};
-          const Eigen::Vector3d right_ray =
-              WorldRay(frame.pose, right_bearing);
-          const Verdict right = Evaluate(decision.right_key,
-                                         decision.right_sample, snapshot,
-                                         window_ns, right_ray);
+          Eigen::Vector3d right_ray = Eigen::Vector3d::Zero();
+          if (use_gyro)
+            gyro->worldRay(frame.timestamp, right_bearing, right_ray);
+          else
+            right_ray = WorldRay(frame.pose, right_bearing);
+          const Verdict right =
+              Evaluate(decision.right_key, decision.right_sample, snapshot,
+                       window_ns, right_ray, use_gyro, gyro);
           if (right == Verdict::kUnassessable) {
             decision.right_unassessable = true;
           } else {

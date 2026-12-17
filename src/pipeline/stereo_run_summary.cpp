@@ -163,6 +163,8 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"track_ray_check\":" << (config.track_ray_check ? "true" : "false")
       << ",\"track_ray_threshold_deg\":" << config.track_ray_threshold_deg
       << ",\"track_ray_window_s\":" << config.track_ray_window_s
+      << ",\"track_ray_use_imu\":"
+      << (config.track_ray_use_imu ? "true" : "false")
       << ",\"global_iterations\":" << config.global_iterations
       << ",\"ordinary_refine_ms\":" << c.ordinary_refine_ms
       << ",\"final_loop_refinement_committed\":"

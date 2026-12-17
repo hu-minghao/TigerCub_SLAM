@@ -141,6 +141,7 @@ add_library(tiger_vslam_stereo STATIC
   src/local_mapping/stereo_support.cpp
   src/optimization/stereo_photometric.cpp
   src/optimization/stereo_direct.cpp
+  src/io/gyro_rotation.cpp
   src/io/imu_reader.cpp
   src/optimization/imu_preintegration.cpp
   src/optimization/imu_stationary.cpp
