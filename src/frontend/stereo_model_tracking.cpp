@@ -99,11 +99,28 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
       // An ill-conditioned perspective fit can still have a native-pixel seed.
     }
   }
-  const bool tracked = best.size() >= 15 && RefineTrackingPose(
-      costs, pose, best, frame.observations, points, budget, inlier);
-  if (!tracked && !RecoverTrackingPose(costs, frame, solved ? &ransac_pose : nullptr,
-                                      points, budget, inlier, pose, best))
-    return false;
+  bool tracked = best.size() >= 15 &&
+                 RefineTrackingPose(costs, pose, best, frame.observations,
+                                    points, budget, inlier);
+  if (!tracked)
+    tracked = RecoverTrackingPose(costs, frame, solved ? &ransac_pose : nullptr,
+                                  points, budget, inlier, pose, best);
+  if (!tracked) {
+    // Rolling-shutter exposure warps pixel residuals by row and fast wrist
+    // rotation can push true correspondences past the strict 95% gate even
+    // after image RS correction. Retry with a 2x pixel gate (4x squared
+    // chi-square) before declaring the frame lost; downstream PnP still fits
+    // a robust pose and the inlier set is later revalidated.
+    constexpr double kRelaxedSquaredScale = 4.0;
+    const auto relaxed_inlier = [&](const CameraPose& candidate,
+                                    const Observation& obs) {
+      return costs.InlierWithScale(candidate, obs, points[obs.point],
+                                   kRelaxedSquaredScale);
+    };
+    tracked = RecoverTrackingPose(costs, frame, solved ? &ransac_pose : nullptr,
+                                  points, budget, relaxed_inlier, pose, best);
+  }
+  if (!tracked) return false;
   if (diagnostics)
     diagnostics->refined_inliers = static_cast<int>(best.size());
   frame.pose = pose;

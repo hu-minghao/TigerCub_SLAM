@@ -71,6 +71,24 @@ int main() {
   Check(opt.Track(tracked, points), "raw track failed");
   Check((tracked.pose.translation - frames[1].pose.translation).norm() < 1e-4,
         "track pose");
+  {
+    // A residual rolling-shutter row warp can push a true correspondence just
+    // beyond the strict 95% gate; the scaled tracking fallback accepts it
+    // while still rejecting gross outliers.
+    const auto pose = frames[1].pose;
+    const auto observation = frames[1].observations[0];
+    const auto point = points[observation.point];
+    Observation warped = observation;
+    warped.pixel.x += 3.5;
+    Check(!factory->Inlier(pose, warped, point, 2.5),
+          "strict gate accepted warped pixel");
+    Check(factory->InlierWithScale(pose, warped, point, 4.0),
+          "scaled gate rejected warped pixel");
+    Observation outlier = observation;
+    outlier.pixel.x += 20;
+    Check(!factory->InlierWithScale(pose, outlier, point, 4.0),
+          "scaled gate accepted gross outlier");
+  }
   auto displaced = frames[1];
   displaced.pose.translation = Vector3(1, .5, .2);
   Camera placeholder = g->camera();

@@ -295,8 +295,17 @@ bool StereoOptimizer::Track(StereoFrame& frame,
   };
   if (!try_consensus() &&
       !RecoverTrackingPose(*factory_, frame, solved ? &ransac_pose : nullptr,
-                           points, budget_, inlier, pose, accepted))
-    return false;
+                           points, budget_, inlier, pose, accepted)) {
+    constexpr double kRelaxedSquaredScale = 4.0;
+    const auto relaxed_inlier = [&](const CameraPose& candidate,
+                                    const Observation& obs) {
+      return factory_->InlierWithScale(candidate, obs, points[obs.point],
+                                       kRelaxedSquaredScale);
+    };
+    if (!RecoverTrackingPose(*factory_, frame, solved ? &ransac_pose : nullptr,
+                             points, budget_, relaxed_inlier, pose, accepted))
+      return false;
+  }
   if (diagnostics)
     diagnostics->refined_inliers = static_cast<int>(accepted.size());
   accepted.insert(accepted.end(), candidates.begin(), candidates.end());

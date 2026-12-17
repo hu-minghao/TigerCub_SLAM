@@ -100,7 +100,8 @@ ATE 0.38 cm）。注意 mocap 真值 TUM 的四元数是 `qx qy qz qw`，而 mav
 ISuit-V3 相机为卷帘快门，快速转动时帧内各行曝光时刻不同。实现与用法见
 [`docs/rolling-shutter.md`](../rolling-shutter.md)：`StereoSequence::Read` 用 IMU 陀螺
 积分出的相机系角速度对每帧图像做逐行旋转校正（回到主点行参考系的全球快门图），
-下游 KLT 跟踪、三角化、BA 与界面自动一致。默认关闭，加 `--rolling-shutter` 启用：
+下游 KLT 跟踪、三角化、BA 与界面自动一致。默认关闭，按设置加 `--rolling-shutter`
+启用（要求 `row_delay`、`time_offset`、`imu0/` 元数据齐全，缺失时报错）：
 
 ```bash
 ./build/extras/tiger_vslam --euroc-dir <out>/mav0 \

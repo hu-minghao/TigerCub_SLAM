@@ -63,13 +63,22 @@ void Geometry(bool raw) {
         "two-view geometry failed");
   Check(!TriangulateCrossKeyframe(factory, first, first, a, a),
         "zero baseline accepted");
-  CameraPose short_baseline;
-  short_baseline.translation.x() = -.1;
+  // Slow / rotation-dominant segments can have less inter-keyframe baseline
+  // than the stereo rig; geometry quality gates (relative sigma, parallax and
+  // reprojection) still accept well-conditioned points at that baseline.
+  CameraPose half_baseline;
+  half_baseline.translation.x() = -.1;
   const Vector3 nearby(.3, .2, 1);
-  Check(!TriangulateCrossKeyframe(factory, first, short_baseline,
+  Check(static_cast<bool>(TriangulateCrossKeyframe(
+            factory, first, half_baseline, Pixel(factory, first, nearby),
+            Pixel(factory, half_baseline, nearby))),
+        "well-conditioned sub-stereo baseline rejected");
+  CameraPose tiny_baseline;
+  tiny_baseline.translation.x() = -.01;
+  Check(!TriangulateCrossKeyframe(factory, first, tiny_baseline,
                                   Pixel(factory, first, nearby),
-                                  Pixel(factory, short_baseline, nearby)),
-        "baseline shorter than the stereo rig accepted");
+                                  Pixel(factory, tiny_baseline, nearby)),
+        "degenerate tiny baseline accepted");
   Check(!TriangulateCrossKeyframe(factory, first, second, a,
                                   b + cv::Point2f(0, 26)),
         "inconsistent match accepted");

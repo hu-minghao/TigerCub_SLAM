@@ -24,6 +24,11 @@ constexpr double kMinRange = .3, kMaxRange = 65;
 constexpr double kMinAngle = .01745329252;
 constexpr double kReprojectionPixels = 2;
 constexpr double kMaxRelativeSigma = .15;
+// Minimum inter-keyframe baseline as a fraction of the calibrated stereo
+// baseline. Slow, rotation-dominant segments accumulate less baseline than the
+// stereo rig over the cached keyframe window; the relative-sigma, reprojection
+// and parallax gates below still reject weak geometry.
+constexpr double kMinBaselineFraction = .25;
 
 Eigen::Vector2d PixelVector(cv::Point2f pixel) { return {pixel.x, pixel.y}; }
 
@@ -94,11 +99,11 @@ bool ValidImage(const cv::Mat& gray) {
 int IntermediateKeyframe(const std::vector<int>& ranked,
                          const std::vector<StereoFrame>& frames,
                          const StereoFrame& host, const StereoFrame& current,
-                         double baseline) {
-  if (!((host.pose.Center() - current.pose.Center()).norm() >= baseline))
-    return -1;
+                         double min_baseline, double stereo_baseline) {
+  const double span = (host.pose.Center() - current.pose.Center()).norm();
+  if (!(span >= min_baseline)) return -1;
   int support = -1;
-  double separation = .25 * baseline;
+  double separation = .25 * std::min(span, stereo_baseline);
   for (int candidate : ranked) {
     if (candidate <= host.id || frames[candidate].timestamp <= host.timestamp)
       continue;
@@ -170,7 +175,7 @@ std::optional<CrossKeyframeGeometry> TriangulateCrossKeyframe(
   const auto& rig = factory.geometry()->workingModel()->rig();
   const Vector3 center0 = host.Center(), center1 = current.Center();
   const Vector3 baseline = center1 - center0;
-  if (!(baseline.norm() >= rig.baseline())) return {};
+  if (!(baseline.norm() >= kMinBaselineFraction * rig.baseline())) return {};
   const auto a = PixelVector(host_pixel), b = PixelVector(current_pixel);
   if (!InImage(a, rig.left()) || !InImage(b, rig.left())) return {};
   Vector3 f0, f1;
@@ -217,7 +222,10 @@ bool CheckCrossKeyframeSupport(const StereoFactorFactory& factory,
                                cv::Point2f support_pixel) {
   if (!factory.geometry() || !factory.noise()) return false;
   const auto& rig = factory.geometry()->workingModel()->rig();
-  if (!(SupportSeparation(host, current, support) >= .25 * rig.baseline()))
+  const double span = (current.Center() - host.Center()).norm();
+  if (!(span >= kMinBaselineFraction * rig.baseline()) ||
+      !(SupportSeparation(host, current, support) >=
+        .25 * std::min(span, rig.baseline())))
     return false;
   const auto measured = PixelVector(support_pixel);
   const auto local = support.Transform(world);
@@ -264,6 +272,19 @@ const std::vector<cv::Point2f>& CrossKeyframeTracker::Corners(
       cv::goodFeaturesToTrack(cached.gray, detected,
                               kCorners - int(corners.size()), .015, 7, mask);
       for (auto pixel : detected)
+        if (CanUse(mask, pixel)) {
+          corners.push_back(pixel);
+          cv::circle(mask, pixel, 7, cv::Scalar(0), cv::FILLED);
+        }
+    }
+    // Weak-texture frames can yield very few strong corners; lower the
+    // quality threshold rather than starving the host of track candidates.
+    // The geometry and support gates below still reject bad matches.
+    if (corners.size() < 24 && corners.size() < kCorners) {
+      std::vector<cv::Point2f> weak_corners;
+      cv::goodFeaturesToTrack(cached.gray, weak_corners,
+                              kCorners - int(corners.size()), .004, 7, mask);
+      for (auto pixel : weak_corners)
         if (CanUse(mask, pixel)) corners.push_back(pixel);
     }
     state.values = std::move(corners);
@@ -427,8 +448,9 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::Propose(
       break;
     }
     const auto& host = frames[id];
-    const int support_id =
-        IntermediateKeyframe(ranked, frames, host, current, rig.baseline());
+    const int support_id = IntermediateKeyframe(
+        ranked, frames, host, current, kMinBaselineFraction * rig.baseline(),
+        rig.baseline());
     if (support_id < 0) continue;
     ++statistics_.host_cursor;
     const auto& entry = Cached(id);
@@ -551,8 +573,9 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::ProposeOrb(
   for (int id : ranked) {
     if (result.size() >= limit || stats.host_cursor == 2) break;
     const auto& host = frames[id];
-    const int support_id =
-        IntermediateKeyframe(ranked, frames, host, current, rig.baseline());
+    const int support_id = IntermediateKeyframe(
+        ranked, frames, host, current, kMinBaselineFraction * rig.baseline(),
+        rig.baseline());
     if (support_id < 0) continue;
     ++stats.host_cursor;
     const auto& support = frames[support_id];

@@ -245,9 +245,27 @@ bool StereoFactorFactory::Inlier(const CameraPose& pose, const Observation& o,
   return ValidMeasurement(o) &&
          InlierForValidatedMeasurement(pose, o, point, threshold);
 }
+bool StereoFactorFactory::InlierWithScale(const CameraPose& pose,
+                                          const Observation& o,
+                                          const Landmark& point,
+                                          double threshold_scale) const {
+  if (!ValidMeasurement(o) || !(threshold_scale >= 1.0) ||
+      !std::isfinite(threshold_scale))
+    return false;
+  if (geometry_)
+    return InlierForValidatedMeasurementScaled(pose, o, point, 2.5,
+                                               threshold_scale);
+  return BundleInlier(camera_, pose, o, point,
+                      2.5 * std::sqrt(threshold_scale));
+}
 bool StereoFactorFactory::InlierForValidatedMeasurement(
     const CameraPose& pose, const Observation& o, const Landmark& point,
     double threshold) const {
+  return InlierForValidatedMeasurementScaled(pose, o, point, threshold, 1.0);
+}
+bool StereoFactorFactory::InlierForValidatedMeasurementScaled(
+    const CameraPose& pose, const Observation& o, const Landmark& point,
+    double threshold, double threshold_scale) const {
   if (geometry_) {
     const Vector3 local = pose.Transform(point.position);
     Eigen::Vector2d left, right;
@@ -281,9 +299,11 @@ bool StereoFactorFactory::InlierForValidatedMeasurement(
         dof = 3;
       }
     }
-    return std::isfinite(squared) && squared < noise_->ChiSquareThreshold(dof);
+    return std::isfinite(squared) &&
+           squared < threshold_scale * noise_->ChiSquareThreshold(dof);
   }
-  return BundleInlier(camera_, pose, o, point, threshold);
+  return BundleInlier(camera_, pose, o, point,
+                      threshold * std::sqrt(threshold_scale));
 }
 bool StereoFactorFactory::Valid(const CameraPose& pose, const Observation& o,
                                 const Landmark& point) const {

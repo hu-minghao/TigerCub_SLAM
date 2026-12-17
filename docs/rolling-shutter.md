@@ -44,10 +44,12 @@ b_ref    = exp(+[θ(v)]×) b_obs
     `imu0/sensor.yaml`（`T_BS` = `T_body_from_imu`）。
   - 文件夹模式：`stereo.yaml` 可选 `rolling_shutter:` 段（`row_delay_s`、
     `time_offset_s`、`imu_csv`、`T_body_from_imu`、`gyro_bias`）。
-- 配置开关（`StereoConfig` / CLI，默认关闭）：
-  - `--rolling-shutter` / `--no-rolling-shutter`
-  - `--rs-row-delay-us`：覆盖每图像行时间（µs）
-  - `--rs-time-offset-ms`：覆盖帧时间戳到光学中心的偏移（ms）
+- 配置开关（`StereoConfig::rolling_shutter`，默认 `false`；CLI）：
+  - `--rolling-shutter`：按设置显式启用 RS 校正，要求标定/IMU 元数据（`row_delay`、
+    `time_offset`、`imu0/` 或 `stereo.yaml` 的 `rolling_shutter` 段）存在，缺失时报错；
+  - `--no-rolling-shutter`：关闭（默认）；
+  - `--rs-row-delay-us`：覆盖每图像行时间（µs）；
+  - `--rs-time-offset-ms`：覆盖帧时间戳到光学中心的偏移（ms）。
 - 运行时输出 `rs_summary.json` 并打印一行摘要（row delay、时间偏移、IMU 样本数、
   覆盖帧数、各帧最大像素位移的中位/P90/最大值）。
 
@@ -69,7 +71,7 @@ python3 scripts/prepare_worldcode_stereo.py \
   --rolling-shutter --output <run_dir>
 ```
 
-无 `--rolling-shutter` 时与旧行为完全一致。
+不加 `--rolling-shutter` 时与旧行为完全一致。
 
 ## 4. 本数据 A/B 实测
 
@@ -100,6 +102,6 @@ python3 scripts/prepare_worldcode_stereo.py \
 ## 5. 已知限制
 
 - 纯旋转 RS 模型（平移导致的帧内视差未建模），与 sfm `rs_correct.py` 同口径；
-- 需要 IMU 序列与相机-IMU 外参；缺失时 `--rolling-shutter` 会报错，不静默退化；
+- 需要 IMU 序列与相机-IMU 外参；缺失时开启 `--rolling-shutter` 会报错，不静默退化；
 - 全图 remap 每帧约 1.5–2.5 ms 额外开销（960×768 双图）；
 - 粗网格（24 px）双线性插值的逆映射误差在正常视场内 < 0.01 px。

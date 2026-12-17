@@ -462,7 +462,10 @@ FrameTrackingOutput FrameTracker::Process(
   const bool track_candidates = mono || config_.cross_keyframe_landmarks.value_or(false);
   if (id > 0 && (track_candidates || config_.temporal_orb_check)) {
     const int target = EffectiveFeatureTarget(config_);
-    const int capacity = mono ? std::max(target, 400) : std::min(target, 64);
+    const bool weak = frame.observations.size() < kWeakTrackingObservations;
+    const int stereo_capacity = raw && weak ? 128 : 64;
+    const int capacity =
+        mono ? std::max(target, 400) : std::min(target, stereo_capacity);
     frontend_.TrackMonoCandidates(previous, images, frame.observations,
                                   config_.temporal_orb_check ? &appearance : nullptr,
                                   &drifted, config_.temporal_orb_max_hamming);

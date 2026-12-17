@@ -19,6 +19,12 @@ class StereoFactorFactory {
   // factories use the noise context chi-square confidence and effective DOF.
   bool Inlier(const CameraPose& pose, const Observation& observation,
               const Landmark& point, double threshold) const;
+  // Same test as Inlier with the noise chi-square threshold multiplied by
+  // `threshold_scale`. Use > 1 only for the last-resort tracking fallback
+  // (residual rolling-shutter / fast-motion distortion), never for map or
+  // backend consistency checks.
+  bool InlierWithScale(const CameraPose& pose, const Observation& observation,
+                       const Landmark& point, double threshold_scale) const;
   bool ValidMeasurement(const Observation& observation) const;
   bool Valid(const CameraPose& pose, const Observation& observation,
              const Landmark& point) const;
@@ -54,6 +60,11 @@ class StereoFactorFactory {
                                      const Observation& observation,
                                      const Landmark& point,
                                      double threshold) const;
+  bool InlierForValidatedMeasurementScaled(const CameraPose& pose,
+                                           const Observation& observation,
+                                           const Landmark& point,
+                                           double threshold,
+                                           double threshold_scale) const;
   // Requires a bound factory and an observation checked by ValidMeasurement.
   bool TrackingResidualSquared(const CameraPose& pose,
                                const Variables& variables,
