@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "tiger_vslam/euroc.h"
 #include "tiger_vslam/gyro_rotation.h"
 #include "tiger_vslam/local_map_snapshot.h"
 #include "tiger_vslam/stereo_model_context.h"
@@ -244,9 +245,19 @@ void GyroRotationSynthetic() {
   Check(estimate.median_deg < 0.5, "time offset residual must be small");
   std::filesystem::remove_all(dir);
 }
+void DefaultConfigEnablesFilter() {
+  const StereoConfig config;
+  Check(config.track_ray_check, "track-ray filter must be on by default");
+  Check(config.track_ray_use_imu,
+        "IMU rotation source must be on by default");
+  Check(config.track_ray_threshold_deg == 1.0 &&
+            config.track_ray_window_s == 0.25,
+        "default threshold and window");
+}
 }  // namespace
 int main() {
   try {
+    DefaultConfigEnablesFilter();
     LeftRayKinkIsRejected();
     RightRayKinkClearsOnlyRight();
     MassRejectionBypassesFrame();

@@ -83,11 +83,15 @@ KLT 漂移、左右目误匹配），在进入建图/BA 前将其剔除。
   KLT 继续跟踪，从而不进入关键帧、三角化与局部 BA。计数写入
   `tracking_budget.csv` 的 `track_ray_checked / track_ray_rejected /
   track_ray_right_cleared / track_ray_bypassed`。
-- 配置项（`StereoConfig`）与 CLI（默认开启，与原行为相比仅增加过滤）：
-  - `--track-ray-check` / `--no-track-ray-check`
+- 配置项（`StereoConfig`）与 CLI：**默认流程已启用该过滤**（`track_ray_check=true`、
+  `track_ray_use_imu=true`，GUI/命令行/文件夹输入均生效；`--euroc-dir` 且存在 `imu0/`
+  时用 IMU 陀螺旋转，否则回退视觉位姿旋转）：
+  - `--track-ray-check`（默认开启）/ `--no-track-ray-check`（A/B 时关闭）
   - `--track-ray-threshold-deg DEG`（默认 1.0）
   - `--track-ray-window-s SEC`（默认 0.25）
-  - `--baseline` 会关闭该检查；`run.json` 记录 `track_ray_check/threshold/window`。
+  - `--track-ray-imu`（默认开启）/ `--no-track-ray-imu`（回退视觉位姿旋转源）
+  - `--baseline` 会关闭该检查；`run.json` 记录
+    `track_ray_check/threshold/window/use_imu`。
 - 单元测试：`tests/keyframe_track_ray_outlier_test.cpp` —— 合成静态轨迹中注入 30 px
   （≈3.4°）的射线折角会被删；平滑轨迹通过；新轨迹为 unassessable 并保留；右目射线折角
   只清右目；整帧大比例拒绝 / 少量但达到帧占比阈值（如 4/20=20%）的拒绝会被 bypass。
