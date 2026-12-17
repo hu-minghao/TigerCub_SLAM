@@ -14,6 +14,9 @@ class ImuData {
  public:
   explicit ImuData(const std::filesystem::path& dataset);
   std::vector<ImuSample> Between(int64_t begin, int64_t end) const;
+  // Scale the accelerometer white-noise density; gyro noise and bias walks
+  // retain their datasheet calibration.
+  void ScaleNoise(double factor);
   const ImuNoise& noise() const { return noise_; }
 
  private:

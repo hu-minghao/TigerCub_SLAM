@@ -54,8 +54,25 @@ struct AnchoredCost {
 }  // namespace
 
 std::optional<CameraPose> VislamWindow::AlignGravity(
-    const ImuNoise& noise, PreintegrationMethod method) {
+    const ImuNoise& noise, PreintegrationMethod method,
+    const std::optional<Vector3>& measured_gravity) {
   if (frames.size() < 4 || prior) return std::nullopt;
+  if (measured_gravity) {
+    const Vector3 g = *measured_gravity;
+    if (!g.allFinite() || std::abs(g.norm() - 9.81) > 1.5) return std::nullopt;
+    const Vector3 origin = frames.front().state.Position();
+    const Matrix3 rotation =
+        Eigen::Quaterniond::FromTwoVectors(g, Gravity()).toRotationMatrix();
+    const CameraPose aligned{rotation, -rotation * origin};
+    for (auto& f : frames) {
+      f.state.SetPose(rotation * f.state.Rotation(),
+                      aligned.Transform(f.state.Position()));
+      f.state.Velocity().setZero();
+      f.visual.reference = f.state;
+      f.visual.root.rightCols<3>() *= rotation.transpose();
+    }
+    return aligned;
+  }
   const auto integrate = method == PreintegrationMethod::kTangent
                              ? TangentPreintegrate
                              : Preintegrate;

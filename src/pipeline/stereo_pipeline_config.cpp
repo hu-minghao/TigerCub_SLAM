@@ -97,8 +97,11 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
       (config.camera_imu_offset_s != 0 || !config.estimate_time_offset ||
        config.estimate_imu_extrinsics))
     throw std::invalid_argument("IMU calibration options require --vislam");
+  if (!std::isfinite(config.imu_noise_scale) || config.imu_noise_scale <= 0)
+    throw std::invalid_argument("Invalid IMU noise scale");
   if (config.online_vislam && config.ba_window < 2)
     throw std::invalid_argument("--vislam requires at least two keyframes");
+  if (config.online_vislam && config.ba_window == 10) config.ba_window = 40;
   if (config.online_vislam && (!live || config.monocular))
     throw std::invalid_argument("--vislam requires live stereo mapping");
   if (config.online_vislam && config.inertial_adjustment &&
@@ -187,7 +190,7 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
         "--defer-local-ba requires background local BA and no --refine-map");
   if (config.image_mode == StereoImageMode::kRawModel &&
       (config.multiview_triangulation || config.photometric_bundle ||
-       config.dense_local_adjustment || config.inertial_adjustment ||
+       config.dense_local_adjustment ||
        config.inertial_initialization || config.inertial_stationary ||
        config.constant_inertial_bias || config.support_diagnostics ||
        !config.map_input.empty() || config.save_map))

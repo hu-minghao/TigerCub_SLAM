@@ -67,6 +67,13 @@ int main(int argc, char** argv) {
     vi.defer_local_ba = true;
     Check(!ValidateStereoPipelineConfig(vi).defer_local_ba,
           "VISLAM must not submit a second visual local solve");
+    auto wide = vi;
+    wide.ba_window = 10;
+    Check(ValidateStereoPipelineConfig(wide).ba_window == 40,
+          "VISLAM must promote the legacy ten-keyframe default");
+    vi.imu_noise_scale = 0;
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "IMU noise scale");
+    vi.imu_noise_scale = 10;
     vi.monocular = true;
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "live stereo");
     vi.monocular = false;

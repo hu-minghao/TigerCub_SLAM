@@ -61,6 +61,9 @@ def run(exe, demo, root):
     assert not manifest["local_ba_schedule"]["enabled"]
     assert manifest["local_ba_schedule"]["submitted"] == 0
     states = rows(output / "vislam.csv")
+    initial = next(s for s in states if s["status"] == "initialized")
+    initial_frame = (int(initial["timestamp_ns"]) - start) // 50_000_000
+    assert initial_frame < 20
     assert any(s["zupt"] == "1" for s in states)
     assert {s["status"] for s in states} == {
         "initializing", "initialized", "fused", "imu_gap"}
@@ -87,7 +90,7 @@ def run(exe, demo, root):
     assert any(s["status"] == "imu_gap" and s["has_prior"] == "0" for s in states)
     odometry = rows(output / "imu_odometry.csv")
     times = [int(s["timestamp_ns"]) for s in odometry]
-    assert times[:320] == [start + i * 5_000_000 for i in range(401, 721)]
+    assert times[:580] == [start + i * 5_000_000 for i in range(141, 721)]
     assert times == sorted(set(times))
     assert all((t - start) % 5_000_000 == 0 for t in times)
     assert all(not 724 <= (t - start) // 5_000_000 <= 733 for t in times)

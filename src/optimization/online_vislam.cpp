@@ -67,6 +67,7 @@ struct OnlineVislam::Impl {
         log(output / "vislam.csv"),
         odometry(output / "imu_odometry.csv"),
         callback(std::move(publish)) {
+    imu.ScaleNoise(config.imu_noise_scale);
     odometry
         << "timestamp_ns,segment,last_update_ns,px,py,pz,qx,qy,qz,qw,vx,vy,vz\n"
         << std::setprecision(16);
@@ -187,7 +188,7 @@ struct OnlineVislam::Impl {
     window.frames.back().state = BodyState(camera.pose, body_from_camera);
     window.frames.back().id = frame.id;
     window.frames.back().keyframe = frame.keyframe;
-    if (startup.size() < 41) {
+    if (startup.size() < inertial::kStereoStartupFrames) {
       Record("initializing");
       return;
     }
@@ -195,7 +196,8 @@ struct OnlineVislam::Impl {
     for (auto& f : startup)
       f.pose = Compose(map.frames.at(f.id).pose, Inverse(local_from_map));
     const auto solution =
-        inertial::Calibrate(startup, imu, config, body_from_camera);
+        inertial::Calibrate(startup, imu, config, body_from_camera,
+                            inertial::CalibrationMode::kStereo);
     if (!solution) {
       Reset("calibration_rejected");
       return;
@@ -210,12 +212,16 @@ struct OnlineVislam::Impl {
       f.state = BodyState(Scaled(startup[i].pose, solution->scale),
                           solution->body_from_camera);
       f.state.BiasValues() = solution->bias;
+      f.stationary = solution->stationary;
       if (i)
         f.from_previous =
             imu.Between(startup[i - 1].timestamp + solution->offset_ns,
                         startup[i].timestamp + solution->offset_ns);
     }
-    const auto alignment = batch.AlignGravity(imu.noise(), method);
+    const auto alignment =
+        solution->stationary
+            ? batch.AlignGravity(imu.noise(), method, solution->gravity_local)
+            : batch.AlignGravity(imu.noise(), method);
     if (!alignment) {
       Reset("gravity_unavailable");
       return;

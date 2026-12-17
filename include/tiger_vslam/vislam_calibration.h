@@ -14,6 +14,8 @@ struct Calibration {
   bool rotation_observable = false;
   bool translation_observable = false;
   bool acceleration_observable = false;
+  bool stationary = false;
+  Vector3 gravity_local = Vector3::Zero();
 };
 
 // Only the optional final BA retains accepted zero-velocity timestamps.
@@ -30,11 +32,16 @@ std::optional<Vector3> RefineGravity(const std::vector<StereoFrame>& poses,
                                      const StereoConfig& config,
                                      Calibration& calibration);
 
+enum class CalibrationMode { kMonocular, kStereo };
+// Stereo baseline already fixes the metric scale. This many metric poses are
+// enough to initialize gyro bias, gravity, velocity and observable bias.
+constexpr size_t kStereoStartupFrames = 15;
+
 // All poses are working camera poses T_CM in one continuous visual frame.
 // Consume a bounded startup batch once, before constructing a marginal prior.
-std::optional<Calibration> Calibrate(const std::vector<StereoFrame>& poses,
-                                     const ImuData& imu,
-                                     const StereoConfig& config,
-                                     const CameraPose& nominal);
+std::optional<Calibration> Calibrate(
+    const std::vector<StereoFrame>& poses, const ImuData& imu,
+    const StereoConfig& config, const CameraPose& nominal,
+    CalibrationMode mode = CalibrationMode::kMonocular);
 }  // namespace keyframe::inertial
 #endif

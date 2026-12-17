@@ -123,6 +123,7 @@ int RunEuroc(int argc, char** argv) {
              "--imu-offset-s SEC --fixed-imu-offset --estimate-imu-extrinsics --imu "
              "--imu-constant-bias "
              "--visual-sigma PIXELS --imu-stride N --gravity-sigma M_S2 "
+             "--imu-noise-scale FACTOR "
              "--imu-init --imu-stationary --imu-rounds N "
              "--imu-solver auto|sparse|jacobi|cluster "
              "--support-diagnostics\n";
@@ -367,6 +368,8 @@ int RunEuroc(int argc, char** argv) {
       config.inertial_stride = std::stoi(value());
     else if (arg == "--gravity-sigma")
       config.gravity_sigma = std::stod(value());
+    else if (arg == "--imu-noise-scale")
+      config.imu_noise_scale = std::stod(value());
     else if (arg == "--refine-map")
       config.map_input = value();
     else if (arg == "--gui")

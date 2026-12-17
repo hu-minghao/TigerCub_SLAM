@@ -131,6 +131,8 @@ def relative_errors(times, positions, rotations, truth_positions, truth_rotation
     if segments is not None:
         starts = starts[segments[starts] == segments[ends[starts]]]
     ends = ends[starts]
+    if len(starts) == 0:
+        return np.array([]), np.array([])
     rt = np.swapaxes(truth_rotations[starts], 1, 2)
     re = np.swapaxes(rotations[starts], 1, 2)
     truth_delta = np.einsum("nij,nj->ni", rt, truth_positions[ends] - truth_positions[starts])

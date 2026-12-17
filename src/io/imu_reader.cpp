@@ -63,6 +63,12 @@ ImuData::ImuData(const std::filesystem::path& dataset) {
   if (samples_.size() < 2)
     throw std::runtime_error("Insufficient IMU measurements");
 }
+void ImuData::ScaleNoise(double factor) {
+  if (!std::isfinite(factor) || factor <= 0)
+    throw std::invalid_argument("Invalid IMU noise scale");
+  noise_.acceleration *= factor;
+}
+
 ImuSample ImuData::Interpolate(int64_t timestamp) const {
   if (timestamp < samples_.front().timestamp ||
       timestamp > samples_.back().timestamp)

@@ -24,6 +24,88 @@ bool Observable(const Eigen::MatrixXd& nuisance, const Eigen::MatrixXd& target,
   return projected.jacobiSvd().singularValues().minCoeff() > threshold;
 }
 
+
+bool DetectStationaryStartup(const std::vector<StereoFrame>& poses,
+                             const ImuData& imu, int64_t offset_ns,
+                             Vector3* gyro_mean, Vector3* accel_mean) {
+  if (poses.size() < 3) return false;
+  const Vector3 origin = poses.front().pose.Center();
+  for (const auto& pose : poses) {
+    if ((pose.pose.Center() - origin).norm() > .05) return false;
+    const Eigen::AngleAxisd angle(pose.pose.rotation *
+                                  poses.front().pose.rotation.transpose());
+    if (std::abs(angle.angle()) > .05) return false;
+  }
+  const auto samples = imu.Between(poses.front().timestamp + offset_ns,
+                                   poses.back().timestamp + offset_ns);
+  if (samples.size() < 3) return false;
+  Vector3 gyro = Vector3::Zero(), accel = Vector3::Zero();
+  for (const auto& s : samples) {
+    gyro += s.gyro;
+    accel += s.acceleration;
+  }
+  gyro /= double(samples.size());
+  accel /= double(samples.size());
+  double gyro_var = 0, accel_var = 0;
+  for (const auto& s : samples) {
+    gyro_var += (s.gyro - gyro).squaredNorm();
+    accel_var += (s.acceleration - accel).squaredNorm();
+  }
+  gyro_var = std::sqrt(gyro_var / samples.size());
+  accel_var = std::sqrt(accel_var / samples.size());
+  if (gyro_var > .05 || accel_var > .5 || gyro.norm() > .3) return false;
+  *gyro_mean = gyro;
+  *accel_mean = accel;
+  return true;
+}
+
+void FitStationary(const std::vector<StereoFrame>& poses,
+                   const ImuData& imu, int64_t offset_ns, Calibration& cal) {
+  Vector3 gyro, accel;
+  if (!DetectStationaryStartup(poses, imu, offset_ns, &gyro, &accel)) return;
+  cal.bias.head<3>() = gyro;
+  cal.bias.tail<3>().setZero();
+  cal.scale = 1.;
+  cal.scale_observable = false;
+  cal.offset_observable = false;
+  cal.rotation_observable = false;
+  cal.translation_observable = false;
+  cal.acceleration_observable = false;
+  cal.stationary = true;
+  const auto first_body = Inverse(Compose(cal.body_from_camera, poses.front().pose));
+  cal.gravity_local = -first_body.rotation * accel;
+}
+
+void FitStereoGyroBias(const std::vector<StereoFrame>& poses,
+                       const ImuData& imu, const StereoConfig& config,
+                       Calibration& cal) {
+  const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
+                             ? TangentPreintegrate
+                             : Preintegrate;
+  const int pairs = static_cast<int>(poses.size()) - 1;
+  Eigen::MatrixXd j(3 * pairs, 3);
+  Eigen::VectorXd e(3 * pairs);
+  for (int i = 1; i <= pairs; ++i) {
+    const auto& previous = poses[i - 1];
+    const auto& current = poses[i];
+    const auto delta = integrate(
+        imu.Between(previous.timestamp + cal.offset_ns,
+                    current.timestamp + cal.offset_ns),
+        imu.noise(), cal.bias);
+    const Matrix3 visual =
+        previous.pose.rotation * current.pose.rotation.transpose();
+    const Matrix3 bc = cal.body_from_camera.rotation;
+    j.block<3, 3>(3 * (i - 1), 0) =
+        -delta.bias_jacobian.topLeftCorner<3, 3>();
+    e.segment<3>(3 * (i - 1)) =
+        LogRotation(delta.rotation.toRotationMatrix().transpose() * bc *
+                    visual * bc.transpose());
+  }
+  const Matrix3 system = j.transpose() * j + .01 * Matrix3::Identity();
+  const Vector3 bias = system.ldlt().solve(-j.transpose() * e);
+  if (bias.allFinite() && bias.norm() < .3) cal.bias.head<3>() += bias;
+}
+
 void FitRotation(const std::vector<StereoFrame>& poses, const ImuData& imu,
                  const StereoConfig& config, Calibration& cal) {
   const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
@@ -108,7 +190,7 @@ void FitRotation(const std::vector<StereoFrame>& poses, const ImuData& imu,
 std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
                                        const ImuData& imu,
                                        const StereoConfig& config,
-                                       Calibration& cal,
+                                       Calibration& cal, bool stereo = false,
                                        bool refinement = false) {
   const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
                              ? TangentPreintegrate
@@ -162,8 +244,9 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
       !refinement && config.estimate_imu_extrinsics &&
       Observable(a.topLeftCorner(n, 9), a.block(0, 9, n, 3), .15);
   if (!cal.translation_observable) a.middleCols(9, 3).setZero();
-  cal.scale_observable = !refinement && Observable(a.topLeftCorner(n, 12),
-                                                   a.topRightCorner(n, 1), .05);
+  cal.scale_observable =
+      !stereo && !refinement &&
+      Observable(a.topLeftCorner(n, 12), a.topRightCorner(n, 1), .05);
   if (!cal.scale_observable) a.col(12).setZero();
   // Conservative 5 mm visual-position noise, 0.2 m/s² and 1 cm priors.
   a.bottomRows(7).rightCols(7).diagonal() << .025, .025, .025, .5, .5, .5,
@@ -211,7 +294,7 @@ std::optional<Vector3> RefineGravity(const std::vector<StereoFrame>& poses,
   if (poses.size() < 15 || !config.online_vislam) return std::nullopt;
   auto fit = calibration;
   // Integrate around the last accepted window bias. Fit only its increment.
-  const auto g = FitAcceleration(poses, imu, config, fit, true);
+  const auto g = FitAcceleration(poses, imu, config, fit, false, true);
   if (!g || g->normalized().z() < std::cos(.05)) return std::nullopt;
   calibration.bias.tail<3>() = fit.bias.tail<3>();
   calibration.acceleration_observable = true;
@@ -221,17 +304,24 @@ std::optional<Vector3> RefineGravity(const std::vector<StereoFrame>& poses,
 std::optional<Calibration> Calibrate(const std::vector<StereoFrame>& poses,
                                      const ImuData& imu,
                                      const StereoConfig& config,
-                                     const CameraPose& nominal) {
+                                     const CameraPose& nominal,
+                                     CalibrationMode mode) {
   if (poses.size() < 15 || !config.online_vislam) return std::nullopt;
+  const bool stereo = mode == CalibrationMode::kStereo;
   Calibration cal;
   cal.body_from_camera = nominal;
   cal.offset_ns = std::llround(config.camera_imu_offset_s * 1e9);
-  // Gyroscope bias and timing must be resolved before constructing any
-  // acceleration equations. FitAcceleration re-slices the corrected spans.
+  if (stereo) {
+    FitStationary(poses, imu, cal.offset_ns, cal);
+    if (cal.stationary) return cal;
+  }
+  // Stereo baseline fixes the metric scale. Start from a linear gyro bias
+  // solve, then refine it together with mounting and clock only if observable.
+  if (stereo) FitStereoGyroBias(poses, imu, config, cal);
   FitRotation(poses, imu, config, cal);
   if (!cal.bias.allFinite() || cal.bias.head<3>().norm() > .3)
     return std::nullopt;
-  FitAcceleration(poses, imu, config, cal);
+  FitAcceleration(poses, imu, config, cal, stereo);
   return cal;
 }
 }  // namespace keyframe::inertial

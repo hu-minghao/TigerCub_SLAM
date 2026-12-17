@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "tiger_vslam/camera_projection_cost.h"
 #include "tiger_vslam/inertial_batch.h"
 #include "tiger_vslam/inertial_residuals.h"
 #include "tiger_vslam/vislam_calibration.h"
@@ -19,6 +20,91 @@ namespace keyframe {
 namespace {
 using Bias = inertial::Bias;
 using State = inertial::State;
+Matrix3 Skew(const Vector3& a) {
+  Matrix3 h;
+  h << 0, -a.z(), a.y(), a.z(), 0, -a.x(), -a.y(), a.x(), 0;
+  return h;
+}
+Matrix3 Rotation(const double* x) {
+  const Eigen::Map<const Vector3> a(x);
+  const double t = a.norm();
+  if (t < 1e-12) return Matrix3::Identity();
+  return Eigen::AngleAxisd(t, a / t).toRotationMatrix();
+}
+Matrix3 Right(const Vector3& a) {
+  const double t = a.norm();
+  const Matrix3 h = Skew(a);
+  if (t < 1e-5) return Matrix3::Identity() - .5 * h + h * h / 6;
+  return Matrix3::Identity() - (1 - std::cos(t)) / (t * t) * h +
+         (t - std::sin(t)) / (t * t * t) * h * h;
+}
+
+// Raw fisheye projection in the full-batch solve. The state is
+// [rotation(W<-B), position(W), velocity, biases] (or 9D without biases);
+// the camera model cost owns the physical lens projection and noise
+// whitening. Geometry and lever arm match NavigationReprojection.
+class ModelReprojectionCost final : public ceres::CostFunction {
+ public:
+  ModelReprojectionCost(
+      const std::shared_ptr<const StereoModelContext>& model,
+      const Observation& observation, double sigma,
+      const Matrix3& body_from_camera, const Vector3& camera_in_body,
+      int state_size)
+      : projection_(MakeProjection(model, observation)),
+        camera_from_body_{body_from_camera.transpose(),
+                          -body_from_camera.transpose() * camera_in_body},
+        inv_sigma_(sigma > 0 ? 1. / sigma : 1.),
+        state_size_(state_size) {
+    set_num_residuals(projection_->num_residuals());
+    *mutable_parameter_block_sizes() = {state_size_, 3};
+  }
+  bool Evaluate(double const* const* p, double* residual,
+                double** jac) const override {
+    const Matrix3 body_from_world = Rotation(p[0]).transpose();
+    const Vector3 b = body_from_world * (Eigen::Map<const Vector3>(p[1]) -
+                                         Eigen::Map<const Vector3>(p[0] + 3));
+    const Vector3 pc = camera_from_body_.Transform(b);
+    const double identity[6]{};
+    const double* params[] = {identity, pc.data()};
+    double data[12] = {};
+    double* inner[] = {nullptr, data};
+    if (!projection_->Evaluate(params, residual, jac ? inner : nullptr))
+      return false;
+    const int n = num_residuals();
+    for (int k = 0; k < n; ++k) residual[k] *= inv_sigma_;
+    if (!jac) return true;
+    const Eigen::Matrix<double, Eigen::Dynamic, 3, 0, 4, 3> d =
+        Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, 3,
+                                       Eigen::RowMajor>>(data, n, 3) *
+        camera_from_body_.rotation * inv_sigma_;
+    if (jac[0]) {
+      Eigen::Map<Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic,
+                               Eigen::RowMajor>> j(jac[0], n, state_size_);
+      j.leftCols<3>() =
+          d * Skew(b) * Right(Eigen::Map<const Vector3>(p[0]));
+      j.middleCols<3>(3) = -d * body_from_world;
+      if (state_size_ > 6) j.rightCols(state_size_ - 6).setZero();
+    }
+    if (jac[1])
+      Eigen::Map<Eigen::Matrix<double, Eigen::Dynamic, 3,
+                               Eigen::RowMajor>>(jac[1], n, 3) =
+          d * body_from_world;
+    return true;
+  }
+
+ private:
+  static std::unique_ptr<ceres::CostFunction> MakeProjection(
+      const std::shared_ptr<const StereoModelContext>& model,
+      const Observation& observation) {
+    StereoProjectionCosts costs(model);
+    return costs.MakeCost(observation);
+  }
+  std::unique_ptr<ceres::CostFunction> projection_;
+  CameraPose camera_from_body_;
+  double inv_sigma_;
+  int state_size_;
+};
+
 // With fixed gravity the gauge is translation and yaw. Only release tilt
 // directions distinguishable from a constant accelerometer bias.
 struct NavigationAnchor {
@@ -83,14 +169,14 @@ inertial::Solution SolveInertialBatch(
     const inertial::Calibration* calibrated) {
   if (frames.size() < 3)
     throw std::runtime_error("Inertial optimization needs three frames");
-  if (calibrated && (!config.online_vislam || config.constant_inertial_bias ||
-                     config.image_mode != StereoImageMode::kRectified))
+  if (calibrated && (!config.online_vislam || config.constant_inertial_bias))
     throw std::invalid_argument("Invalid calibrated IMU batch configuration");
   const int iterations = config.global_iterations;
   const double visual_sigma = config.visual_sigma;
   const bool constant_bias = config.constant_inertial_bias;
   const double gravity_sigma = config.gravity_sigma;
   ImuData imu(dataset);
+  if (config.online_vislam) imu.ScaleNoise(config.imu_noise_scale);
   const double scale = calibrated ? calibrated->scale : 1.;
   const int64_t offset = calibrated ? calibrated->offset_ns : 0;
   const auto integrate =
@@ -178,20 +264,27 @@ inertial::Solution SolveInertialBatch(
       ordering->AddElementToGroup(state.pose.data(), 1);
       for (const auto& feature : frames[i].observations) {
         double* point = positions.at(point_slots.at(feature.point)).data();
-        ceres::CostFunction* visual =
-            constant_bias
-                ? static_cast<ceres::CostFunction*>(
-                      new ceres::AutoDiffCostFunction<NavigationReprojection, 3,
-                                                      9, 3>(
-                          new NavigationReprojection{
-                              {camera, rectified_from_body, camera_in_body,
-                               feature, visual_sigma}}))
-                : static_cast<ceres::CostFunction*>(
-                      new ceres::AutoDiffCostFunction<NavigationReprojection, 3,
-                                                      15, 3>(
-                          new NavigationReprojection{
-                              {camera, rectified_from_body, camera_in_body,
-                               feature, visual_sigma}}));
+        ceres::CostFunction* visual = nullptr;
+        if (config.image_mode == StereoImageMode::kRawModel) {
+          visual = new ModelReprojectionCost(
+              reader.model(), feature, visual_sigma, body_from_physical,
+              camera_in_body, constant_bias ? 9 : 15);
+        } else {
+          visual =
+              constant_bias
+                  ? static_cast<ceres::CostFunction*>(
+                        new ceres::AutoDiffCostFunction<NavigationReprojection,
+                                                        3, 9, 3>(
+                            new NavigationReprojection{
+                                {camera, rectified_from_body, camera_in_body,
+                                 feature, visual_sigma}}))
+                  : static_cast<ceres::CostFunction*>(
+                        new ceres::AutoDiffCostFunction<NavigationReprojection,
+                                                        3, 15, 3>(
+                            new NavigationReprojection{
+                                {camera, rectified_from_body, camera_in_body,
+                                 feature, visual_sigma}}));
+        }
         problem.AddResidualBlock(visual, new ceres::HuberLoss(2),
                                  state.pose.data(), point);
         ordering->AddElementToGroup(point, 0);

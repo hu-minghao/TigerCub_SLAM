@@ -123,6 +123,7 @@ struct StereoConfig {
   int inertial_rounds = 2;
   bool inertial_initialization = false;
   bool inertial_stationary = false;
+  double imu_noise_scale = 10.;
   bool support_diagnostics = false;
   bool landmark_quality = true;
   bool keyframe_lifecycle_evaluation = false;

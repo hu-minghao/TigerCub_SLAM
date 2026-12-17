@@ -189,9 +189,12 @@ static void ProcessStereo(const StereoSequence& reader,
   const int feature_target = std::min(EffectiveFeatureTarget(config),
                                       config.tracking_budget.max_observations);
   const int policy_target =
-      config.monocular
-          ? feature_target
-          : (config.realtime_priority.value_or(false) ? feature_target : 1200);
+      config.online_vislam && config.image_mode == StereoImageMode::kRawModel
+          ? std::min(feature_target, 100)
+          : (config.monocular
+                 ? feature_target
+                 : (config.realtime_priority.value_or(false) ? feature_target
+                                                              : 1200));
   KeyframePolicy keyframe_policy(reader.camera(), raw_context, policy_target,
                                  config.monocular);
   std::unique_ptr<CrossKeyframeTracker> cross_keyframe;

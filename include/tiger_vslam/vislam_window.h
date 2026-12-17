@@ -61,8 +61,9 @@ struct VislamWindow {
   double median_parallax = 0.;
   Vector3 baseline_center = Vector3::Zero();
 
-  std::optional<CameraPose> AlignGravity(const ImuNoise& noise,
-                                         PreintegrationMethod method);
+  std::optional<CameraPose> AlignGravity(
+      const ImuNoise& noise, PreintegrationMethod method,
+      const std::optional<Vector3>& measured_gravity = std::nullopt);
   // Choose a redundant frame using the optimized camera centres and shared
   // bearings. Indices are into the current chronological deque.
   std::optional<size_t> SelectRemoval(const WindowGeometry& geometry);

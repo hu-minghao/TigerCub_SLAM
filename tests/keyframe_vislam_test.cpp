@@ -103,6 +103,35 @@ void SquareRootPrior() {
   Check(error.topRows(15).norm() < 1e-10,
         "Prior must preserve curvature and gradient");
 }
+
+void StationaryGravityWindow() {
+  VislamWindow window;
+  const Matrix3 r = Eigen::AngleAxisd(
+                        .8, Vector3(1, 2, 3).normalized()).toRotationMatrix();
+  const Vector3 gravity =
+      Vector3(1.2, -2.1, -3.3).normalized() * 9.81;
+  const Vector3 specific = -r.transpose() * gravity;
+  for (int i = 0; i < 8; ++i) {
+    auto& f = window.frames.emplace_back();
+    f.state.SetPose(r, Vector3(.4, -.2, .1));
+    f.visual.reference = f.state;
+    f.visual.root.diagonal().setConstant(1e3);
+    f.state.Velocity() = Vector3(.3, -.1, .2);
+    if (i)
+      for (int j = 0; j <= 10; ++j)
+        f.from_previous.push_back(
+            {(10 * (i - 1) + j) * 5000000, Vector3::Zero(), specific});
+  }
+  const auto transform =
+      window.AlignGravity(noise, PreintegrationMethod::kTangent, gravity);
+  Check(transform && (transform->rotation * gravity - window.Gravity()).norm() < 1e-9,
+        "Stationary gravity must align the measured specific force");
+  const auto& start = window.frames.front().state;
+  Check(start.Position().isZero() && start.Velocity().isZero() &&
+            (start.Rotation() * specific + window.Gravity()).norm() < 1e-9,
+        "Stationary alignment must zero velocity and preserve the anchor");
+}
+
 void GravityWindow(PreintegrationMethod method) {
   VislamWindow window;
   window.keyframe_capacity = 8;
@@ -231,6 +260,23 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
   Check(
       fit->offset_observable == dynamic && fit->rotation_observable == dynamic,
       "Calibration observability");
+  const auto stereo =
+      Calibrate(poses, imu, config, bc, CalibrationMode::kStereo);
+  Check(stereo && (stereo->bias.head<3>() - bg).norm() < .001 &&
+            stereo->scale == 1. && !stereo->scale_observable &&
+            stereo->stationary == !dynamic,
+        "Stereo calibration must keep the calibrated baseline scale");
+  if (!dynamic)
+    Check((stereo->gravity_local - VislamWindow::Gravity()).norm() < 1e-9 &&
+              stereo->bias.tail<3>().isZero(),
+          "Stationary startup must use the mean specific force for gravity");
+  const std::vector<StereoFrame> shortPoses(
+      poses.begin(), poses.begin() + kStereoStartupFrames);
+  const auto shortStereo =
+      Calibrate(shortPoses, imu, config, bc, CalibrationMode::kStereo);
+  Check(shortStereo && (shortStereo->bias.head<3>() - bg).norm() < .001 &&
+            shortStereo->scale == 1.,
+        "Short stereo startup failed to initialize IMU");
   if (dynamic)
     Check(std::abs(fit->offset_ns - 4000000) < 200000, "Offset sign and units");
   else
@@ -254,6 +300,11 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
     const auto metric = Calibrate(scaled, imu, config, bc);
     Check(metric && metric->scale_observable && metric->scale > fixed->scale,
           "Visual-inertial scale correction has wrong sign");
+    const auto stereoMetric = Calibrate(
+        scaled, imu, config, bc, CalibrationMode::kStereo);
+    Check(stereoMetric && stereoMetric->scale == 1. &&
+              !stereoMetric->scale_observable,
+          "Stereo calibration must not fit scale");
     config.estimate_imu_extrinsics = true;
     auto wrong = bc;
     wrong.translation.x() += .01;
@@ -364,6 +415,7 @@ int main(int argc, char** argv) {
     SquareRootPrior();
     GravityWindow(PreintegrationMethod::kTangent);
     GravityWindow(PreintegrationMethod::kMidpoint);
+    StationaryGravityWindow();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
