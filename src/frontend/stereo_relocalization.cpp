@@ -132,7 +132,7 @@ bool Relocalizer::RecoverWithTracker(
   std::vector<cv::KeyPoint> features;
   cv::Mat descriptors;
   orb_->detectAndCompute(image, cv::noArray(), features, descriptors);
-  if (descriptors.rows < 30) return false;
+  if (descriptors.rows < 15) return false;
   std::vector<std::vector<cv::DMatch>> candidates(entries_.size());
   cv::BFMatcher matcher(cv::NORM_HAMMING);
   for (size_t i = 0; i < entries_.size(); ++i) {
@@ -153,7 +153,7 @@ bool Relocalizer::RecoverWithTracker(
   });
   for (size_t rank = 0; rank < std::min<size_t>(10, order.size()); ++rank) {
     const int index = order[rank];
-    if (candidates[index].size() < 30) break;
+    if (candidates[index].size() < 15) break;
     StereoFrame proposal = frame;
     proposal.observations.clear();
     proposal.pose = entries_[index].pose;
@@ -162,7 +162,7 @@ bool Relocalizer::RecoverWithTracker(
           {entries_[index].point_ids[match.queryIdx],
            features[match.trainIdx].pt, -1});
     if (prepare) prepare(proposal);
-    if (track(proposal) && proposal.observations.size() >= 30 &&
+    if (track(proposal) && proposal.observations.size() >= 15 &&
         proposal.observations.size() >= .35 * candidates[index].size()) {
       frame = std::move(proposal);
       frame.status = "relocalized";

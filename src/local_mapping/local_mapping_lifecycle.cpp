@@ -7,6 +7,7 @@
 #include <unordered_set>
 
 #include "tiger_vslam/cross_keyframe_landmarks.h"
+#include "tiger_vslam/landmark_range.h"
 #include "tiger_vslam/landmark_quality.h"
 #include "tiger_vslam/local_mapping_backend.h"
 
@@ -26,7 +27,7 @@ void ValidateSeedGeometry(const StereoSeed& seed,
   const bool raw = factory.kind() == StereoFactorKind::kModelPixel;
   const bool mono = factory.geometry()->workingModel()->monocular();
   const double range = raw || mono ? seed.position.norm() : seed.position.z();
-  if (!(range >= .3 && range <= 65))
+  if (!(range >= kMinLandmarkRange && range <= kMaxLandmarkRange))
     throw std::invalid_argument("Stereo seed range outside limits");
   const auto& rig = factory.geometry()->workingModel()->rig();
   const auto& m = seed.measurement;
@@ -196,7 +197,9 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
               *factory_, host.pose, frame.pose, host_pixel, candidate.pixel);
           if (geometry) {
             const double range = frame.pose.Transform(geometry->world).norm();
-            if (!(range >= .3 && range <= 65)) continue;
+            if (!(range >= kMinLandmarkRange &&
+                  range <= kMaxLandmarkRange))
+              continue;
           }
           if (geometry && (!best || geometry->relative_sigma < best->relative_sigma ||
                            (geometry->relative_sigma == best->relative_sigma &&

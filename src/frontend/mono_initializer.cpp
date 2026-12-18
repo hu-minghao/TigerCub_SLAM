@@ -1,4 +1,5 @@
 #include "tiger_vslam/mono_initializer.h"
+#include "tiger_vslam/landmark_range.h"
 
 #include <algorithm>
 #include <cmath>
@@ -198,7 +199,8 @@ MonoInitialization InitializeModelPixels(
     const Eigen::Vector2d a(points0[i].x, points0[i].y);
     const Eigen::Vector2d b(points1[i].x, points1[i].y);
     Eigen::Vector3d point;
-    if (!views.Triangulate(a, b, .3, 65, point)) continue;
+    if (!views.Triangulate(a, b, kMinLandmarkRange, kMaxLandmarkRange,
+                           point)) continue;
     Eigen::Vector2d projected;
     if (!views.ProjectRight(point, projected) ||
         (projected - b).norm() > config.reproj_threshold_px)

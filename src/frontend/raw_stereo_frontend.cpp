@@ -1,4 +1,5 @@
 #include "tiger_vslam/raw_stereo_frontend.h"
+#include "tiger_vslam/landmark_range.h"
 
 #include <algorithm>
 #include <cmath>
@@ -129,8 +130,9 @@ void RawStereoFrontend::MatchStereoAndTriangulate(
       Vector3 point;
       const auto triangulate = [&] {
         return context_->rig().Triangulate({left[index].x, left[index].y},
-                                           {matched.x, matched.y}, .3, 65,
-                                           point);
+                                           {matched.x, matched.y},
+                                           kMinLandmarkRange,
+                                           kMaxLandmarkRange, point);
       };
       if (!local_backward[j] ||
           !(cv::norm(left[index] - local_reverse[j]) < .5) || !triangulate())

@@ -159,7 +159,10 @@ bool RecoverTrackingPose(
     for (const auto& obs : frame.observations) {
       if (obs.point < 0) continue;
       const int dimension = obs.right < 0 ? 2 : stereo_dimension;
-      const double gate = 4 * factory.noise()->ChiSquareThreshold(dimension);
+      // Wide enough to include rolling-shutter / weak-texture KLT drift;
+      // RefineTrackingPose applies a robust Huber loss on this cohort and
+      // re-verifies with the configured inlier gate.
+      const double gate = 16 * factory.noise()->ChiSquareThreshold(dimension);
       double squared;
       if (factory.TrackingResidualSquared(refined, variables, obs,
                                           points[obs.point].position, squared) &&

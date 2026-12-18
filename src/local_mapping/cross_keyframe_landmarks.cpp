@@ -1,4 +1,5 @@
 #include "tiger_vslam/cross_keyframe_landmarks.h"
+#include "tiger_vslam/landmark_range.h"
 
 #include <Eigen/Cholesky>
 #include <algorithm>
@@ -20,7 +21,8 @@ constexpr int kCorners = 96;
 constexpr size_t kAttemptLimit = 192;
 constexpr size_t kPointLimit = 24;
 constexpr size_t kNeighborhoodScans = 4096;
-constexpr double kMinRange = .3, kMaxRange = 65;
+constexpr double kMinRange = kMinLandmarkRange;
+constexpr double kMaxRange = kMaxLandmarkRange;
 constexpr double kMinAngle = .01745329252;
 constexpr double kReprojectionPixels = 2;
 constexpr double kMaxRelativeSigma = .15;

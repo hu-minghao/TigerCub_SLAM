@@ -1,4 +1,5 @@
 #include "tiger_vslam/stereo_anchor.h"
+#include "tiger_vslam/landmark_range.h"
 
 #include <Eigen/Cholesky>
 #include <algorithm>
@@ -238,8 +239,9 @@ void AnchorPatchTracker::RefineWithLookup(
       const auto* point = point_lookup(feature.point);
       if (!host || !point) continue;
       const Vector3 host_point = host->Transform(*point);
-      if (raw_context_ ? (host_point.allFinite() && host_point.norm() > .3)
-                       : host_point.z() > .3)
+      if (raw_context_ ? (host_point.allFinite() &&
+                             host_point.norm() > kMinLandmarkRange)
+                       : host_point.z() > kMinLandmarkRange)
         Align(image, it->second, Compose(frame.pose, Inverse(*host)),
               host_point, feature);
     }

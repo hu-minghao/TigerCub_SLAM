@@ -37,16 +37,31 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
   cv::Mat translation, vector, inliers;
   if (object.size() >= 15) {
     const Camera& camera = model.nominalCamera();
-    solved = cv::solvePnPRansac(object, pixels, cv::Mat::eye(3, 3, CV_64F),
-                                cv::Mat(), vector, translation, false, 200,
-                                (monocular ? 2.5 : 1.5) /
-                                    std::max(camera.fx, camera.fy), .999,
-                                inliers, cv::SOLVEPNP_EPNP);
-    if (diagnostics) diagnostics->ransac_inliers = inliers.rows;
+    const double reproj_threshold =
+        (monocular ? 2.5 : 1.5) / std::max(camera.fx, camera.fy);
+    // A poor inlier ratio (rolling-shutter warp / weak-texture KLT drift)
+    // defeats 200 RANSAC iterations. Retry with a larger sample budget before
+    // declaring the frame lost.
+    for (const int iterations : {200, 2000}) {
+      solved = cv::solvePnPRansac(object, pixels, cv::Mat::eye(3, 3, CV_64F),
+                                  cv::Mat(), vector, translation, false,
+                                  iterations, reproj_threshold, .999, inliers,
+                                  cv::SOLVEPNP_EPNP);
+      if (diagnostics)
+        diagnostics->ransac_inliers = std::max(
+            diagnostics->ransac_inliers, solved ? inliers.rows : 0);
+      if (solved && inliers.rows >= 15) break;
+    }
   }
   const auto inlier = [&](const CameraPose& candidate, const Observation& obs) {
     return costs.InlierForValidatedMeasurement(candidate, obs, points[obs.point],
                                                2.5);
+  };
+  constexpr double kRelaxedSquaredScale = 4.0;
+  const auto relaxed_inlier = [&](const CameraPose& candidate,
+                                  const Observation& obs) {
+    return costs.InlierWithScale(candidate, obs, points[obs.point],
+                                 kRelaxedSquaredScale);
   };
   const auto accepted = [&](const CameraPose& candidate) {
     std::vector<Observation> out;
@@ -111,14 +126,32 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
     // after image RS correction. Retry with a 2x pixel gate (4x squared
     // chi-square) before declaring the frame lost; downstream PnP still fits
     // a robust pose and the inlier set is later revalidated.
-    constexpr double kRelaxedSquaredScale = 4.0;
-    const auto relaxed_inlier = [&](const CameraPose& candidate,
-                                    const Observation& obs) {
-      return costs.InlierWithScale(candidate, obs, points[obs.point],
-                                   kRelaxedSquaredScale);
-    };
     tracked = RecoverTrackingPose(costs, frame, solved ? &ransac_pose : nullptr,
                                   points, budget, relaxed_inlier, pose, best);
+  }
+  if (!tracked) {
+    // Last resort: robust Huber refinement from the constant-velocity pose
+    // seed over all valid observations. RANSAC cannot recover when the
+    // consensus fraction is very low, while a good prior still lets a robust
+    // solve converge; the scaled inlier gate then verifies the result.
+    std::vector<Observation> cohort;
+    cohort.reserve(frame.observations.size());
+    for (const auto& obs : frame.observations) {
+      Vector3 bearing;
+      if (obs.point >= 0 && static_cast<size_t>(obs.point) < points.size() &&
+          points[obs.point].position.allFinite() &&
+          costs.ValidateMeasurement(obs, &bearing))
+        cohort.push_back(obs);
+    }
+    CameraPose refined = frame.pose;
+    if (cohort.size() >= 15 &&
+        refined.rotation.allFinite() && refined.translation.allFinite() &&
+        RefineTrackingPose(costs, refined, cohort, frame.observations, points,
+                           budget, relaxed_inlier)) {
+      pose = refined;
+      best = std::move(cohort);
+      tracked = true;
+    }
   }
   if (!tracked) return false;
   if (diagnostics)

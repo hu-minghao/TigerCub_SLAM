@@ -1,4 +1,5 @@
 #include "tiger_vslam/stereo_loop.h"
+#include "tiger_vslam/landmark_range.h"
 
 #include <algorithm>
 #include <array>
@@ -91,7 +92,7 @@ bool HistoricalLoopMatcher::Verify(const cv::Mat& historical_image,
   for (const auto& feature : historical.observations) {
     const Vector3 local =
         current.pose.Transform(points.at(feature.point).position);
-    if (!local.allFinite() || local.z() < .3 ||
+    if (!local.allFinite() || local.z() < kMinLandmarkRange ||
         !Inside(feature.pixel, historical_image))
       continue;
     const cv::Point2f prediction(
@@ -124,8 +125,9 @@ bool HistoricalLoopMatcher::Verify(const cv::Mat& historical_image,
         cv::norm(after[i] - predicted[i]) >= 12)
       continue;
     const double depth = historical.pose.Transform(points[ids[i]].position).z();
-    if (depth > .3 && ConsistentPatch(camera_, historical_image, images.left,
-                                      relative, depth, before[i], after[i]))
+    if (depth > kMinLandmarkRange &&
+        ConsistentPatch(camera_, historical_image, images.left, relative,
+                        depth, before[i], after[i]))
       candidate.observations.push_back({ids[i], after[i], -1});
   }
   StereoFrontend(camera_).MatchStereo(images, candidate.observations);
@@ -144,7 +146,7 @@ bool HistoricalLoopMatcher::Verify(const cv::Mat& historical_image,
   std::vector<double> left_errors, right_errors;
   for (const auto& feature : features) {
     const Vector3 p = candidate.pose.Transform(points[feature.point].position);
-    if (p.z() <= .3) return false;
+    if (p.z() <= kMinLandmarkRange) return false;
     const double u = camera_.fx * p.x() / p.z() + camera_.cx;
     const double v = camera_.fy * p.y() / p.z() + camera_.cy;
     left_errors.push_back(std::hypot(u - feature.pixel.x, v - feature.pixel.y));

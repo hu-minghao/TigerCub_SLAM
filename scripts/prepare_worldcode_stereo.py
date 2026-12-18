@@ -7,6 +7,7 @@ Worldcode layout (produced by the data platform):
     └── datacore_data/
         ├── <channel>.mp4 / <channel>_960.mp4 / <channel>_480.mp4
         ├── <channel>_960.json      # per-frame index, frame_timestamps_ns
+        ├── <channel>_960.index.parquet  # same index (timestamps authoritative)
         └── ...
 
 This script:
@@ -39,7 +40,9 @@ Example:
 
 import argparse
 import json
+import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -287,20 +290,149 @@ def body_from_camera(cameras: dict, camera_name: str, body_name: str) -> np.ndar
     raise SystemExit(f"Calibration parent chain cycle at {camera_name}")
 
 
-def pick_video(datacore: Path, channel: str, want_width: int):
-    """Choose the encoded variant whose width matches the requested scale."""
-    candidates = []
+def load_parquet_timestamps(path: Path):
+    """Read frame_timestamps_ns from a worldcode .index.parquet file.
+
+    Worldcode stores the authoritative per-frame timestamps in both
+    `<channel>[_960].index.parquet` and the matching JSON index. PyArrow is
+    not available in every Python, so fall back to a known interpreter that
+    has it; return None when the file is missing or unreadable.
+    """
+    if not path.exists():
+        return None
+    try:
+        import pyarrow.parquet as pq
+        table = pq.read_table(str(path), columns=["frame_timestamps_ns"])
+        return [int(v) for v in table.column("frame_timestamps_ns").to_pylist()]
+    except Exception:
+        pass
+    code = ("import json, sys; import pyarrow.parquet as pq; "
+            "t = pq.read_table(sys.argv[1], columns=['frame_timestamps_ns']); "
+            "print(json.dumps([int(v) for v in "
+            "t.column('frame_timestamps_ns').to_pylist()]))")
+    for exe in (os.environ.get("WORLDCODE_PARQUET_PYTHON"),
+                "/home/tars/miniconda3/envs/wc_imu_check/bin/python",
+                "/home/tars/miniconda3/envs/sfm_run/bin/python"):
+        if not exe or not Path(exe).exists():
+            continue
+        try:
+            out = subprocess.run([exe, "-c", code, str(path)],
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True,
+                                 check=True).stdout
+            return json.loads(out.strip().splitlines()[-1])
+        except Exception:
+            continue
+    return None
+
+
+def attach_index_timestamps(datacore: Path, channel: str, path: Path,
+                            frames):
+    """Resolve per-frame timestamps from the parquet/json index pair.
+
+    Preferred source is `<video_stem>.index.parquet` (e.g.
+    `camera-rtsp-ll-hand_960.index.parquet`), then `<channel>.index.parquet`,
+    then the JSON `frame_timestamps_ns` written beside the video.
+    """
+    json_times = [int(f["frame_timestamps_ns"]) for f in frames]
+    parquet_paths = [path.with_suffix(".index.parquet"),
+                     datacore / f"{channel}.index.parquet"]
+    for pq_path in parquet_paths:
+        times = load_parquet_timestamps(pq_path)
+        if times is None:
+            continue
+        if len(times) != len(json_times):
+            print(f"[index] {pq_path.name}: {len(times)} rows vs "
+                  f"{path.name} {len(json_times)} json rows; ignoring parquet")
+            continue
+        mismatched = sum(a != b for a, b in zip(times, json_times))
+        if mismatched:
+            print(f"[index] {pq_path.name}: {mismatched}/{len(times)} "
+                  f"timestamps differ from {path.stem}.json; using parquet")
+        frames = [dict(f, frame_timestamps_ns=stamp)
+                  for f, stamp in zip(frames, times)]
+        print(f"[index] {channel}: timestamps from {pq_path.name} "
+              f"({len(times)} frames, {mismatched} differs from json)")
+        return frames
+    print(f"[index] {channel}: using json timestamps ({len(frames)} frames)")
+    return frames
+
+
+def video_variants(datacore: Path, channel: str):
+    """List encoded video variants (mp4 + json index) for a channel."""
+    variants = []
     for path in sorted(datacore.glob(f"{channel}*.mp4")):
-        suffix = path.stem[len(channel):]
         sidecar = datacore / f"{path.stem}.json"
         if not sidecar.exists():
             continue
         frames = json.loads(sidecar.read_text())
         width = frames[0]["width"] if frames else 0
-        candidates.append((abs(width - want_width), suffix, path, frames))
-    if not candidates:
+        height = frames[0]["height"] if frames else 0
+        if not width or not height:
+            continue
+        variants.append({"path": path, "frames": frames,
+                         "width": width, "height": height})
+    if not variants:
         raise SystemExit(f"No video+index pair found for channel {channel}")
-    return min(candidates, key=lambda item: item[0])[2:]
+    return variants
+
+
+def pick_video_pair(datacore: Path, left_channel: str, right_channel: str,
+                    want_width: int):
+    """Pick left/right video variants with a common native resolution.
+
+    Worldcode normally ships _960/_480/full variants for both cameras, but
+    some episodes only have full resolution for one side. Choose a matching
+    left/right native size closest to `want_width`; if none exists, use the
+    finest available variant on each side and let ffmpeg scale both to the
+    requested output size.
+    """
+    lefts = video_variants(datacore, left_channel)
+    rights = video_variants(datacore, right_channel)
+    matching = []
+    for a in lefts:
+        for b in rights:
+            if (a["width"], a["height"]) == (b["width"], b["height"]):
+                matching.append((abs(a["width"] - want_width), a, b))
+    if matching:
+        _, left, right = min(matching, key=lambda item: item[0])
+    else:
+        left = min(lefts, key=lambda v: (v["width"], v["height"]))
+        right = min(rights, key=lambda v: (v["width"], v["height"]))
+        print(f"[video] no matching native resolution for "
+              f"{left_channel}/{right_channel}; using "
+              f"{left['width']}x{left['height']} + {right['width']}x{right['height']}"
+              f" (scaled to {want_width} wide)")
+    left_frames = attach_index_timestamps(
+        datacore, left_channel, left["path"], left["frames"])
+    right_frames = attach_index_timestamps(
+        datacore, right_channel, right["path"], right["frames"])
+    return left["path"], left_frames, right["path"], right_frames
+
+
+def pair_frames_by_timestamp(left_frames, right_frames, max_frames=0,
+                             tolerance_s=0.010):
+    """Pair left/right frames by capture timestamp, not by stream index.
+
+    Hand camera streams can start with a whole-frame offset (observed: one to
+    a few frames for some right-hand pairs, and ~28 frames when the two
+    camera clocks differ by ~0.93 s). Comparing the JSON frame timestamps
+    finds the true stereo partner for each left frame.
+    """
+    left_times = [int(f["frame_timestamps_ns"]) for f in left_frames]
+    right_times = [int(f["frame_timestamps_ns"]) for f in right_frames]
+    tol_ns = int(round(tolerance_s * 1e9))
+    pairs = []
+    j = 0
+    for i, stamp in enumerate(left_times):
+        while (j + 1 < len(right_times) and
+               abs(right_times[j + 1] - stamp) <= abs(right_times[j] - stamp)):
+            j += 1
+        if abs(right_times[j] - stamp) <= tol_ns:
+            pairs.append((i, j))
+            if max_frames > 0 and len(pairs) >= max_frames:
+                break
+    return pairs
 
 
 def write_mav0(out: Path, stereo: dict, timestamps, gt_tum, rolling_shutter=None):
@@ -511,25 +643,37 @@ def main():
     left_size = cameras[left_channel]["ImageSize"]
     want_width = int(round(left_size[0] * args.scale))
     want_height = int(round(left_size[1] * args.scale))
-    left_video, left_frames = pick_video(datacore, left_channel, want_width)
-    right_video, right_frames = pick_video(datacore, right_channel, want_width)
-    frame_count = min(len(left_frames), len(right_frames))
-    if args.max_frames > 0:
-        frame_count = min(frame_count, args.max_frames)
-    timestamps = [f["frame_timestamps_ns"] for f in left_frames[:frame_count]]
+    left_video, left_frames, right_video, right_frames = pick_video_pair(
+        datacore, left_channel, right_channel, want_width)
+    pairs = pair_frames_by_timestamp(left_frames, right_frames, args.max_frames)
+    if len(pairs) < 2:
+        raise SystemExit(
+            f"Only {len(pairs)} stereo frame pairs matched by timestamp")
+    frame_count = len(pairs)
+    left_indices = [i for i, _ in pairs]
+    timestamp_offset = (pairs[0][1] - pairs[0][0])
+    if timestamp_offset != 0 or len(left_indices) != len(left_frames):
+        print(f"[sync] paired {frame_count} frames by timestamp "
+              f"(left={len(left_frames)}, right={len(right_frames)}, "
+              f"initial right-left offset={timestamp_offset} frames)")
+    timestamps = [int(left_frames[i]["frame_timestamps_ns"])
+                  for i in left_indices]
 
     native_width = left_frames[0]["width"]
     native_height = left_frames[0]["height"]
-    if (right_frames[0]["width"], right_frames[0]["height"]) != (
-            native_width, native_height):
-        raise SystemExit("Left and right videos have different resolutions")
+    right_native = (right_frames[0]["width"], right_frames[0]["height"])
     width, height = want_width, want_height
     if native_width < want_width or native_height < want_height:
         raise SystemExit(
             f"Wanted {want_width}x{want_height} larger than source "
             f"{native_width}x{native_height}")
+    if right_native[0] < want_width or right_native[1] < want_height:
+        raise SystemExit(
+            f"Wanted {want_width}x{want_height} larger than right source "
+            f"{right_native[0]}x{right_native[1]}")
     scale = width / left_size[0]
-    resized = (native_width, native_height) != (width, height)
+    resized = ((native_width, native_height) != (width, height) or
+               right_native != (width, height))
     print(f"[video] {left_video.name} + {right_video.name}: {frame_count} frames "
           f"{native_width}x{native_height} -> {width}x{height}")
 
@@ -537,25 +681,69 @@ def main():
     left_dir, right_dir = args.out / "left", args.out / "right"
     video_filter = (f"scale={width}:{height},format=gray" if resized
                     else "format=gray")
-    for source, target in ((left_video, left_dir), (right_video, right_dir)):
-        target.mkdir(exist_ok=True)
-        existing = len(list(target.glob("*.png")))
-        if args.keep_frames and existing == frame_count:
-            print(f"[frames] reuse {existing} images in {target}")
-            continue
-        for stale in target.glob("*.png"):
-            stale.unlink()
-        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i",
-                   str(source), "-vf", video_filter, "-vsync", "0"]
-        if args.max_frames > 0:
-            command += ["-frames:v", str(args.max_frames)]
-        command += ["-start_number", "0", str(target / "%06d.png")]
-        subprocess.run(command, check=True)
-        extracted = len(list(target.glob("*.png")))
-        if extracted < frame_count:
-            raise SystemExit(
-                f"Decoded {extracted} frames from {source}, expected {frame_count}")
-        print(f"[frames] {extracted} images -> {target}")
+    meta_path = args.out / "frame_pairs.json"
+    expected_pairs = [[i, j] for i, j in pairs]
+    reuse = False
+    if args.keep_frames and meta_path.exists():
+        try:
+            saved = json.loads(meta_path.read_text())
+            replay = saved.get("pairs")
+            if (replay == expected_pairs and
+                    len(list(left_dir.glob("*.png"))) == frame_count and
+                    len(list(right_dir.glob("*.png"))) == frame_count and
+                    all((right_dir / name).is_file()
+                        for name in (f"{k:06d}.png" for k in range(frame_count)))):
+                reuse = True
+        except Exception:
+            reuse = False
+    if reuse:
+        print(f"[frames] reuse {frame_count} paired images in {left_dir} / {right_dir}")
+    else:
+        left_dir.mkdir(exist_ok=True)
+        right_dir.mkdir(exist_ok=True)
+        for target in (left_dir, right_dir):
+            for stale in target.glob("*.png"):
+                stale.unlink()
+        # Decode each source stream once into a scratch folder, then copy the
+        # timestamp-matched frames to the compact output indices. ffmpeg
+        # frame order follows the JSON frame list, so scratch index == JSON
+        # index.
+        scratch_left = args.out / ".left_src"
+        scratch_right = args.out / ".right_src"
+        for scratch, source in ((scratch_left, left_video),
+                                (scratch_right, right_video)):
+            if scratch.exists():
+                for stale in scratch.glob("*.png"):
+                    stale.unlink()
+            scratch.mkdir(parents=True, exist_ok=True)
+            command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                       "-i", str(source), "-vf", video_filter, "-vsync", "0",
+                       "-start_number", "0", str(scratch / "%06d.png")]
+            subprocess.run(command, check=True)
+            extracted = len(list(scratch.glob("*.png")))
+            need = len(left_frames) if scratch == scratch_left else len(right_frames)
+            if extracted < need:
+                raise SystemExit(
+                    f"Decoded {extracted} frames from {source}, expected {need}")
+        for k, (i, j) in enumerate(pairs):
+            for scratch, idx, target in (
+                    (scratch_left, i, left_dir),
+                    (scratch_right, j, right_dir)):
+                src = scratch / f"{idx:06d}.png"
+                dst = target / f"{k:06d}.png"
+                if dst.exists():
+                    dst.unlink()
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copyfile(src, dst)
+        for scratch in (scratch_left, scratch_right):
+            shutil.rmtree(scratch, ignore_errors=True)
+        meta_path.write_text(json.dumps(
+            {"left_channel": left_channel, "right_channel": right_channel,
+             "pairs": expected_pairs}, indent=1))
+        print(f"[frames] {frame_count} timestamp-paired images -> "
+              f"{left_dir} / {right_dir}")
 
     with open(args.out / "stereo.csv", "w") as stream:
         stream.write("timestamp_ns,filename\n")

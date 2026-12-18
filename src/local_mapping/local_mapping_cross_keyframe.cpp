@@ -5,6 +5,7 @@
 
 #include "tiger_vslam/aliases.h"
 #include "tiger_vslam/cross_keyframe_landmarks.h"
+#include "tiger_vslam/landmark_range.h"
 #include "tiger_vslam/local_mapping_backend.h"
 
 namespace keyframe {
@@ -26,7 +27,8 @@ bool Visible(const StereoCameraRig& rig, const CameraPose& pose,
     return false;
   const auto local = pose.Transform(point.position);
   const double range = local.norm();
-  if (!(range >= .3 && range <= 65)) return false;
+  if (!(range >= kMinLandmarkRange && range <= kMaxLandmarkRange))
+    return false;
   Vector3 ray;
   Eigen::Vector2d projected;
   return rig.UnprojectLeft(measured, ray) && ray.dot(local) > 0 &&

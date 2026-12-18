@@ -1,4 +1,5 @@
 #include "tiger_vslam/loop_features.h"
+#include "tiger_vslam/landmark_range.h"
 
 #include <algorithm>
 #include <cmath>
@@ -150,8 +151,9 @@ LoopFeatures ExtractLoopFeatures(
       result.depth_valid[i] =
           observation.right >= 0 &&
           raw->rig().Triangulate({observation.pixel.x, observation.pixel.y},
-                                 {observation.right, observation.right_y}, .3,
-                                 65, result.camera_points[i]);
+                                 {observation.right, observation.right_y},
+                                 kMinLandmarkRange, kMaxLandmarkRange,
+                                 result.camera_points[i]);
       continue;
     }
     const double disparity = observation.pixel.x - observation.right;

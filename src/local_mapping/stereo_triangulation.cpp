@@ -1,4 +1,5 @@
 #include "tiger_vslam/stereo_triangulation.h"
+#include "tiger_vslam/landmark_range.h"
 
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
@@ -20,7 +21,9 @@ bool Retriangulate(const Camera& camera, const std::vector<StereoFrame>& frames,
     for (const auto& feature : frame.observations) {
       const Vector3 local =
           frame.pose.Transform(points.at(feature.point).position);
-      if (local.z() < .3 || local.z() > 65) continue;
+      if (local.z() < kMinLandmarkRange ||
+          local.z() > kMaxLandmarkRange)
+        continue;
       auto& system = systems[feature.point];
       auto add = [&](double u, double v, double baseline, bool vertical) {
         const double x = (u - camera.cx) / camera.fx;

@@ -44,8 +44,19 @@ python3 scripts/prepare_worldcode_stereo.py \
   --pair fpv --scale 0.5
 ```
 
-输出 `<out>/left|right/*.png`、`stereo.csv`（左侧逐帧时间戳）与 `stereo.yaml`。
-fpv 对基线约 59.7 mm；左右帧时间戳偏差 < 0.5 ms，`_960.json` 可直接配对。
+输出 `<out>/left|right/*.png`、`stereo.csv`（左侧逐帧时间戳）、`stereo.yaml` 与
+`frame_pairs.json`（左右源帧号配对）。**时间戳以 worldcode 的
+`datacore_data/<channel>[_960].index.parquet` 与同名 `.json` 中的
+`frame_timestamps_ns` 为准，左右帧按该时间戳配对而不是按流下标直接配对**。脚本优先
+读取所选视频对应的 `<video_stem>.index.parquet`，其次 `<channel>.index.parquet`，
+并与 JSON 的 `frame_timestamps_ns` 交叉校验（不一致时打印差异并以 parquet 为准），
+最后在 10 ms 容差内做最近时间戳匹配。fpv 双目同步良好（偏移 0 帧）；手部相机常出现
+1 帧、2 帧（约 33/67 ms）甚至整段 28 帧（约 0.93 s 时钟差）的流起始偏移，按流下标
+配对会把错误时刻的右图配给左图，导致双目几何失效、右目观测大面积不一致。脚本把
+匹配后的左右图按紧凑输出下标写出；`--keep-frames` 通过 `frame_pairs.json` 校验配对
+一致后才复用旧帧。部分 worldcode（如 0135051C 左手）仅有一路含 `_960` 视频，脚本
+会在左右视频原生分辨率不一致时选用共同可用的最高原生分辨率（如 1920×1536）再由
+ffmpeg 统一缩放到目标尺寸。fpv 对基线约 59.7 mm。
 
 脚本同时解析该对的 `datacore_record/*_imu.record`（fpv → `fpv_imu.record`/`fpv-imu`，
 手部 → `left_imu.record`/`gripper-left-imu`、`right_imu.record`/`gripper-right-imu`），

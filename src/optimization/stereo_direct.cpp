@@ -1,4 +1,5 @@
 #include "tiger_vslam/stereo_direct.h"
+#include "tiger_vslam/landmark_range.h"
 
 #include <ceres/ceres.h>
 
@@ -69,7 +70,9 @@ bool PhotometricBundle::Optimize(
       if (track.host < 0) {
         const double depth =
             frames[index].pose.Transform(points[feature.point].position).z();
-        if (!std::isfinite(depth) || depth < .3 || depth > 65) continue;
+        if (!std::isfinite(depth) || depth < kMinLandmarkRange ||
+            depth > kMaxLandmarkRange)
+          continue;
         track.host = index;
         track.anchor = feature;
         track.rho = 1 / depth;
@@ -135,7 +138,7 @@ bool PhotometricBundle::Optimize(
                                     camera_.fx * camera_.baseline}),
         new ceres::HuberLoss(2), &track.rho);
     problem.SetParameterLowerBound(&track.rho, 0, 1. / 65);
-    problem.SetParameterUpperBound(&track.rho, 0, 1. / .3);
+    problem.SetParameterUpperBound(&track.rho, 0, 1. / kMinLandmarkRange);
     ordering->AddElementToGroup(&track.rho, 0);
     ++selected;
   }

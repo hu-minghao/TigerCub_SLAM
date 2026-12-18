@@ -1,9 +1,9 @@
 #include "tiger_vslam/frame_tracker.h"
+#include "tiger_vslam/landmark_range.h"
 #include "tiger_vslam/raw_stereo_frontend.h"
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <opencv2/imgproc.hpp>
 #include <stdexcept>
 #include <unordered_set>
@@ -319,13 +319,35 @@ FrameTrackingOutput FrameTracker::Process(
           }
         }
       }
-      if (!recovered_with_left && raw && !mono && !expired())
+      // The constant-velocity seed can overshoot during sudden motion changes.
+      // Retry from the previous frame's pose before declaring tracking lost.
+      bool recovered_with_pose = false;
+      if (!recovered_with_left && !expired()) {
+        StereoFrame retry = frame;
+        retry.pose = last.pose;
+        stamp(retry);
+        const auto retry_cohort = CaptureTrackingCohort(retry);
+        PoseDiagnostics retry_diagnostics;
+        if (measure(Stage::kPose, [&] {
+              return optimizer_.TrackWithPointLookup(
+                  retry, [&](int point) { return snapshot->Point(point); },
+                  &retry_diagnostics);
+            })) {
+          frame = std::move(retry);
+          cohort = retry_cohort;
+          diagnostics.pose = retry_diagnostics;
+          recovered_with_pose = true;
+        }
+      }
+      if (!recovered_with_left && !recovered_with_pose && raw && !mono &&
+          !expired())
         output.local_map_observations = measure(Stage::kLocalMap, [&] {
           return local_map_.Refine(stereo_flow, frame, *snapshot, frontend_, optimizer_,
                                    stamp, &work, abrupt_changes, &diagnostics.pose);
         });
-      if (recovered_with_left || output.local_map_observations > 0) {
-        if (!recovered_with_left)
+      if (recovered_with_left || recovered_with_pose ||
+          output.local_map_observations > 0) {
+        if (!recovered_with_left && !recovered_with_pose)
           cohort = CaptureTrackingCohort(frame);
         if (callbacks.capture_candidates) diagnostics.candidates = frame.observations;
       } else {
@@ -644,7 +666,8 @@ void FrameTracker::RecoverMapObservations(StereoFrame& frame,
       const Vector3 local = frame.pose.Transform(world);
       const double range = raw ? local.norm() : local.z();
       Eigen::Vector2d projected;
-      if (!(range >= .3 && range <= 60) || !model.project(local, projected) ||
+      if (!(range >= kMinLandmarkRange && range <= kMaxLandmarkRange) ||
+          !model.project(local, projected) ||
           projected.x() < 0 || projected.y() < 0 ||
           projected.x() >= image.cols || projected.y() >= image.rows)
         continue;

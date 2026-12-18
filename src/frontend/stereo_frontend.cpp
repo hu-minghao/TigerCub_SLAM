@@ -5,6 +5,7 @@
 
 #include "tiger_vslam/euroc.h"
 #include "tiger_vslam/exposure_temporal_flow.h"
+#include "tiger_vslam/landmark_range.h"
 #include "tiger_vslam/observation_contract.h"
 #include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/raw_stereo_frontend.h"
@@ -288,7 +289,7 @@ std::vector<StereoSeed> StereoFrontend::PrepareSeeds(
     if (feature.right < 0) continue;
     const double depth =
         camera_.fx * camera_.baseline / (feature.pixel.x - feature.right);
-    if (depth < .3 || depth > 65) continue;
+    if (depth < kMinLandmarkRange || depth > kMaxLandmarkRange) continue;
     const Vector3 local((feature.pixel.x - camera_.cx) * depth / camera_.fx,
                         (feature.pixel.y - camera_.cy) * depth / camera_.fy,
                         depth);
