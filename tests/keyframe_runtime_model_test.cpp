@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "keyframe_raw_runtime_fixture.h"
+#include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/runtime_metrics.h"
 #include "tiger_vslam/runtime_resources.h"
 #include "tiger_vslam/runtime_views.h"
@@ -239,6 +240,33 @@ void MotionSummaries() {
                                     .toRotationMatrix();
   Check((reconstructed - singular).norm() < 1e-8,
         "RPY must remain a valid convention at gimbal lock");
+}
+void ImuLayerDrawing() {
+  TrajectoryView view(nullptr, true);
+  view.resize(760, 480);
+  auto snapshot = std::make_shared<RuntimeSnapshot>();
+  snapshot->trajectory = {{1, {}, true, 1},
+                          {2, {Matrix3::Identity(), {-2, 0, 0}}, false, 2}};
+  view.SetSnapshot(snapshot);
+  auto* toggle = view.findChild<QCheckBox*>("imuLayerControl");
+  Check(toggle && toggle->isChecked(), "Missing IMU layer control");
+  const auto grab = [&] { return view.grab().toImage().copy(110, 20, 630, 390); };
+  const auto empty = grab();
+  ImuOdometrySample a{}, b{};
+  a.reference_frame = 1;
+  b.reference_frame = 2;
+  a.reference_from_body.translation.y() = .2;
+  view.AppendImu({a, b}, 0);
+  const auto connected = grab();
+  Check(empty != connected, "No 3D IMU path");
+  toggle->setChecked(false);
+  Check(empty == grab(), "IMU layer still visible");
+  toggle->setChecked(true);
+  view.AppendImu({}, 1);
+  Check(empty == grab(), "Previous IMU trajectory survived restart");
+  b.segment = 2;
+  view.AppendImu({a, b}, 0);
+  Check(connected != grab(), "Connected IMU poses across a tracking gap");
 }
 void TrajectoryGridDrawing() {
   TrajectoryView view;
@@ -680,6 +708,7 @@ int main(int argc, char** argv) {
     AcceptedLoopSnapshotsAndSegments();
     LoopEdgeDrawing();
     MotionSummaries();
+    ImuLayerDrawing();
     TrajectoryGridDrawing();
     CameraOrientationMarkerDrawing();
     ProcessUsage();

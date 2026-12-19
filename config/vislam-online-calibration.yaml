@@ -1,0 +1,18 @@
+# Stereo VI. The 2 Hz calibration steps run inside joint window updates.
+use_imu: true
+preintegration: tangent
+# Multipliers on the four densities from imu0/sensor.yaml, before squaring.
+gyro_noise_scale: 1.0
+accel_noise_scale: 10.0       # --imu-noise-scale overrides only this value
+gyro_walk_scale: 1.0
+accel_walk_scale: 1.0
+recent_full_states: 6
+historical_ba: false
+vislam_window_hz: 15
+online_calibration: true
+calibration_update_hz: 2
+estimate_time_offset: true
+time_offset: 0.0               # t_imu - t_cam in seconds
+time_offset_prior_sigma: 0.003
+estimate_extrinsic_rotation: true
+estimate_extrinsic_translation: false

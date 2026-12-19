@@ -25,6 +25,47 @@ Matrix3 RightJacobian(const Vector3& v) {
   return Matrix3::Identity() - (1 - std::cos(theta)) / (theta * theta) * skew +
          (theta - std::sin(theta)) / (theta * theta * theta) * skew * skew;
 }
+using Joint = Eigen::Matrix<double, 15, 15>;
+using Motion = Eigen::Matrix<double, 9, 9>;
+using Input = Eigen::Matrix<double, 9, 6>;
+
+// Error = true increment minus the prediction made with the initial bias.
+// Within a step, the Brownian bias average has variance q*h/3 and
+// covariance q*h/2 with the terminal walk. This also handles partial steps
+// at camera boundaries. White-noise densities describe interval averages.
+void Advance(Joint& p, const Motion& f, const Input& g, const ImuNoise& noise,
+             double dt) {
+  Eigen::Matrix<double, 6, 1> white, walk;
+  white.head<3>().setConstant(noise.gyro * noise.gyro / dt);
+  white.tail<3>().setConstant(noise.acceleration * noise.acceleration / dt);
+  walk.head<3>().setConstant(noise.gyro_walk * noise.gyro_walk * dt);
+  walk.tail<3>().setConstant(noise.acceleration_walk * noise.acceleration_walk *
+                             dt);
+
+  // Block form of F=[f,-g;0,I]. Bias covariance stays diagonal.
+  const Input cross = f * p.topRightCorner<9, 6>();
+  const Input half = cross - g * (.5 * p.diagonal().tail<6>()).asDiagonal();
+  Motion next = f * p.topLeftCorner<9, 9>() * f.transpose();
+  next.noalias() -= half * g.transpose();
+  next.noalias() -= g * half.transpose();
+  next.noalias() += g * (white + walk / 3).asDiagonal() * g.transpose();
+  p.topLeftCorner<9, 9>() = next;
+  p.topRightCorner<9, 6>() =
+      cross - g * (p.diagonal().tail<6>() + .5 * walk).asDiagonal();
+  p.bottomLeftCorner<6, 9>() = p.topRightCorner<9, 6>().transpose();
+  p.diagonal().tail<6>() += walk;
+}
+
+void Whiten(Joint& p, Preintegration& result) {
+  // A single interval has a rank-deficient position/velocity block.
+  p.diagonal().head<9>().array() += 1e-14;
+  p.diagonal().tail<6>().array() += 1e-22;
+  Eigen::LLT<Joint> llt(p);
+  if (!p.allFinite() || llt.info() != Eigen::Success)
+    throw std::runtime_error("Invalid IMU covariance");
+  result.information = llt.matrixL().solve(Joint::Identity());
+}
+
 Preintegration Integrate(const std::vector<ImuSample>& samples,
                          const ImuNoise& noise,
                          const Eigen::Matrix<double, 6, 1>& bias,
@@ -33,7 +74,7 @@ Preintegration Integrate(const std::vector<ImuSample>& samples,
     throw std::runtime_error("Insufficient preintegration samples");
   Preintegration result;
   result.bias = bias;
-  Eigen::Matrix<double, 9, 9> p = Eigen::Matrix<double, 9, 9>::Zero();
+  Joint p = Joint::Zero();
   for (size_t i = 1; i < samples.size(); ++i) {
     const double dt = (samples[i].timestamp - samples[i - 1].timestamp) * 1e-9;
     if (dt <= 0 || dt > .02)
@@ -63,26 +104,14 @@ Preintegration Integrate(const std::vector<ImuSample>& samples,
           -.25 * r * Skew(acceleration) * midpoint_jacobian * dt * dt * dt;
       g.block<3, 3>(3, 3) = r * dt;
       g.block<3, 3>(6, 3) = .5 * r * dt * dt;
-      Eigen::Matrix<double, 6, 1> variance;
-      variance.head<3>().setConstant(noise.gyro * noise.gyro / dt);
-      variance.tail<3>().setConstant(noise.acceleration * noise.acceleration /
-                                     dt);
-      p = (f * p * f.transpose() + g * variance.asDiagonal() * g.transpose())
-              .eval();
+      Advance(p, f, g, noise, dt);
     }
     result.position += result.velocity * dt + .5 * r * acceleration * dt * dt;
     result.velocity += r * acceleration * dt;
     result.rotation = (result.rotation * Exp(gyro * dt)).normalized();
     result.dt += dt;
   }
-  if (covariance) {
-    p.diagonal().array() += 1e-14;
-    Eigen::LLT<Eigen::Matrix<double, 9, 9>> llt(p);
-    if (llt.info() != Eigen::Success)
-      throw std::runtime_error("Invalid IMU covariance");
-    result.information =
-        llt.matrixL().solve(Eigen::Matrix<double, 9, 9>::Identity());
-  }
+  if (covariance) Whiten(p, result);
   return result;
 }
 }  // namespace
@@ -111,11 +140,10 @@ Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
                                    const ImuNoise& noise,
                                    const Eigen::Matrix<double, 6, 1>& bias) {
   if (samples.size() < 2) throw std::runtime_error("Insufficient IMU samples");
-  using Covariance = Eigen::Matrix<double, 9, 9>;
   Preintegration result;
   result.bias = bias;
   Vector3 theta = Vector3::Zero();
-  Covariance p = Covariance::Zero();
+  Joint p = Joint::Zero();
   for (size_t i = 1; i < samples.size(); ++i) {
     const double dt = (samples[i].timestamp - samples[i - 1].timestamp) * 1e-9;
     if (dt <= 0 || dt > .02)
@@ -151,7 +179,7 @@ Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
         -r * Skew(a) * half_rotation.transpose() * RightJacobian(theta);
     const Matrix3 dw =
         -.5 * dt * r * Skew(a) * RightJacobian(half_step);
-    Covariance f = Covariance::Identity();
+    Motion f = Motion::Identity();
     f.topLeftCorner<3, 3>() += derivative * dt;
     f.block<3, 3>(3, 0) = da * dt;
     f.block<3, 3>(6, 0) = da * (.5 * dt * dt);
@@ -163,12 +191,7 @@ Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
     g.block<3, 3>(3, 3) = r * dt;
     g.block<3, 3>(6, 3) = r * (.5 * dt * dt);
     result.bias_jacobian = (f * result.bias_jacobian - g).eval();
-    Eigen::Matrix<double, 6, 1> variance;
-    variance.head<3>().setConstant(noise.gyro * noise.gyro / dt);
-    variance.tail<3>().setConstant(noise.acceleration * noise.acceleration /
-                                   dt);
-    p = (f * p * f.transpose() + g * variance.asDiagonal() * g.transpose())
-            .eval();
+    Advance(p, f, g, noise, dt);
     result.position += result.velocity * dt + .5 * r * a * dt * dt;
     result.velocity += r * a * dt;
     theta += inverse * w * dt;
@@ -179,15 +202,12 @@ Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
   result.rotation = Exp(theta);
   // The shared residual uses right rotation perturbations, not additive
   // rotation-vector errors. Transport all off-diagonal blocks as well.
-  Covariance transport = Covariance::Identity();
-  transport.topLeftCorner<3, 3>() = RightJacobian(theta);
-  result.bias_jacobian = (transport * result.bias_jacobian).eval();
-  p = (transport * p * transport.transpose()).eval();
-  p.diagonal().array() += 1e-14;
-  Eigen::LLT<Covariance> llt(p);
-  if (!p.allFinite() || llt.info() != Eigen::Success)
-    throw std::runtime_error("Invalid tangent IMU covariance");
-  result.information = llt.matrixL().solve(Covariance::Identity());
+  const Matrix3 transport = RightJacobian(theta);
+  result.bias_jacobian.topRows<3>() =
+      (transport * result.bias_jacobian.topRows<3>()).eval();
+  p.topRows<3>() = (transport * p.topRows<3>()).eval();
+  p.leftCols<3>() = (p.leftCols<3>() * transport.transpose()).eval();
+  Whiten(p, result);
   return result;
 }
 }  // namespace keyframe

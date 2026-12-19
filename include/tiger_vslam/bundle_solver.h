@@ -26,6 +26,8 @@ struct WindowBundleData {
   // Monocular windows fix the free scale gauge: single-thread solve + at least
   // two fixed poses.
   bool deterministic = false;
+  // Optional per-slot mask for read-only landmarks at the VI boundary.
+  std::vector<unsigned char> fixed_points;
 };
 
 struct WindowBundleResult {

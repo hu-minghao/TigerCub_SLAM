@@ -566,6 +566,98 @@ void OnlinePosePreservesLastPublicationAcrossLocalBa() {
         "local BA must advance geometry without advancing the global epoch");
 }
 
+void VislamHandoff() {
+  for (int scenario = 0; scenario < 6; ++scenario) {
+    origins_test::Fixture fixture;
+    fixture.config.online_vislam = PreintegrationMethod::kTangent;
+    LocalMappingWorker worker(fixture.camera, fixture.config, fixture.session,
+                              fixture.factory, g_output,
+                              LocalMappingWorkerMode::kDedicatedThread);
+    const auto ready = std::get<ReadyResult>(worker.WaitResult().value());
+    CommitFrameMessage begin;
+    begin.keyframe = fixture.Proposal(ready.token);
+    begin.source = ready.token;
+    begin.defer_for_vislam = true;
+    begin.capture_points = true;
+    begin.request_id = scenario == 5 ? 0 : 76;
+    std::thread::id owner;
+    LocalMapToken source;
+    begin.after_commit = [&](LocalMappingBackend& backend) {
+      owner = std::this_thread::get_id();
+      source = backend.CurrentToken();
+    };
+    Check(worker.Submit(std::move(begin)) == LocalMappingSubmit::kAccepted,
+          "VI setup failed");
+    if (scenario == 5) {
+      Check(
+          std::holds_alternative<FailureResult>(worker.WaitResult().value()) &&
+              owner == std::thread::id{},
+          "invalid request executed admission callbacks");
+      continue;
+    }
+    const auto ready_vi =
+        std::get<VislamPreparedResult>(worker.WaitResult().value());
+    Check(ready_vi.frame == 0 && ready_vi.request_id == 76 &&
+              owner != std::this_thread::get_id() && !worker.TryTakeResult(),
+          "unconfirmed geometry published before VI completion");
+    if (scenario == 1) continue;  // cancellation during solve must not hang
+    const int frame = scenario == 2 ? 1 : ready_vi.frame;
+    const uint64_t request = scenario == 3 ? 77 : ready_vi.request_id;
+    int installs = 0;
+    const auto install = [&](LocalMappingBackend& backend) {
+      ++installs;
+      auto pose = backend.Read().frames[0].pose;
+      pose.translation.x() = 1.03;
+      Check(owner == std::this_thread::get_id() &&
+                backend.CommitVislamGeometry(source, {{0, pose}}, {}),
+            "VI geometry not installed by the original owner");
+      Check(!backend.CommitVislamGeometry(source, {{0, pose}}, {}),
+            "stale geometry installed twice");
+    };
+    if (scenario == 4)
+      worker.Submit(ReadMapMessage{});
+    else
+      worker.Submit(CompleteVislamMessage{frame, request, install});
+    const auto result = worker.WaitResult().value();
+    if (scenario != 0) {
+      Check(std::holds_alternative<FailureResult>(result) && !installs,
+            "mismatched VI completion or premature map read accepted");
+      continue;
+    }
+    const auto& committed = std::get<CommitResult>(result);
+    Check(committed.request_id == request && installs == 1 &&
+              committed.committed.pose.translation.x() == 1.03 &&
+              committed.published_row.pose.translation.x() == 1.03 &&
+              committed.odometry_pose.translation.x() == 1.03 &&
+              committed.points.size() == 30,
+          "VI result used pre-solve geometry");
+    worker.Submit(CompleteVislamMessage{frame, request, install});
+    Check(std::holds_alternative<FailureResult>(worker.WaitResult().value()) &&
+              installs == 1,
+          "duplicate completion ran twice");
+  }
+}
+
+void BackgroundExclusion() {
+  BackgroundBudget budget;
+  std::promise<void> started;
+  std::future<bool> loop;
+  {
+    auto owner = budget.TryReserve();
+    Check(owner && !budget.TryReserve(), "two concurrent reservations");
+    loop = std::async(std::launch::async, [&] {
+      started.set_value();
+      auto running = budget.ReserveLoop();
+      return running && !budget.TryReserve();
+    });
+    started.get_future().wait();
+    Check(loop.wait_for(std::chrono::milliseconds(5)) ==
+              std::future_status::timeout,
+          "loop started during background BA");
+  }
+  Check(loop.get() && budget.TryReserve(), "loop did not release budget");
+}
+
 void OptionalComponents() {
   origins_test::Fixture fixture;
   auto deferred = fixture.config;
@@ -602,6 +694,8 @@ int main(int argc, char** argv) {
     DrainWaitsForBundleFeedback(true);
     OnlinePoseUsesPostCommitGeometry();
     OnlinePosePreservesLastPublicationAcrossLocalBa();
+    VislamHandoff();
+    BackgroundExclusion();
     OptionalComponents();
     return 0;
   } catch (const std::exception& error) {

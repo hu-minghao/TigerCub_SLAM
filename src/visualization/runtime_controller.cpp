@@ -148,6 +148,7 @@ RuntimeController::RuntimeController(
       sequence_(std::move(sequence)),
       log_level_(log_level),
       pose_every_(pose_every),
+      speed_(config_.online_vislam ? 1. : 0.),
       worker_(&RuntimeController::Worker, this) {}
 RuntimeController::~RuntimeController() {
   {
@@ -190,6 +191,8 @@ void RuntimeController::Restart() {
     steps_ = 0;
     restart_ = true;
     latest_.reset();
+    imu_display_.clear();
+    imu_started_ = false;
     map_bundle_.reset();
     frame_pause_ = false;
     map_capture_request_ = false;
@@ -250,6 +253,12 @@ RuntimeControlState RuntimeController::State() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return state_;
 }
+std::vector<ImuOdometrySample> RuntimeController::TakeImu() {
+  std::vector<ImuOdometrySample> packets;
+  std::lock_guard<std::mutex> lock(mutex_);
+  imu_display_.swap(packets);
+  return packets;
+}
 void RuntimeController::WaitFrame(const std::function<void()>& capture) {
   std::unique_lock<std::mutex> lock(mutex_);
   frame_pause_ = true;
@@ -277,7 +286,7 @@ void RuntimeController::WaitFrame(const std::function<void()>& capture) {
       wake_.wait(lock);
       continue;
     }
-    if (!state_.paused && speed_ > 0 &&
+    if (!state_.paused && !imu_started_ && speed_ > 0 &&
         last_start_.time_since_epoch().count()) {
       const auto deadline =
           last_start_ +
@@ -334,6 +343,20 @@ void RuntimeController::Worker() {
       std::shared_ptr<const StereoSequence> display_reader;
       DisplayWorker display(dataset_, config_.monocular);
       PipelineHooks hooks;
+      if (vislam()) {
+        hooks.imu_playback_speed = [this, generation] {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (stop_ || state_.generation != generation) return 0.;
+          return state_.paused ? -1. : speed_;
+        };
+        hooks.imu_odometry = [this, generation](const ImuOdometrySample& sample) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (stop_ || state_.generation != generation) return;
+          imu_started_ = true;
+          if (imu_display_.size() >= 512) imu_display_.clear();
+          imu_display_.push_back(sample);
+        };
+      }
       hooks.started = [&](const EurocReader& reader, int count) {
         display_reader = std::make_shared<const StereoSequence>(reader);
         display.Post(DisplayTask::kRequired, [source = display_reader, count](auto& recorder) {

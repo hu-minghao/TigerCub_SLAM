@@ -10,15 +10,39 @@ struct BatchSeed;
 }  // namespace inertial
 struct ImuOdometrySample {
   int64_t timestamp_ns;
+  // T_OB maps IMU coordinates to the continuous metric odometry frame.
   CameraPose odom_from_body;
   Vector3 velocity;
   int64_t last_update_ns;
   uint64_t segment;
+  // Exact transform back to the estimator's +Z-down frame at this timestamp.
+  CameraPose gravity_from_odom{};
+  int64_t published_steady_ns = 0;
+  // Relative to the matched physical cam0 pose, in visual map units. For
+  // display only. The odometry itself never depends on future map changes.
+  int reference_frame = -1;
+  CameraPose reference_from_body{};
+  Vector3 BodyVelocity() const {
+    return odom_from_body.rotation.transpose() * velocity;
+  }
+  CameraPose GravityFromBody() const {
+    return Compose(gravity_from_odom, odom_from_body);
+  }
 };
 using ImuOdometryCallback = std::function<void(const ImuOdometrySample&)>;
 
-// Predict runs in tracking. Refine runs in the blocking mapping transaction
-// after admission, with exclusive ownership of the formal map.
+// Only image correspondences cross the VI commit. Poses and landmark
+// positions must be read from the post-commit tracking snapshot.
+struct ViFlow {
+  int target = -1;
+  std::vector<Observation> source, matches;
+  std::vector<cv::Point2f> predictions;
+  bool reused = false;
+};
+
+// Exclusive handoff via the mapping queues: the owner captures the input,
+// tracking solves it, the owner installs geometry, then tracking completes
+// the update. No borrowed map storage reaches the solver.
 class OnlineVislam {
  public:
   OnlineVislam(const std::filesystem::path& dataset,
@@ -26,6 +50,10 @@ class OnlineVislam {
                std::shared_ptr<const StereoFactorFactory> factory,
                const StereoConfig& config, ImuOdometryCallback callback = {});
   ~OnlineVislam();
+  void StartPlayback(int64_t last_camera_ns, std::function<double()> speed);
+  void WaitForImage(int64_t camera_ns);
+  void StopPlayback();
+  std::optional<ViFlow> PredictNextFlow(int target, int64_t timestamp);
   const inertial::BatchSeed* FinalSeed() const;
   double Scale() const;
   CameraPose BodyFromCamera() const;
@@ -33,7 +61,21 @@ class OnlineVislam {
   std::optional<CameraPose> Predict(const StereoFrame& reference,
                                     int64_t timestamp,
                                     const CameraPose& constant_motion);
-  void Refine(LocalMappingBackend& backend);
+  // IDs appended by asynchronous matching after the tracking snapshot.
+  struct LateBirths {
+    size_t begin = 0, end = 0;
+    bool Contains(int id) const {
+      return id >= 0 && begin <= size_t(id) && size_t(id) < end;
+    }
+  };
+  void Prepare(LocalMappingBackend& backend, LateBirths late);
+  void Prepare(LocalMappingBackend& backend) { Prepare(backend, {}); }
+  void Solve(const std::function<void()>& checkpoint = {});
+  void Commit(LocalMappingBackend& backend);
+  void Finish();
+  // Keyframe released by the latest committed VI update, or -1.
+  int ReleasedKeyframe() const;
+  std::vector<int> ActiveFrames() const;
   void ProtectObservations(std::vector<int>& hosts) const;
 
  private:

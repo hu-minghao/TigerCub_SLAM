@@ -101,7 +101,9 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
           << ",\"maximum_scanned_observations\":" << actual.scanned_observations
           << ",\"maximum_iterations\":" << actual.iterations << "}";
   summary << ",\"local_ba_neighborhood\":{\"mode\":\""
-          << LocalBaNeighborhoodName(lb.neighborhood)
+          << LocalBaNeighborhoodName(config.historical_ba
+                                     ? LocalBaNeighborhood::kCovisibility
+                                     : lb.neighborhood)
           << "\",\"candidate_frame_limit\":" << kLocalBaCandidateFrameLimit
           << ",\"candidate_scan_limit\":" << kLocalBaCandidateScanLimit
           << ",\"construction_scan_limit\":" << lb.max_observations
@@ -225,6 +227,20 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << (config.cross_keyframe_landmarks.value_or(false) ? "true" : "false")
       << ",\"cross_keyframe_association\":"
       << (config.cross_keyframe_association ? "true" : "false")
+      << ",\"recent_full_states\":" << config.recent_full_states
+      << ",\"vislam_window_hz\":" << config.vislam_window_hz
+      << ",\"online_calibration\":" << (config.online_calibration ? "true" : "false")
+      << ",\"estimate_time_offset\":" << (config.estimate_time_offset ? "true" : "false")
+      << ",\"estimate_extrinsic_rotation\":" << (config.EstimateRotation() ? "true" : "false")
+      << ",\"estimate_extrinsic_translation\":" << (config.EstimateTranslation() ? "true" : "false")
+      << ",\"calibration_update_hz\":" << config.calibration_update_hz
+      << ",\"gyro_noise_scale\":" << config.gyro_noise_scale
+      << ",\"accel_noise_scale\":" << config.imu_noise_scale
+      << ",\"gyro_walk_scale\":" << config.gyro_walk_scale
+      << ",\"accel_walk_scale\":" << config.accel_walk_scale
+      << ",\"time_offset_prior_sigma\":" << config.time_offset_prior_sigma
+      << ",\"camera_imu_offset_s\":" << config.camera_imu_offset_s
+      << ",\"historical_ba\":" << (config.historical_ba ? "true" : "false")
       << ",\"online_vislam\":" << (config.online_vislam ? "true" : "false")
       << ",\"gravity_aligned\":" << (c.gravity_aligned ? "true" : "false")
       << ",\"imu_metric_scale\":" << c.imu_metric_scale

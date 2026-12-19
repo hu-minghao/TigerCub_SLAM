@@ -58,6 +58,8 @@ class LocalMappingWorker {
   // maintenance, legacy updates, submit local BA and synchronize aliases.
   void RunCommittedFrame(const EurocPipelineUpdates& updates,
                          const StereoImages& images);
+  void CompleteVislamFrame(const EurocPipelineUpdates& updates,
+                           const StereoImages& images);
   void DrainLandmarkCreation();
   // Dedicated-thread value-message entry. kRetryRequired keeps the caller's
   // value for a later retry; kClosed rejects after shutdown.
@@ -74,6 +76,8 @@ class LocalMappingWorker {
   KeyframeEventStream* keyframe_events();
 
  private:
+  void FinishFrame(const EurocPipelineUpdates& updates,
+                   const StereoImages& images);
   void CheckOwner() const;
   void Construct();
   void Loop();
@@ -107,6 +111,7 @@ class LocalMappingWorker {
   const size_t result_capacity_ = 8;
   std::unique_ptr<KeyframeEventStream> keyframe_events_;
   std::unique_ptr<LocalMappingBackend> backend_;
+  std::shared_ptr<BackgroundBudget> budget_;
   std::unique_ptr<LocalBaController> local_ba_;
   std::unique_ptr<KeyframeLifecycleEvaluator> lifecycle_;
   std::unique_ptr<AsyncLoopSession> async_session_;

@@ -5,6 +5,7 @@
 
 #include "tiger_vslam/bundle_worker.h"
 #include "tiger_vslam/frontend_telemetry.h"
+#include "tiger_vslam/historical_bundle.h"
 #include "tiger_vslam/keyframe_event_stream.h"
 #include "tiger_vslam/local_mapping_backend.h"
 using namespace keyframe;
@@ -94,6 +95,99 @@ void Validation() {
   append.timestamp = 103;
   b.CommitOrdinary(append, b.CurrentToken());
   Check(accept(tag), "append invalidated geometry feedback");
+}
+void HistoricalValidation() {
+  Fixture f;
+  LocalMappingBackend b(f.camera, f.config, f.session, f.factory);
+  f.frames[0].observations.resize(20);
+  b.Import(f.frames, f.points, f.keyframes);
+  const auto input = SelectHistoricalBundle(b, {1, 2}, {0}, {}, false);
+  Check(input.usable, "missing history validation fixture");
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    auto candidate = input;
+    auto solved = SolveWindowBundle(*f.factory, candidate.data, 4, {});
+    Check(solved.usable && solved.timing.solver_started, "invalid fixture solve");
+    if (scenario == 0) solved.timing.solver_started = false;
+    if (scenario == 1) candidate.data.poses.back().translation.x() += .5;
+    if (scenario == 2) solved.keep_mask.back().clear();
+    if (scenario == 3) candidate.data.positions.back().x() = NAN;
+    BundleSubmitMetrics metrics;
+    MergeHistoricalBundle(candidate, solved, 2, f.frames, f.points, metrics);
+    Check(metrics.stale_rejected == 1 && !metrics.geometry_changed &&
+              metrics.merged_frame_ids.empty() && metrics.merged_point_ids.empty() &&
+              f.frames[2].pose.translation == b.Read().frames[2].pose.translation &&
+              f.points[30].position == b.Read().points[30].position,
+          "invalid historical geometry partially applied");
+  }
+}
+void HistoricalGuard() {
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    Fixture f;
+    f.frames[0].observations.resize(20);
+    f.points[30].position.z() += .04;
+    LocalMappingBackend b(f.camera, f.config, f.session, f.factory);
+    b.Import(f.frames, f.points, f.keyframes);
+    const auto select = [&](std::vector<int> active, bool aliases = false) {
+      return SelectHistoricalBundle(b, {0, 1, 2}, active, {}, aliases);
+    };
+    Check(!select({0, 2}).usable, "active centre allowed");
+    auto s = select({0});
+    Check(s.usable && s.frame_ids == std::vector<int>({1, 2}) &&
+              s.data.fixed_count == 1 && s.active_begin == 1,
+          "protected old keyframe leaked into history");
+    Check(s.data.fixed_points.at(0) && !s.data.fixed_points.at(30),
+          "shared and private landmark ownership");
+    const auto aliases = select({0}, true);
+    Check(std::count(aliases.data.fixed_points.begin(),
+                     aliases.data.fixed_points.end(), 1) == 40,
+          "alias protection");
+    BundleWorker worker(f.camera, 2, 8, f.factory);
+    const auto tag = f.Tag(b);
+    BackgroundBudget budget;
+    Check(worker.SubmitHistorical(std::move(s), tag, budget.TryReserve()).submitted,
+          "historical job not submitted");
+    worker.WaitUntilIdle();
+    Check(static_cast<bool>(budget.TryReserve()),
+          "BA retained reservation while waiting for map feedback");
+    if (scenario == 1) b.RetireLocalBaKeyframe(2);
+    if (scenario == 2) {
+      StereoFrame append = f.frames.back();
+      append.id = 3;
+      append.timestamp = 103;
+      b.CommitOrdinary(append, b.CurrentToken());
+      Check(!select({0, 3}).usable, "active ordinary anchor not protected");
+    }
+    if (scenario == 3) {
+      b.ApplyLegacyUpdate("loop correction", [](LocalMapWriteView map) {
+        map.points[0].position.x() += .1;
+        return true;
+      });
+    }
+    auto feedback = b.ApplyBundleFeedback(worker, true);
+    const auto map = b.Read();
+    Check(map.frames[0].pose.translation == f.frames[0].pose.translation &&
+              map.frames[1].pose.translation == f.frames[1].pose.translation &&
+              map.frames[2].observations.size() == 40 &&
+              map.frames[2].observations[0].binding ==
+                  f.frames[2].observations[0].binding,
+          "historical result changed boundary or pixel identity");
+    if (!scenario) {
+      Check(feedback.applied_previous && feedback.geometry_changed &&
+                feedback.merged_frame_ids == std::vector<int>{2} &&
+                feedback.merged_point_ids.size() == 20 &&
+                map.points[0].position == f.points[0].position &&
+                map.points[30].position != f.points[30].position &&
+                std::abs(map.frames[2].pose.translation.x() - .06) < .001,
+            "historical solve failed to refine private geometry");
+    } else {
+      Check(feedback.stale_rejected && !feedback.applied_previous &&
+                feedback.merged_frame_ids.empty() &&
+                feedback.merged_point_ids.empty() &&
+                map.frames[2].pose.translation == f.frames[2].pose.translation &&
+                map.points[30].position == f.points[30].position,
+            "historical conflict caused partial write");
+    }
+  }
 }
 void WorkerGuard() {
   Fixture f;
@@ -305,6 +399,8 @@ void EventsAndOptionalSkip() {
 int main() {
   try {
     Validation();
+    HistoricalValidation();
+    HistoricalGuard();
     WorkerGuard();
     InvalidSolvedFeedback();
     EventsAndOptionalSkip();

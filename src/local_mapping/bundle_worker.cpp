@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "tiger_vslam/historical_bundle.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 namespace keyframe {
 namespace {
@@ -42,9 +43,14 @@ BundleSubmitMetrics BundleWorker::ApplyResult(Job& job,
                                               std::vector<StereoFrame>& frames,
                                               std::vector<Landmark>& points) {
   BundleSubmitMetrics m;
-  m.applied_previous = true;
   m.timing = job.result.timing;
   m.selection = job.selection.statistics;
+  if (job.historical) {
+    MergeHistoricalBundle(job.selection, job.result, job.tag->reference_frame,
+                          frames, points, m);
+    return m;
+  }
+  m.applied_previous = true;
   m.geometry_changed =
       MergeLocalBundle(job.selection, job.result, frames, points);
   m.merged_frame_ids.assign(
@@ -91,6 +97,39 @@ BundleSubmitMetrics BundleWorker::ApplyTagged(
     std::vector<StereoFrame>& frames, std::vector<Landmark>& points,
     const FeedbackValidator& validator) {
   return Drain(frames, points, &validator);
+}
+BundleSubmitMetrics BundleWorker::SubmitHistorical(
+    LocalBundleSelection selection, const MapFeedbackTag& tag,
+    BackgroundBudget::Lease lease) {
+  BundleSubmitMetrics m;
+  selection.statistics.iterations = iterations_;
+  m.selection = selection.statistics;
+  if (!selection.usable || iterations_ <= 0 || selection.active_begin != 1 ||
+      selection.data.fixed_count != 1 ||
+      selection.point_ids.size() != selection.data.fixed_points.size()) {
+    m.selection.skipped = true;
+    m.rejection_reason = "insufficient historical BA support";
+    return m;
+  }
+  auto job = std::make_unique<Job>();
+  job->selection = std::move(selection);
+  job->historical = true;
+  job->lease.emplace(std::move(lease));
+  job->tag = tag;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || solving_ || !pending_.empty() || !solved_.empty()) {
+      m.busy = true;
+      return m;
+    }
+    job->enqueued_at = std::chrono::steady_clock::now();
+    pending_.push(std::move(job));
+    solving_ = true;
+    m.submitted = true;
+    m.load_at_submit = LoadLocked();
+  }
+  ready_.notify_one();
+  return m;
 }
 BundleSubmitMetrics BundleWorker::SubmitTagged(
     const std::vector<StereoFrame>& frames, const std::vector<Landmark>& points,
@@ -227,6 +266,7 @@ void BundleWorker::Loop() {
       job->result.usable = false;
       job->result.error = e.what();
     }
+    job->lease.reset();  // Never wait for feedback with the budget held.
     const double solve_ms =
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - job->started_at)

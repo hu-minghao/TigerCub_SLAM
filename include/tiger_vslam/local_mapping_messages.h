@@ -81,6 +81,18 @@ struct CommitFrameMessage {
   // Returning false selects the ordinary-frame payload instead.
   std::function<bool(KeyframeProposal&)> prepare_keyframe;
   bool capture_display_map = false;
+  // Stop after admission and VI input capture. No publication until the
+  // frontend has solved and submitted the matching completion.
+  bool defer_for_vislam = false;
+};
+struct CompleteVislamMessage {
+  int frame;
+  uint64_t request_id;
+  std::function<void(LocalMappingBackend&)> install;
+};
+struct VislamPreparedResult {
+  int frame;
+  uint64_t request_id;
 };
 struct ReadMapMessage {
   bool frames = false;
@@ -111,7 +123,7 @@ using LocalMappingMessage =
     std::variant<InitializeMessage, OrdinaryMessage, KeyframeMessage,
                  SnapshotMessage, PrepareSnapshotMessage, CommitFrameMessage,
                  ReadMapMessage, BoundaryMessage, AsyncFrameMessage, RunMessage,
-                 DrainMessage, ShutdownMessage>;
+                 DrainMessage, ShutdownMessage, CompleteVislamMessage>;
 
 enum class LocalMappingSubmit { kAccepted, kRetryRequired, kClosed };
 
@@ -168,7 +180,7 @@ struct FailureResult {
 struct CancelledResult {};
 using LocalMappingResult =
     std::variant<ReadyResult, CommitResult, SnapshotResult, MapReadResult,
-                 RunResult, DrainedResult, FailureResult, CancelledResult>;
+                 RunResult, DrainedResult, FailureResult, CancelledResult, VislamPreparedResult>;
 
 // Single ordered bounded queue. Mandatory frames are never dropped: a full
 // queue reports kRetryRequired and the caller retries the same value.

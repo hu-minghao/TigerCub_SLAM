@@ -91,6 +91,8 @@ WindowBundleResult SolveWindowBundle(
       problem.AddResidualBlock(
           factory.MakeCost(feature).release(), &loss,
           variables[i].data.data(), data.positions[slot].data());
+      if (!data.fixed_points.empty() && data.fixed_points.at(slot))
+        problem.SetParameterBlockConstant(data.positions[slot].data());
       used = true;
     }
     if (used && (static_cast<int>(i) < fixed_count ||

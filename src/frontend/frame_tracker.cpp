@@ -169,6 +169,45 @@ FrameTrackingOutput FrameTracker::Process(
             predictions.emplace_back(-1.f, -1.f);
         }
       }
+      // Only reuse speculative LK/stereo measurements if the source
+      // associations survived map installation and the corrected seed
+      // is within two pixels. Always fit the pose against the new map.
+      if (auto* flow = callbacks.flow;
+          flow && flow->target == id && prediction && !config_.temporal_orb_check &&
+          flow->source.size() == previous_observations.size() &&
+          flow->predictions.size() == predictions.size() &&
+          flow->matches.size() >= 40) {
+        // The map selector interleaves image cells. Recover its order using
+        // immutable observation bindings instead of relying on vector indices.
+        std::unordered_map<const ObservationBinding*, size_t> slot;
+        for (size_t i = 0; i < flow->source.size(); ++i)
+          slot.emplace(flow->source[i].binding.get(), i);
+        bool compatible = slot.size() == predictions.size();
+        std::vector<size_t> order(predictions.size());
+        for (size_t i = 0; compatible && i < predictions.size(); ++i) {
+          const auto& b = previous_observations[i];
+          auto it = slot.find(b.binding.get());
+          if (it == slot.end()) {
+            compatible = false;
+            break;
+          }
+          const auto j = it->second;
+          const auto& a = flow->source[j];
+          order[j] = i;
+          compatible = a.point == b.point && a.pixel == b.pixel &&
+              a.right == b.right && a.right_y == b.right_y && a.weight == b.weight &&
+              cv::norm(flow->predictions[j] - predictions[i]) <= 2.;
+        }
+        if (compatible) {
+          const auto rank = [&](const Observation& o) {
+            return order[slot.at(o.binding.get())];
+          };
+          std::sort(flow->matches.begin(), flow->matches.end(),
+                    [&](const auto& a, const auto& b) { return rank(a) < rank(b); });
+          flow->reused = true;
+          return std::move(flow->matches);
+        }
+      }
       auto tracked = frontend_.Track(
           previous.left, images.left, previous_observations,
           1., predictions);
@@ -200,14 +239,17 @@ FrameTrackingOutput FrameTracker::Process(
         observation.right = -1;
         observation.right_y = -1;
       }
-    } else {
+    } else if (!callbacks.flow || !callbacks.flow->reused) {
       measure(Stage::kStereo, [&] {
         frontend_.MatchStereo(stereo_flow, frame.observations,
                               !config_.anchor_tracking);
       });
     }
     std::vector<Observation> before_right_check;
-    if ((raw || prediction) && temporal_cycle)
+    // Keep visual recovery available even if VI withheld a suspect seed.
+    // Left-only retry and local-map refinement verify their own geometry.
+    const bool allow_visual_retry = raw || callbacks.vislam;
+    if (allow_visual_retry && temporal_cycle)
       before_right_check = frame.observations;
     if (temporal_cycle)
       measure(Stage::kTemporalCycle,
@@ -319,7 +361,7 @@ FrameTrackingOutput FrameTracker::Process(
           }
         }
       }
-      if (!recovered_with_left && (raw || prediction) && !mono && !expired())
+      if (!recovered_with_left && allow_visual_retry && !mono && !expired())
         output.local_map_observations = measure(Stage::kLocalMap, [&] {
           return local_map_.Refine(stereo_flow, frame, *snapshot, frontend_, optimizer_,
                                    stamp, &work, abrupt_changes, &diagnostics.pose);

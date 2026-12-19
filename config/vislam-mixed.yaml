@@ -1,0 +1,5 @@
+# Keep the latest six navigation states. Older keyframe poses remain adjustable.
+use_imu: true
+preintegration: tangent
+recent_full_states: 6
+historical_ba: false

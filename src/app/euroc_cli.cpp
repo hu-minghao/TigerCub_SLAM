@@ -50,12 +50,14 @@ void WriteLiveFrame(const std::filesystem::path& directory,
 int RunEuroc(int argc, char** argv) {
   std::filesystem::path dataset, output = "results/extras/keyframe_euroc";
   StereoConfig config;
+  std::optional<double> accel_noise_override;
   std::optional<std::filesystem::path> backend_config;
   std::optional<bool> gui;
   StereoFolderInput folders;
   std::filesystem::path calibration;
   bool mode_explicit = false;
-  bool autoplay = false;
+  bool autoplay = false, offline_imu = false;
+  std::optional<double> offset_override;
   bool live_preview = false;
   bool monocular = false;
   LogLevel log_level = LogLevel::kInfo;
@@ -120,6 +122,7 @@ int RunEuroc(int argc, char** argv) {
              "--record-online-odometry --record-optimization-stages "
              "--loop-vocabulary FILE "
              "--save-map --save-long-term-map --refine-map FILE --vislam|--vislam-midpoint "
+             "--vislam-solve-budget-ms MS --offline-imu "
              "--imu-offset-s SEC --fixed-imu-offset --estimate-imu-extrinsics --imu "
              "--imu-constant-bias "
              "--visual-sigma PIXELS --imu-stride N --gravity-sigma M_S2 "
@@ -341,8 +344,12 @@ int RunEuroc(int argc, char** argv) {
       config.online_vislam = PreintegrationMethod::kTangent;
     else if (arg == "--vislam-midpoint")
       config.online_vislam = PreintegrationMethod::kMidpoint;
+    else if (arg == "--offline-imu")
+      offline_imu = true;
+    else if (arg == "--vislam-solve-budget-ms")
+      config.vislam_solve_budget_ms = std::stod(value());
     else if (arg == "--imu-offset-s")
-      config.camera_imu_offset_s = std::stod(value());
+      offset_override = std::stod(value());
     else if (arg == "--fixed-imu-offset")
       config.estimate_time_offset = false;
     else if (arg == "--estimate-imu-extrinsics")
@@ -369,7 +376,7 @@ int RunEuroc(int argc, char** argv) {
     else if (arg == "--gravity-sigma")
       config.gravity_sigma = std::stod(value());
     else if (arg == "--imu-noise-scale")
-      config.imu_noise_scale = std::stod(value());
+      accel_noise_override = std::stod(value());
     else if (arg == "--refine-map")
       config.map_input = value();
     else if (arg == "--gui")
@@ -415,7 +422,13 @@ int RunEuroc(int argc, char** argv) {
     config.monocular = true;
   }
   if (backend_config) config = LoadBackendConfig(*backend_config, config);
+  if (accel_noise_override) config.imu_noise_scale = *accel_noise_override;
+  if (offset_override) config.camera_imu_offset_s = *offset_override;
   config = ValidateStereoPipelineConfig(config);
+  if (offline_imu && gui.value_or(folder_mode))
+    throw std::invalid_argument("--offline-imu requires --no-gui");
+  if (offline_imu && !config.online_vislam)
+    throw std::invalid_argument("--offline-imu requires online VISLAM");
   const int feature_target = EffectiveFeatureTarget(config);
   if ((!sequence && dataset.empty()) || feature_target < 100 ||
       feature_target > 5000 || config.keyframe_gap < 1 ||
@@ -450,6 +463,7 @@ int RunEuroc(int argc, char** argv) {
     throw std::runtime_error("TigerVSLAM was built without Qt. Use --no-gui.");
 #endif
   PipelineHooks hooks;
+  hooks.offline_imu = offline_imu;
   std::ofstream records;
   const auto preview_directory = output / "live";
   if (live_preview) {

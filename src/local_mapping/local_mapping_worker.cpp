@@ -17,6 +17,7 @@
 #include "tiger_vslam/local_mapping_backend.h"
 #include "tiger_vslam/local_multiview_refinement.h"
 #include "tiger_vslam/online_odometry.h"
+#include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/runtime_cancellation.h"
 #include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/stereo_pipeline_config.h"
@@ -95,12 +96,20 @@ void LocalMappingWorker::LaunchLandmarkCreation(
     creation.log << frame << ",-1,busy,0,0,0,0,0,0\n";
     return;
   }
+  auto lease = budget_ ? budget_->TryReserve() : BackgroundBudget::Lease{};
+  if (budget_ && !lease) {
+    creation.log << frame << ",-1,budget_busy,0,0,0,0,0,0\n";
+    return;
+  }
   auto work = tracker.CaptureWork(map.frames.back(), map.frames, map.points);
   if (work.frames.size() < 3) return;
   creation.pending = std::async(
       std::launch::async,
       [work = std::move(work), gray = image.clone(), frame, factory = factory_,
-       deferred = backend_->DeferredStereoPixels()]() mutable {
+       deferred = backend_->DeferredStereoPixels(),
+       reservation = std::move(lease)]() mutable {
+        // A future can retain its callable past completion.
+        auto active = std::move(reservation);
         const auto started = std::chrono::steady_clock::now();
         auto& current = work.frames.back();
         auto lk = work.tracker.Propose(gray, current, work.frames, work.points,
@@ -249,8 +258,9 @@ void LocalMappingWorker::Construct() {
         CreateKeyframeObservationArchive(output_ / "retired_keyframes");
   backend_ = std::make_unique<LocalMappingBackend>(camera_, config_, session_,
                                                    factory_, loop_fusion);
-  local_ba_ =
-      std::make_unique<LocalBaController>(camera_, config_, factory_, output_);
+  if (config_.online_vislam) budget_ = std::make_shared<BackgroundBudget>();
+  local_ba_ = std::make_unique<LocalBaController>(camera_, config_, factory_,
+                                                   output_, budget_);
   if (config_.keyframe_lifecycle_evaluation)
     lifecycle_ = std::make_unique<KeyframeLifecycleEvaluator>(
         output_, static_cast<size_t>(std::max(0, config_.ba_window)),
@@ -264,7 +274,7 @@ void LocalMappingWorker::Construct() {
       throw std::invalid_argument("Async loop closure requires relocalizer");
     async_session_ = std::make_unique<AsyncLoopSession>(
         camera_, config_, *reader_, output_, config_.profile_frontend,
-        reader_->rectification());
+        reader_->rectification(), budget_);
   }
 }
 
@@ -390,10 +400,49 @@ void LocalMappingWorker::Loop() {
       PushResult(CommitResult{frame.id, frame.keyframe, false,
                               backend_->CurrentToken()});
     };
+    // Only scalar publication metadata and owned values survive a handoff.
+    // The caller's frame callbacks are never retained as continuations.
+    std::optional<CommitResult> pending;
+    bool capture_points = false, capture_display = false;
+    const auto publish = [&](CommitResult result, bool points, bool display) {
+      result.correction.epoch = global_epoch_;
+      result.correction.applied = global_epoch_ != frame_start_epoch_;
+      result.correction.global_loop_closures = last_async_pump_.applied;
+      const auto map = backend_->Read();
+      const auto& frame = map.frames.at(result.frame);
+      if (config_.online_vislam) {
+        result.committed = frame;
+        if (points) result.points = map.points;
+      }
+      result.token = backend_->CurrentToken();
+      result.odometry_pose = odometry_bridge_.Publish(
+          map.frames, result.frame, result.token.geometry_generation);
+      if (reader_)
+        result.online_pose = MakeOnlinePoseSample(
+            frame, result.odometry_pose, reader_->model()->bodyFromLeft(),
+            result.token, result.correction.epoch);
+      result.enqueue_ms = result.keyframe ? last_enqueue_ms_ : 0;
+      result.published_row = CaptureTrajectoryPoseRow(frame);
+      result.point_count = map.points.size();
+      result.keyframe_count = map.keyframes.size();
+      if (display) result.display_map = CaptureDisplayMap(map, *backend_);
+      PushResult(std::move(result));
+    };
     LocalMappingMessage message;
     while (messages_.WaitPop(message)) {
       bool stop = false;
-      if (auto* m = std::get_if<InitializeMessage>(&message))
+      if (pending && !std::holds_alternative<CompleteVislamMessage>(message) &&
+          !std::holds_alternative<ShutdownMessage>(message) &&
+          !std::holds_alternative<AsyncFrameMessage>(message))
+        throw std::logic_error("VI transaction awaiting completion");
+      if (auto* m = std::get_if<CompleteVislamMessage>(&message)) {
+        if (!pending || pending->frame != m->frame ||
+            pending->request_id != m->request_id || !m->install)
+          throw std::logic_error("Unmatched VI completion");
+        m->install(*backend_);
+        publish(std::move(*pending), capture_points, capture_display);
+        pending.reset();
+      } else if (auto* m = std::get_if<InitializeMessage>(&message))
         handle_proposal(std::move(m->proposal));
       else if (auto* m = std::get_if<KeyframeMessage>(&message))
         handle_proposal(std::move(m->proposal));
@@ -433,6 +482,8 @@ void LocalMappingWorker::Loop() {
             backend_->CaptureSnapshot(requirements, m->budget, canonicalize),
             std::move(last_keyframe), backend_->Resources(), m->request_id});
       } else if (auto* m = std::get_if<CommitFrameMessage>(&message)) {
+        if (m->defer_for_vislam && (!config_.online_vislam || !m->request_id))
+          throw std::logic_error("Invalid deferred VI transaction");
         if (m->keyframe && m->prepare_keyframe &&
             !m->prepare_keyframe(*m->keyframe))
           m->keyframe.reset();
@@ -453,7 +504,6 @@ void LocalMappingWorker::Loop() {
         bool committed = false;
         bool fell_back = false;
         StereoFrame committed_frame;
-        MappingCorrection correction;
         if (m->commit) {
           const auto result = m->commit(*backend_);
           frame_id = result.frame.id;
@@ -496,34 +546,27 @@ void LocalMappingWorker::Loop() {
         if (committed) {
           const bool old_snapshot = backend_->OldSnapshotCommits() > old_before;
           std::vector<Landmark> points;
-          if (m->capture_points) points = backend_->Read().points;
+          if (m->capture_points && !config_.online_vislam)
+            points = backend_->Read().points;
           if (m->after_commit) m->after_commit(*backend_);
-          correction.epoch = global_epoch_;
-          correction.applied = global_epoch_ != frame_start_epoch_;
-          correction.global_loop_closures = last_async_pump_.applied;
-          const auto map = backend_->Read();
-          const auto& frames = map.frames;
-          const auto& frame = frames.at(frame_id);
-          if (config_.online_vislam) {
-            committed_frame = frame;
-            if (m->capture_points) points = map.points;
+          CommitResult result;
+          result.frame = frame_id;
+          result.keyframe = keyframe;
+          result.old_snapshot = old_snapshot;
+          result.committed = std::move(committed_frame);
+          result.points = std::move(points);
+          result.fell_back = fell_back;
+          result.point_count_before = point_count_before;
+          result.request_id = m->request_id;
+          if (m->defer_for_vislam) {
+            pending.emplace(std::move(result));
+            capture_display = m->capture_display_map;
+            capture_points = m->capture_points;
+            PushResult(VislamPreparedResult{frame_id, m->request_id});
+          } else {
+            publish(std::move(result), m->capture_points,
+                    m->capture_display_map);
           }
-          const auto token = backend_->CurrentToken();
-          const CameraPose odometry_pose = odometry_bridge_.Publish(
-              frames, frame_id, token.geometry_generation);
-          std::optional<OnlinePoseSample> online_pose;
-          if (reader_)
-            online_pose = MakeOnlinePoseSample(frame, odometry_pose,
-                                               reader_->model()->bodyFromLeft(),
-                                               token, correction.epoch);
-          PushResult(CommitResult{
-              frame_id, keyframe, old_snapshot, token,
-              std::move(committed_frame), std::move(points), fell_back,
-              correction, odometry_pose, keyframe ? last_enqueue_ms_ : 0,
-              m->request_id, std::move(online_pose),
-              CaptureTrajectoryPoseRow(frame), point_count_before,
-              map.points.size(), map.keyframes.size(),
-              m->capture_display_map ? CaptureDisplayMap(map, *backend_) : nullptr});
         }
       } else if (auto* m = std::get_if<BoundaryMessage>(&message)) {
         if (!telemetry_)
@@ -533,8 +576,8 @@ void LocalMappingWorker::Loop() {
         ApplyBoundary(m->frame, *telemetry_);
         PushResult(RunResult{});
       } else if (auto* m = std::get_if<AsyncFrameMessage>(&message)) {
+        // Telemetry must not add a round-trip wait after frame publication.
         RecordAsyncFrontendFrame(m->frame, m->total_ms);
-        PushResult(RunResult{});
       } else if (auto* m = std::get_if<ReadMapMessage>(&message)) {
         const auto map = backend_->Read();
         MapReadResult result;
@@ -755,7 +798,12 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
       keyframe && c.landmark_maintenance &&
       mode_ == LocalMappingWorkerMode::kDedicatedThread &&
       c.config.cross_keyframe_landmarks.value_or(false);
+  // Observe exactly the IDs appended by this poll. Keep the normal map
+  // schedule, but admit those historical pixels to VI on the next snapshot.
+  OnlineVislam::LateBirths late;
+  if (c.vislam) late.begin = c.backend.Read().points.size();
   ApplyLandmarkCreation();
+  if (c.vislam) late.end = c.backend.Read().points.size();
   if (keyframe && c.landmark_maintenance) {
     const auto load = c.local_ba ? c.local_ba->Load() : std::nullopt;
     // A birth also changes older keyframe observations. Leave an in-flight
@@ -776,8 +824,38 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
                 std::max(0, id - c.config.ba_window * c.config.keyframe_gap));
           });
         });
-  if (c.vislam && id > 0)
-    c.telemetry.Measure(Stage::kLocalBa, [&] { c.vislam->Refine(c.backend); });
+  if (c.vislam && id > 0) {
+    c.telemetry.Measure(Stage::kLocalBa,
+                        [&] { c.vislam->Prepare(c.backend, late); });
+    if (mode_ == LocalMappingWorkerMode::kDedicatedThread) return;
+    // The inline owner has no message queue to resume the transaction.
+    c.telemetry.Measure(Stage::kLocalBa, [&] {
+      c.vislam->Solve(c.hooks.cancel_checkpoint);
+      c.vislam->Commit(c.backend);
+      c.vislam->Finish();
+    });
+  }
+  FinishFrame(c, images);
+}
+
+void LocalMappingWorker::CompleteVislamFrame(const EurocPipelineUpdates& c,
+                                             const StereoImages& images) {
+  CheckOwner();
+  if (!c.vislam || &c.backend != &backend())
+    throw std::logic_error("VI completion requires the owning map");
+  c.telemetry.Measure(FrontendStage::kLocalBa,
+                      [&] { c.vislam->Commit(c.backend); });
+  FinishFrame(c, images);
+}
+
+void LocalMappingWorker::FinishFrame(const EurocPipelineUpdates& c,
+                                     const StereoImages& images) {
+  using Stage = FrontendStage;
+  const int id = c.backend.CurrentToken().reference_frame;
+  const bool keyframe = c.backend.Read().frames.back().keyframe;
+  const bool async_creation = keyframe && c.landmark_maintenance &&
+      mode_ == LocalMappingWorkerMode::kDedicatedThread &&
+      c.config.cross_keyframe_landmarks.value_or(false);
   if (c.local_ba && !c.local_ba->scheduled() &&
       !config_.reclaim_retired_payloads)
     c.local_ba->ScheduleKeyframe(c.backend, c.tracker.optimizer(),
@@ -829,6 +907,15 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
     c.local_ba->ScheduleKeyframe(c.backend, c.tracker.optimizer(),
                                  c.joint_optimizer, c.config, c.hooks, keyframe,
                                  id, c.telemetry);
+  // Alternate first refusal on keyframes when both producers are enabled.
+  const bool creation_first = async_creation && budget_ &&
+                              config_.historical_ba &&
+                              c.backend.Read().keyframes.size() % 2 == 0;
+  if (creation_first) LaunchLandmarkCreation(*c.cross_keyframe, images.left);
+  if (c.vislam && c.local_ba && config_.historical_ba)
+    c.local_ba->ScheduleHistory(
+        c.backend, *c.vislam, c.config, c.telemetry,
+        async_session_ && async_session_->fusion().HasAliases());
   if (async_session_ && keyframe) {
     const auto map = c.backend.Read();
     const StereoFrame* previous =
@@ -837,9 +924,10 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
             : nullptr;
     last_enqueue_ms_ = c.telemetry.Measure(FrontendStage::kEnqueue, [&] {
       return async_session_->EnqueueKeyframe(map.frames.back(), previous,
-                                            images, c.backend.CurrentToken());
+                                             images, c.backend.CurrentToken());
     });
   }
-  if (async_creation) LaunchLandmarkCreation(*c.cross_keyframe, images.left);
+  if (async_creation && !creation_first)
+    LaunchLandmarkCreation(*c.cross_keyframe, images.left);
 }
 }  // namespace keyframe

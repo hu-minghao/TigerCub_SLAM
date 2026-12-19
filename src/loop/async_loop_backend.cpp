@@ -1,4 +1,5 @@
 #include "tiger_vslam/async_loop_backend.h"
+#include "tiger_vslam/background_budget.h"
 #include "tiger_vslam/mono_loop_geometry.h"
 
 #include <algorithm>
@@ -48,13 +49,15 @@ AsyncLoopBackend::AsyncLoopBackend(const Camera& camera,
                                    const StereoConfig& config,
                                    const StereoSequence& sequence,
                                    const std::filesystem::path& output_path,
-                                   EventSink event_sink)
+                                   EventSink event_sink,
+                                   std::shared_ptr<BackgroundBudget> budget)
     : camera_(camera),
       config_(config),
       reader_(sequence),
       output_path_(output_path),
       event_sink_(std::move(event_sink)),
-      parallel_(config_.backend_threads),
+      budget_(std::move(budget)),
+      parallel_(budget_ ? 1 : config_.backend_threads),
       detector_(std::make_unique<GlobalLoopDetector>(
           camera_, config_.loop_vocabulary, &parallel_, config_.loop_features,
           config_.image_mode == StereoImageMode::kRawModel ? reader_.model()
@@ -110,6 +113,7 @@ bool AsyncLoopBackend::CheckLoopConsistency(
              detector_->HasFeatures(ids.at(current_node - stride))) {
     reference = reference_node - stride;
     current = current_node - stride;
+    auto lease = budget_ ? budget_->ReserveLoop() : BackgroundBudget::Lease{};
     const auto neighbor = VerifyStereoLoop(
         camera_, detector_->Features(ids.at(reference)),
         detector_->Features(ids.at(current)), *fusion_snapshot_, checkpoint,
@@ -204,8 +208,12 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
     read_ms = ElapsedMilliseconds(read_started);
 
     const Clock::time_point query_started = Clock::now();
-    const std::vector<LoopPlace> candidates = detector_->QueryAndRemember(
-        images, task.frame, ordinal, stride, &query_timing);
+    std::vector<LoopPlace> candidates;
+    {
+      auto lease = budget_ ? budget_->ReserveLoop() : BackgroundBudget::Lease{};
+      candidates = detector_->QueryAndRemember(
+          images, task.frame, ordinal, stride, &query_timing);
+    }
     query_ms = ElapsedMilliseconds(query_started);
     if (candidates.empty()) {
       LoopEvent event;
@@ -264,6 +272,7 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
         geometry = VerifyMonoSim3Loop(reference, current, .05, 300, 15,
                                       &reader_.model()->rig().left());
       } else {
+        auto lease = budget_ ? budget_->ReserveLoop() : BackgroundBudget::Lease{};
         geometry = VerifyStereoLoop(
             camera_, reference_features, current_features, *fusion_snapshot_,
             checkpoint, &parallel_,
@@ -310,9 +319,11 @@ void AsyncLoopBackend::Process(const AsyncLoopTask& task,
         continue;
       }
       const Clock::time_point pgo_started = Clock::now();
-      PreparedAsyncLoopGraph prepared =
-          graph_.PrepareLoop(geometry, place.score, checkpoint,
-                             source, &snapshot, config_.async_pgo_time_ms);
+      PreparedAsyncLoopGraph prepared = [&] {
+        auto lease = budget_ ? budget_->ReserveLoop() : BackgroundBudget::Lease{};
+        return graph_.PrepareLoop(geometry, place.score, checkpoint, source,
+                                  &snapshot, config_.async_pgo_time_ms);
+      }();
       const double candidate_pgo_ms = ElapsedMilliseconds(pgo_started);
       pgo_ms += candidate_pgo_ms;
       const StereoPoseGraphResult& solve = prepared.proposal().solve;

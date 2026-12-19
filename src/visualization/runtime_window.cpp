@@ -122,6 +122,7 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   brand->setObjectName("brandTitle");
   brand_row->addWidget(brand);
   auto* brand_subtitle = new QLabel(
+      controller_.vislam() ? "双目视觉惯性 SLAM" :
       controller_.monocular() ? "单目视觉 SLAM 调试台" : "双目视觉 SLAM 调试台");
   brand_subtitle->setObjectName("brandSubtitle");
   brand_row->addWidget(brand_subtitle);
@@ -152,7 +153,7 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   else
     images->addWidget(stereo_);
   images->setSizes({430, 330});
-  trajectory_ = new TrajectoryView;
+  trajectory_ = new TrajectoryView(nullptr, controller_.vislam());
   auto* center = new QSplitter(Qt::Vertical);
   center->setChildrenCollapsible(false);
   center->setHandleWidth(4);
@@ -309,7 +310,7 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   for (const auto& pair : std::vector<std::pair<QString, double>>{
            {"0.25×", .25}, {"0.5×", .5}, {"1×", 1}, {"2×", 2}, {"最快", 0}})
     speed->addItem(pair.first, pair.second);
-  speed->setCurrentIndex(4);
+  speed->setCurrentIndex(controller_.vislam() ? 2 : 4);
   controls->addWidget(speed);
   AddControlDivider(controls);
   auto* tails = new QCheckBox("尾迹");

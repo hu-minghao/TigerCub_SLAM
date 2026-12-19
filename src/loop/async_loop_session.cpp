@@ -93,7 +93,8 @@ AsyncLoopSession::AsyncLoopSession(const Camera& camera,
                                    const StereoConfig& config,
                                    const StereoSequence& sequence,
                                    const std::filesystem::path& output,
-                                   bool profile_frontend, Matrix3 rectification)
+                                   bool profile_frontend, Matrix3 rectification,
+                                   std::shared_ptr<BackgroundBudget> budget)
     : output_(output),
       rectification_(std::move(rectification)),
       correction_fast_path_(config.async_correction_fast_path),
@@ -106,7 +107,7 @@ AsyncLoopSession::AsyncLoopSession(const Camera& camera,
             if (!worker_)
               throw std::logic_error("Async loop worker is not ready");
             worker_->RecordEvent(event);
-          })),
+          }, std::move(budget))),
       metrics_(
           std::make_unique<AsyncLoopMetrics>(output, profile_frontend, true)),
       started_(Clock::now()) {

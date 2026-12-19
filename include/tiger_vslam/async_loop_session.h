@@ -24,6 +24,7 @@ struct AsyncLoopPumpResult {
   AsyncLoopStatistics statistics;
 };
 
+class BackgroundBudget;
 class AsyncLoopSession {
  public:
   using Processor = AsyncLoopWorker::Processor;
@@ -34,7 +35,8 @@ class AsyncLoopSession {
                    const StereoSequence& sequence,
                    const std::filesystem::path& output,
                    bool profile_frontend = false,
-                   Matrix3 rectification = Matrix3::Identity());
+                   Matrix3 rectification = Matrix3::Identity(),
+                   std::shared_ptr<BackgroundBudget> budget = {});
   AsyncLoopSession(Processor processor, const std::filesystem::path& output,
                    bool profile_frontend = false,
                    Matrix3 rectification = Matrix3::Identity(),

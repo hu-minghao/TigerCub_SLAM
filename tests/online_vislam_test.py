@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from evaluate_vislam import handoff_summary, replay_summary
+
 
 def rows(file):
     with file.open() as stream:
@@ -52,12 +55,13 @@ def run(exe, demo, root):
         assert not (visual / name).exists()
 
     output = root / "result"
-    subprocess.run([exe, "--euroc-dir", root, "--output", output, "--no-gui",
+    subprocess.run([exe, "--euroc-dir", root, "--output", output, "--no-gui", "--offline-imu",
                     "--config", configs / "vislam.yaml", "--ba-window", "3",
                     "--imu-offset-s", ".001", "--fixed-imu-offset",
                     "--estimate-imu-extrinsics"], check=True)
     manifest = json.loads((output / "run.json").read_text())
     assert manifest["online_vislam"] and manifest["online_preintegration"] == "tangent"
+    assert manifest["vislam_window_hz"] == 0
     assert not manifest["local_ba_schedule"]["enabled"]
     assert manifest["local_ba_schedule"]["submitted"] == 0
     states = rows(output / "vislam.csv")
@@ -68,6 +72,11 @@ def run(exe, demo, root):
     assert {s["status"] for s in states} == {
         "initializing", "initialized", "fused", "imu_gap"}
     fused = [s for s in states if s["status"] == "fused"]
+    assert all(s["latest_only"] == "0" for s in fused)
+    assert all(int(s["imu_reused"]) >= 1 and int(s["observation_hash"])
+               and int(s["map_revision"]) > 0 and s["timed_out"] == "0"
+               for s in fused)
+    assert all(s["early_stop"] == "0" or s["warm"] == "1" for s in fused)
     assert any(int(s["dropped_id"]) >= 0 for s in fused)
     for s in fused:
         members = s["frame_ids"].split()
@@ -89,6 +98,10 @@ def run(exe, demo, root):
     assert any(s["has_prior"] == "1" for s in states)
     assert any(s["status"] == "imu_gap" and s["has_prior"] == "0" for s in states)
     odometry = rows(output / "imu_odometry.csv")
+    assert all(int(s["published_steady_ns"]) == 0 for s in odometry)
+    # No gravity refit on either short segment. Never leak a stale transform.
+    go = ("go_tx", "go_ty", "go_tz", "go_qx", "go_qy", "go_qz", "go_qw")
+    assert all([float(s[k]) for k in go] == [0, 0, 0, 0, 0, 0, 1] for s in odometry)
     times = [int(s["timestamp_ns"]) for s in odometry]
     assert times[:580] == [start + i * 5_000_000 for i in range(141, 721)]
     assert times == sorted(set(times))
@@ -100,6 +113,129 @@ def run(exe, demo, root):
     for p in poses:
         assert math.sqrt(sum(float(p[k]) ** 2 for k in ("tx", "ty", "tz"))) < .01
         assert float(p["qx"]) ** 2 + float(p["qy"]) ** 2 < .0001
+
+    # Same stream, explicit opt-in. The VI controller remains the sole
+    # active solver and the legacy visual scheduler stays disabled.
+    dual = root / "dual"
+    subprocess.run([exe, "--euroc-dir", root, "--output", dual, "--no-gui", "--offline-imu",
+                    "--config", configs / "vislam-dual-ba.yaml", "--ba-window", "3",
+                    "--imu-offset-s", ".001", "--fixed-imu-offset"], check=True)
+    report = json.loads((dual / "run.json").read_text())
+    assert report["historical_ba"] and not manifest["historical_ba"]
+    assert not report["local_ba_schedule"]["enabled"]
+    events = rows(dual / "local_ba_feedback.csv")
+    submitted = [e for e in events if e["submitted"] == "1"]
+    assert submitted and all(e["event"] == "history_submit" for e in submitted)
+    assert len(submitted) == sum(int(e["applied"]) + int(e["stale_rejected"])
+                                 for e in events)
+    assert any(e["applied"] == "1" for e in events)
+    assert all(int(e["validated_points"]) == 0 for e in events)
+    dual_states = rows(dual / "vislam.csv")
+    assert any(s["status"] == "imu_gap" for s in dual_states)
+    feedback = rows(dual / "map_feedback_events.csv")
+    assert [r["source_reference_frame"] for r in feedback] == [
+        r["frame"] for r in submitted]
+    for event in feedback:
+        i = int(event["source_reference_frame"])
+        state = dual_states[i - 1]
+        assert state["status"] == "fused"
+        assert state["timestamp_ns"] == event["source_reference_timestamp_ns"]
+        released = "K" + state["released_keyframe"]
+        assert released in dual_states[i - 2]["frame_ids"].split()
+        assert released not in state["frame_ids"].split()
+
+    # A keyframe can lose its motion variables without being released.
+    mixed = root / "mixed"
+    subprocess.run([exe, "--euroc-dir", root, "--output", mixed, "--no-gui", "--offline-imu",
+                    "--config", configs / "vislam-dual-ba-mixed.yaml",
+                    "--ba-window", "9", "--imu-offset-s", ".001", "--profile-frontend",
+                    "--fixed-imu-offset"], check=True)
+    run_info = json.loads((mixed / "run.json").read_text())
+    assert run_info["recent_full_states"] == 6 and run_info["historical_ba"]
+    assert not manifest["recent_full_states"]
+    assert all(int(row["pose_only"]) == 0 for row in states)
+    timing = rows(mixed / "vislam_timing.csv")
+    waits = rows(mixed / "frontend_waits.csv")
+    timeline = rows(mixed / "frontend_timeline.csv")
+    stages = rows(mixed / "frontend_stages.csv")
+    replay = replay_summary(timeline, stages)
+    assert replay["frames"] == len(stamps) and replay["pairs_per_second"] > 0
+    # Include the first and last frame and reset the streak at exactly 50 ms.
+    sample = [dict(frame=i, frontend_total_ms=t)
+              for i, t in enumerate([52, 55, 50, 53, 54, 56])]
+    stats = replay_summary(timeline[:6], sample)
+    assert stats["over_50_ms"] == 5 and stats["longest_over_50_ms"] == 3
+    assert stats["frontend_max_ms"] == 56
+    try:
+        replay_summary(timeline[:6], sample[::-1])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Unordered stage rows passed the timing audit")
+    assert len(timing) == len(stamps) - 1
+    assert not (visual / "vislam_timing.csv").exists()
+    for i, row in enumerate(timing, 1):
+        assert int(row["frame"]) == i and int(row["request_id"]) == i + 1
+        assert float(row["solve_ms"]) > 0 and float(row["finish_ms"]) >= 0
+        assert float(timeline[i]["frame_start_ms"]) <= float(row["ack_ms"])
+        assert float(row["ack_ms"]) <= float(timeline[i]["published_ms"])
+        assert math.isclose(float(row["prepare_wait_ms"]) + float(row["install_wait_ms"]),
+                            float(waits[i]["commit_ms"]), rel_tol=2e-5)
+    compact = rows(mixed / "vislam.csv")
+    assert any(int(row["pose_only"]) > 0 for row in compact)
+    assert any(row["status"] == "imu_gap" and row["pose_only"] == "0"
+               for row in compact)
+    assert all(row["status"] in {"initializing", "initialized", "fused", "imu_gap"}
+               for row in compact)
+    for row in compact:
+        ids = row["frame_ids"].split()
+        k = int(row["pose_only"])
+        assert int(row["nav_dims"]) == 15 * len(ids) - 9 * k
+        assert all(v.startswith("K") for v in ids[:k])
+        assert "K" + row["released_keyframe"] not in ids
+        if k:
+            assert k < len(ids) and row["has_prior"] == "1"
+    for event in rows(mixed / "map_feedback_events.csv"):
+        i = int(event["source_reference_frame"])
+        released = "K" + compact[i - 1]["released_keyframe"]
+        assert released in compact[i - 2]["frame_ids"].split()
+        assert released not in compact[i - 1]["frame_ids"].split()
+
+    # A conditional update must still publish every IMU packet and keep
+    # the live marginal prior. After an IMU gap resume with a joint solve.
+    throttled = root / "throttled"
+    subprocess.run([exe, "--euroc-dir", root, "--output", throttled, "--no-gui",
+                    "--config", configs / "vislam-online-calibration.yaml",
+                    "--ba-window", "9", "--imu-offset-s", ".001",
+                    "--profile-frontend", "--fixed-imu-offset"], check=True)
+    settings = json.loads((throttled / "run.json").read_text())
+    assert settings["vislam_window_hz"] == 15 and settings["online_calibration"]
+    assert settings["estimate_extrinsic_rotation"] and not settings["estimate_extrinsic_translation"]
+    assert not settings["estimate_time_offset"] and settings["camera_imu_offset_s"] == .001
+    updates = handoff_summary(throttled, stamps)["updates"]
+    assert updates["joint_retries"] == updates["accepted_retries"] == 0
+    assert 14.5 <= updates["joint"]["sensor_hz"] <= 16
+    assert updates["latest"]["frames"] > 0 and updates["latest"]["replay_hz"] > 0
+    assert updates["joint"]["frames"] + updates["latest"]["frames"] == len(fused)
+    slow = rows(throttled / "vislam.csv")
+    assert all(row["calibration_revision"] == row["rotation_active"] ==
+               row["translation_active"] == row["offset_active"] == "0" for row in slow)
+    assert all(row["calibration_dims"] == "7" and row["offset_ns"] == "1000000"
+               for row in slow if row["status"] == "fused")
+    assert any(s["latest_only"] == s["has_prior"] == s["zupt"] == "1" for s in slow)
+    gap = next(i for i, s in enumerate(slow) if s["status"] == "imu_gap")
+    assert next(s for s in slow[gap:] if s["status"] == "fused")["latest_only"] == "0"
+    assert all(s["optimized_points"] == "0" for s in slow if s["latest_only"] == "1")
+    packets = rows(throttled / "imu_odometry.csv")
+    live = [int(s["timestamp_ns"]) for s in packets]
+    # Independent playback can deliver the last valid packets before a gap.
+    assert live[:580] == times[:580] and live == sorted(set(live))
+    assert [t for t in live if not 721 <= (t - start) // 5_000_000 <= 723] == times
+    sent = [int(s["published_steady_ns"]) for s in packets]
+    assert sent[0] > 0 and sent == sorted(set(sent))
+    assert sent[-1] - sent[0] > 2_500_000_000
+    assert all(math.isfinite(float(s[k])) for s in packets
+               for k in ("vbx", "vby", "vbz"))
 
     # Exercise the independent all-frame solve on the continuous prefix.
     batch = root / "joint"
@@ -120,6 +256,72 @@ def run(exe, demo, root):
         dot = sum(float(s["q" + k]) * float(p["q" + k]) for k in "xyzw")
         assert abs(abs(dot) - 1) < 1e-8
 
+    packets = (imu / "data.csv").read_text().splitlines()
+    # Paired gyro impulses cancel across a rejected image. Keep the last
+    # committed prior and bridge over the bad image with one longer IMU edge.
+    transient = packets.copy()
+    for i in range(392, 400):
+        for step, rate in [(0, 5.98), (10, -6.02)]:
+            transient[i+step] = f"{start + (i+step)*5_000_000},.01,{rate},.04,0,0,-9.81"
+    (imu / "data.csv").write_text("\n".join(transient) + "\n")
+    bridge_cfg = root / "noise.yaml"
+    bridge_cfg.write_text("use_imu: true\ngyro_noise_scale: 1.0\naccel_noise_scale: 10\n"
+                          "gyro_walk_scale: 1.5\naccel_walk_scale: 0.8\n")
+    bridge = root / "bridge"
+    subprocess.run([exe, "--euroc-dir", root, "--output", bridge, "--no-gui", "--offline-imu",
+                    "--config", bridge_cfg, "--ba-window", "3",
+                    "--imu-offset-s", ".001", "--fixed-imu-offset", "--max-frames", "46"],
+                   check=True)
+    settings = json.loads((bridge / "run.json").read_text())
+    assert [settings[k] for k in ("gyro_noise_scale", "accel_noise_scale",
+                                  "gyro_walk_scale", "accel_walk_scale")] == [1.0, 10, 1.5, .8]
+    before, refused, after = rows(bridge / "vislam.csv")[38:41]
+    assert before["status"] == "fused" and before["has_prior"] == "1"
+    assert refused["status"] == "visual_rejected", refused
+    assert refused["gate"] in {"support", "inliers", "rotation", "translation"}
+    assert refused["rejections"] == "1" and after["rejections"] == "0"
+    assert refused["frame_ids"] == before["frame_ids"] and refused["has_prior"] == "1"
+    assert after["status"] == "fused" and after["has_prior"] == "1", after
+    assert all(int(f[1:]) != 40 for f in after["frame_ids"].split())
+    continued = rows(bridge / "imu_odometry.csv")
+    assert len(set(s["segment"] for s in continued)) == 1
+    assert [int(s["timestamp_ns"]) for s in continued] == times[:310]
+
+    # No compensating impulse. The old window must eventually expire,
+    # but a healthy IMU stream must carry its bias to the new segment.
+    sustained = transient[:401] + packets[401:]
+    (imu / "data.csv").write_text("\n".join(sustained) + "\n")
+    restart = root / "restart"
+    subprocess.run([exe, "--euroc-dir", root, "--output", restart, "--no-gui", "--offline-imu",
+                    "--config", bridge_cfg, "--ba-window", "3", "--imu-offset-s", ".001",
+                    "--fixed-imu-offset", "--max-frames", "50"], check=True)
+    attempts = rows(restart / "vislam.csv")[39:]
+    assert [s["has_prior"] for s in attempts[:3]] == ["1", "1", "0"], attempts
+    assert [s["rejections"] for s in attempts[:3]] == ["1", "2", "3"]
+    resumed = attempts[3]
+    assert resumed["status"] == "fused" and resumed["restart_prior"] == "1", resumed
+    assert attempts[-1]["has_prior"] == "1" and attempts[-1]["restart_prior"] == "0"
+    assert abs(float(resumed["bgy"]) + .02) < .001
+    assert max(abs(float(resumed["ba"+axis])) for axis in "xyz") < .03
+    assert len({s["segment"] for s in rows(restart / "imu_odometry.csv")}) == 2
+
+    # A brief gyro error disagrees with the stationary camera on the first
+    # conditional frame. Recover from the original prior in the same segment.
+    for i in range(152, 160):
+        packets[i] = f"{start + i * 5_000_000},.01,1.0,.04,0,0,-9.81"
+    (imu / "data.csv").write_text("\n".join(packets) + "\n")
+    retry = root / "retry"
+    subprocess.run([exe, "--euroc-dir", root, "--output", retry, "--no-gui", "--offline-imu",
+                    "--config", configs / "vislam-mixed-15hz.yaml", "--ba-window", "9",
+                    "--imu-offset-s", ".001", "--fixed-imu-offset", "--max-frames", "19",
+                    "--profile-frontend"], check=True)
+    recovered = rows(retry / "vislam.csv")
+    assert recovered[15]["joint_retry"] == "1" and recovered[15]["latest_only"] == "0"
+    assert all(row["status"] == "fused" for row in recovered[14:])
+    counts = handoff_summary(retry, stamps[:19])["updates"]
+    assert counts["joint_retries"] == counts["accepted_retries"] == 1
+    assert [int(s["timestamp_ns"]) for s in rows(retry / "imu_odometry.csv")] == times[:40]
+
     # Invalid settings and missing IMU input must not silently change backend.
     bad = root / "bad.yaml"
     command = [exe, "--euroc-dir", demo, "--output", root / "invalid",
@@ -129,10 +331,32 @@ def run(exe, demo, root):
         assert result.returncode != 0 and expected in result.stderr, result.stderr
 
     reject(["--config", configs / "vislam.yaml"], "Missing raw IMU calibration")
+    reject(["--config", configs / "visual.yaml", "--offline-imu"], "requires online VISLAM")
     reject(["--config", configs / "visual.yaml", "--vislam"], "conflicts")
     reject(["--imu", "--config", configs / "visual.yaml"], "conflicts")
     reject(["--vislam-midpoint", "--config", configs / "vislam.yaml"], "Conflicting")
     for text, reason in [("use_imu: maybe", "use_imu"),
+                         ("use_imu: false\ngyro_noise_scale: 1", "use_imu"),
+                         ("use_imu: true\ngyro_walk_scale: 0", "Invalid IMU noise"),
+                         ("use_imu: true\naccel_walk_scale: .nan", "accel_walk_scale"),
+                         ("use_imu: true\nonline_calibration: maybe", "online_calibration"),
+                         ("use_imu: true\ncalibration_update_hz: 0", "calibration_update_hz"),
+                         ("use_imu: true\ntime_offset_prior_sigma: -1", "time_offset_prior_sigma"),
+                         ("use_imu: true\ntime_offset: .nan", "time_offset"),
+                         ("use_imu: true\nestimate_extrinsic_translation: 2", "estimate_extrinsic_translation"),
+                         ("use_imu: false\nonline_calibration: true", "use_imu"),
+                         ("use_imu: true\nonline_calibration: true\nestimate_time_offset: false", "free parameter"),
+                         ("use_imu: false\nvislam_window_hz: 15", "vislam_window_hz"),
+                         ("use_imu: true\nvislam_window_hz: -1", "vislam_window_hz"),
+                         ("use_imu: true\nvislam_window_hz: 1.5", "vislam_window_hz"),
+                         ("use_imu: true\nvislam_window_hz: 15\nvislam_window_hz: 10", "duplicate"),
+                         ("use_imu: false\nrecent_full_states: 6", "recent_full_states"),
+                         ("use_imu: true\nrecent_full_states: 1", "recent_full_states"),
+                         ("use_imu: true\nrecent_full_states: bad", "recent_full_states"),
+                         ("use_imu: true\nrecent_full_states: 6\nrecent_full_states: 8", "duplicate"),
+                         ("use_imu: false\nhistorical_ba: true", "historical_ba"),
+                         ("use_imu: true\nhistorical_ba: maybe", "historical_ba"),
+                         ("use_imu: true\nhistorical_ba: true\nhistorical_ba: false", "duplicate"),
                          ("use_imu: true\nuse_imu: false", "duplicate"),
                          ("use_imu: true\npreintegration: unknown", "preintegration"),
                          ("preintegration: tangent", "use_imu")]:

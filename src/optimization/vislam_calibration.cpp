@@ -151,7 +151,7 @@ void FitRotation(const std::vector<StereoFrame>& poses, const ImuData& imu,
     }
     if (!step) {
       cal.rotation_observable =
-          config.estimate_imu_extrinsics &&
+          config.EstimateRotation() &&
           Observable(j.leftCols(3), j.middleCols(3, 3), .08);
       cal.offset_observable =
           config.estimate_time_offset &&
@@ -166,10 +166,11 @@ void FitRotation(const std::vector<StereoFrame>& poses, const ImuData& imu,
     rhs.head(r.size()) = -r;
     // 1 mrad visual rotation error, 0.1 rad/s bias, 0.01 rad mounting
     // and 3 ms delay priors relative to the supplied calibration.
-    system.bottomRows(7).diagonal() << .01, .01, .01, .1, .1, .1, 1. / 3;
+    system.bottomRows(7).diagonal() << .01, .01, .01, .1, .1, .1,
+        .001 / config.time_offset_prior_sigma;
     rhs.tail(7) << -.01 * cal.bias.head<3>(),
         -.1 * LogRotation(bc * initial.transpose()),
-        (nominal - cal.offset_ns) * 1e-9 / 3;
+        (nominal - cal.offset_ns) * 1e-12 / config.time_offset_prior_sigma;
     const Eigen::VectorXd dx = system.colPivHouseholderQr().solve(rhs);
     cal.bias.head<3>() += dx.head<3>();
     if (cal.rotation_observable)
@@ -201,7 +202,7 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
     return Inverse(Compose(cal.body_from_camera, f.pose));
   };
   const auto first = body(poses.front());
-  const int n = 3 * (poses.size() - 1);
+  int n = 3 * (poses.size() - 1);
   Eigen::MatrixXd a = Eigen::MatrixXd::Zero(n + 7, 13);
   Eigen::VectorXd y = Eigen::VectorXd::Zero(n + 7);
   double time = 0;
@@ -227,6 +228,47 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
     a.block<3, 1>(k, 12) = poses.front().pose.Center() - poses[i].pose.Center();
     y.segment<3>(k) = next.translation - first.translation - dp;
   }
+  double acceleration_sigma = .005;
+  std::optional<Eigen::Matrix<double, 3, 7>> holdout;
+  if (refinement) {
+    // Difference adjacent mean velocities over ~1 s at 20 Hz. This cancels
+    // v0 and earlier integration errors. Apply the SAME linear operator to
+    // the IMU Jacobians, gravity and visual positions. Row i ends at pose i+1.
+    const int radius = std::min(20, n / 15);
+    const int stride = 3 * radius;
+    n -= 2 * stride;
+    for (int i = 0; i < n; i += 3) {
+      const int j = i + stride, k = j + stride;
+      const double left = a(j, 0) - a(i, 0);
+      const double right = a(k, 0) - a(j, 0);
+      if (!(left > 0 && right > 0)) return std::nullopt;
+      const double factor = 2 / (left + right);
+      a.middleRows(i, 3) =
+          (factor * ((a.middleRows(k, 3) - a.middleRows(j, 3)) / right -
+                     (a.middleRows(j, 3) - a.middleRows(i, 3)) / left)).eval();
+      y.segment<3>(i) =
+          (factor * ((y.segment<3>(k) - y.segment<3>(j)) / right -
+                     (y.segment<3>(j) - y.segment<3>(i)) / left)).eval();
+    }
+    // Reserve the last pair of mean velocities, including both endpoints.
+    // Discard overlapping training rows so no raw interval contributes to
+    // both the fit and the innovation test. Short histories retain the RMS gate.
+    if (n >= 4 * stride) {
+      auto& check = holdout.emplace();
+      check.leftCols<6>() = a.block(n - 3, 3, 3, 6);
+      check.col(6) = y.segment<3>(n - 3);
+      n -= 2 * stride + 3;
+    }
+    a.conservativeResize(n + 7, Eigen::NoChange);
+    y.conservativeResize(n + 7);
+    a.bottomRows(7).setZero();
+    y.tail(7).setZero();
+    a.leftCols(3).setZero();
+    // Differencing maps 5 mm position noise to acceleration noise. Use
+    // the nominal span here, and the exact per-sample times in the rows.
+    const double span = time * radius / (poses.size() - 1);
+    acceleration_sigma = .005 * std::sqrt(6.) / (span * span);
+  }
   // A weak axis must not disable the other two bias directions. Project
   // out velocity and gravity before inspecting the excitation spectrum.
   const auto nuisance = a.topLeftCorner(n, 6);
@@ -241,7 +283,7 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
   cal.acceleration_observable = rank > 0;
   a.block(0, 6, n, 3) = (accel * active).eval();
   cal.translation_observable =
-      !refinement && config.estimate_imu_extrinsics &&
+      !refinement && config.EstimateTranslation() &&
       Observable(a.topLeftCorner(n, 9), a.block(0, 9, n, 3), .15);
   if (!cal.translation_observable) a.middleCols(9, 3).setZero();
   cal.scale_observable =
@@ -251,23 +293,66 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
   // Conservative 5 mm visual-position noise, 0.2 m/s² and 1 cm priors.
   a.bottomRows(7).rightCols(7).diagonal() << .025, .025, .025, .5, .5, .5,
       1.;  // sigma_s = 0.005
+  if (refinement)
+    a.bottomRows(7).middleCols(6, 3).diagonal().setConstant(acceleration_sigma /
+                                                            .2);
   Eigen::VectorXd x = a.colPivHouseholderQr().solve(y);
   // Constrain gravity during the joint fit, before committing scale and
   // bias. Each iteration solves for absolute parameters in a tangent plane.
   if (rank && std::abs(x.segment<3>(3).norm() - 9.81) < 1.5) {
     const Eigen::MatrixXd gravity_columns = a.middleCols(3, 3);
     for (int k = 0; k < 4; ++k) {
+      Eigen::MatrixXd system = a;
       const Vector3 down = x.segment<3>(3).normalized();
       const Matrix3 horizontal = Matrix3::Identity() - down * down.transpose();
-      a.middleCols(3, 3) = gravity_columns * horizontal;
-      x = a.colPivHouseholderQr().solve(y - gravity_columns * (9.81 * down));
+      system.middleCols(3, 3) = gravity_columns * horizontal;
+      Eigen::VectorXd rhs = y - gravity_columns * (9.81 * down);
+      if (refinement) {
+        // A bad map position contaminates several differenced accelerations.
+        // Use a single Cauchy weight for all three axes of each observation,
+        // without downweighting the bias prior or relaxing the raw RMS gate.
+        const Eigen::VectorXd errors = a.topRows(n) * x - y.head(n);
+        std::vector<double> norms;
+        norms.reserve(n / 3);
+        for (int i = 0; i < n; i += 3)
+          norms.push_back(errors.segment<3>(i).norm());
+        auto middle = norms.begin() + norms.size() / 2;
+        std::nth_element(norms.begin(), middle, norms.end());
+        // Adapt to nominal residuals without letting a few displaced
+        // positions determine the scale. The raw acceptance gate stays fixed.
+        const double scale = std::max(2 * acceleration_sigma, 2 * *middle);
+        for (int i = 0; i < n; i += 3) {
+          const double weight =
+              scale / std::hypot(scale, errors.segment<3>(i).norm());
+          system.middleRows(i, 3) *= weight;
+          rhs.segment<3>(i) *= weight;
+        }
+      }
+      x = system.colPivHouseholderQr().solve(rhs);
       x.segment<3>(3) = (9.81 * down + horizontal * x.segment<3>(3)).eval();
     }
   }
   if (refinement) {
-    if (!x.allFinite() || std::abs(x.segment<3>(3).norm() - 9.81) > .01 ||
+    // Reject inconsistent histories before mutating calibration. The
+    // unweighted acceleration model remains the validation metric (m/s²).
+    const Eigen::VectorXd error = accel * x.segment<3>(6) - y.head(n);
+    const auto residual =
+        Eigen::Map<const Eigen::Matrix3Xd>(error.data(), 3, n / 3)
+            .colwise() + x.segment<3>(3);
+    if (!x.allFinite() || residual.squaredNorm() > n * .05 * .05 ||
+        std::abs(x.segment<3>(3).norm() - 9.81) > .01 ||
         x.segment<3>(6).norm() > .5)
       return std::nullopt;
+    if (holdout) {
+      const auto& h = *holdout;
+      const Vector3 innovation = h.leftCols<6>() * x.segment<6>(3) - h.col(6);
+      const Vector3 previous = h.leftCols<3>() * Vector3(0, 0, 9.81) - h.col(6);
+      // Include model mismatch (0.03 m/s²) as well as differenced pixel noise.
+      const double sigma = std::hypot(.03, acceleration_sigma);
+      if (!innovation.allFinite() || innovation.norm() > 4 * sigma ||
+          innovation.norm() > previous.norm() + sigma)
+        return std::nullopt;
+    }
     cal.bias.tail<3>() += x.segment<3>(6);
     if (cal.bias.tail<3>().norm() > .8) return std::nullopt;
     return x.segment<3>(3);

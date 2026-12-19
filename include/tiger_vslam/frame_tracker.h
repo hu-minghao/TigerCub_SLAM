@@ -22,11 +22,13 @@ struct TrackingFrameInput {
   // Monocular frame-to-frame tracking reference (previous tracked frame).
 };
 class OnlineVislam;
+struct ViFlow;
 struct FrameTrackingCallbacks {
   std::function<void(StereoFrame&)> prepare, canonicalize_recovery;
   bool capture_candidates = false;
   std::optional<std::chrono::steady_clock::time_point> deadline;
   OnlineVislam* vislam = nullptr;
+  ViFlow* flow = nullptr;
 };
 enum class FrameTrackingFailure {
   kNone,

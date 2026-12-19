@@ -69,6 +69,17 @@ void ImuData::ScaleNoise(double factor) {
   noise_.acceleration *= factor;
 }
 
+void ImuData::ScaleNoise(const StereoConfig& config) {
+  ScaleNoise(config.imu_noise_scale);
+  noise_.gyro *= config.gyro_noise_scale;
+  noise_.gyro_walk *= config.gyro_walk_scale;
+  noise_.acceleration_walk *= config.accel_walk_scale;
+  for (double v : {noise_.gyro, noise_.acceleration, noise_.gyro_walk,
+                   noise_.acceleration_walk})
+    if (!std::isfinite(v) || v <= 0)
+      throw std::invalid_argument("Invalid scaled IMU noise");
+}
+
 ImuSample ImuData::Interpolate(int64_t timestamp) const {
   if (timestamp < samples_.front().timestamp ||
       timestamp > samples_.back().timestamp)

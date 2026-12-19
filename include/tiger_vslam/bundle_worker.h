@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "tiger_vslam/backend_load.h"
+#include "tiger_vslam/background_budget.h"
 #include "tiger_vslam/bundle_solver.h"
 #include "tiger_vslam/euroc.h"
 #include "tiger_vslam/local_bundle_budget.h"
@@ -78,6 +79,9 @@ class BundleWorker {
                                    const std::vector<Landmark>& points,
                                    const std::vector<int>& keyframes,
                                    const MapFeedbackTag& tag);
+  BundleSubmitMetrics SubmitHistorical(LocalBundleSelection selection,
+                                      const MapFeedbackTag& tag,
+                                      BackgroundBudget::Lease lease = {});
   BundleSubmitMetrics FinishTagged(std::vector<StereoFrame>& frames,
                                    std::vector<Landmark>& points,
                                    const FeedbackValidator& validator);
@@ -90,6 +94,8 @@ class BundleWorker {
 
  private:
   struct Job {
+    std::optional<BackgroundBudget::Lease> lease;
+    bool historical = false;
     LocalBundleSelection selection;
     std::optional<MapFeedbackTag> tag;
     WindowBundleResult result;

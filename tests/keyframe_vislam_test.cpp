@@ -1,10 +1,11 @@
 #include <Eigen/QR>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
 
-#include "tiger_vslam/imu_odometry.h"
+#include "tiger_vslam/imu_playback.h"
 #include "tiger_vslam/inertial_residuals.h"
 #include "tiger_vslam/vislam_calibration.h"
 #include "tiger_vslam/vislam_observability.h"
@@ -28,6 +29,72 @@ void RotatingSpecificForce() {
         "Rotating force integration is phase shifted");
 }
 
+void EmptyDeadline() {
+  VislamWindow window;
+  window.frames.resize(2);
+  window.frames[0].id = 0;
+  window.frames[1].id = 1;
+  for (auto& f : window.frames) f.visual.root.diagonal().setConstant(1e4);
+  auto& latest = window.frames.back();
+  latest.state.SetPose(Matrix3::Identity(), {.2, 0., 0.});
+  for (int i = 0; i <= 10; ++i)
+    latest.from_previous.push_back(
+        {i * 5000000LL, Vector3::Zero(), -window.Gravity()});
+  Check(
+      !window.Solve(noise, PreintegrationMethod::kTangent, nullptr, 4, 1e-9) &&
+          window.stats.timed_out && !window.prior && !window.stats.steps,
+      "Deadline before the first update committed a prediction");
+}
+
+void CachedEdge() {
+  std::vector<ImuSample> samples;
+  for (int k = 0; k <= 10; ++k)
+    samples.push_back({k * 5000000LL, {.4, .3, -.2}, {1., .1, -9.7}});
+  for (auto method :
+       {PreintegrationMethod::kTangent, PreintegrationMethod::kMidpoint}) {
+    ImuEdgeCache cache;
+    bool hit = true;
+    Bias b = Bias::Zero();
+    const auto first = cache.Get(samples, noise, method, b, &hit);
+    Check(!hit, "Cold cache must integrate");
+    b[0] = .0003;
+    b[4] = .003;
+    const auto delta = cache.Get(samples, noise, method, b, &hit);
+    Check(hit && delta.bias == first.bias, "Lost edge linearization");
+    auto integrate = method == PreintegrationMethod::kTangent
+                         ? TangentPreintegrate
+                         : Preintegrate;
+    State from;
+    from.BiasValues() = b;
+    auto to =
+        Propagate(from, integrate(samples, noise, b), VislamWindow::Gravity());
+    to.BiasValues() = b;
+    Eigen::Matrix<double, 15, 1> residual;
+    NavigationResidual{{delta, noise, true}}(from.pose.data(), to.pose.data(),
+                                             VislamWindow::Gravity().data(),
+                                             residual.data());
+    Check(residual.norm() < .001, "Wrong cached bias correction");
+    b[4] += .04;
+    Check(cache.Get(samples, noise, method, b, &hit).bias == b && !hit,
+          "Large accelerometer bias change reused stale integration");
+    b[0] += .01;
+    cache.Get(samples, noise, method, b, &hit);
+    Check(!hit, "Large gyro change reused stale integration");
+    samples[4].gyro.y() += .01;
+    cache.Get(samples, noise, method, b, &hit);
+    Check(!hit, "Changed IMU sample reused stale integration");
+    auto changed = noise;
+    changed.acceleration *= 2;
+    cache.Get(samples, changed, method, b, &hit);
+    Check(!hit, "Changed IMU noise reused stale information");
+    cache.Get(samples, changed,
+              method == PreintegrationMethod::kTangent
+                  ? PreintegrationMethod::kMidpoint
+                  : PreintegrationMethod::kTangent,
+              b, &hit);
+    Check(!hit, "Different integrator reused an old delta");
+  }
+}
 void TangentBiasAndFisher() {
   std::vector<ImuSample> samples;
   for (int k = 0; k <= 40; ++k)
@@ -132,9 +199,10 @@ void StationaryGravityWindow() {
         "Stationary alignment must zero velocity and preserve the anchor");
 }
 
-void GravityWindow(PreintegrationMethod method) {
+void GravityWindow(PreintegrationMethod method, size_t recent = 0) {
   VislamWindow window;
   window.keyframe_capacity = 8;
+  window.recent_full_states = recent;
   const Matrix3 r = Eigen::AngleAxisd(.8, Vector3::UnitX()).toRotationMatrix();
   const Vector3 g(0., 9.81, 0.);
   const Vector3 specific = -r.transpose() * g;
@@ -179,6 +247,55 @@ void GravityWindow(PreintegrationMethod method) {
                 .norm() < 1e-5,
         "Marginal prior changed constant-velocity solution");
   }
+}
+void PlaybackTest(const std::filesystem::path& dir) {
+  ImuData imu(dir);
+  constexpr int64_t start = 1000000000, tick = 5000000;
+  State state;
+  const Matrix3 r = Eigen::AngleAxisd(.4, Vector3::UnitZ()).toRotationMatrix();
+  state.SetPose(r, {1, 0, 0});
+  state.Velocity() = r * Vector3::UnitX();
+  state.BiasValues().head<3>() = Vector3(.01, -.02, .04);
+  std::vector<ImuOdometrySample> out;
+  std::promise<std::thread::id> eighth;
+  ImuPlayback clock(imu, [&](const auto& s) {
+    out.push_back(s);
+    if (out.size() == 8) eighth.set_value(std::this_thread::get_id());
+  });
+  const ImuDisplayAnchor display{12, {r.transpose(), {0, .3, 0}}, 2};
+  clock.Correct(start, state, 1, start + 40 * tick, {}, display);
+  auto sent = eighth.get_future();
+  Check(sent.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+            sent.get() != std::this_thread::get_id(),
+        "No independent IMU publication while the camera is idle");
+  state.SetPose(r, {2, 0, 0});
+  clock.Correct(start + 4 * tick, state, 1, start + 40 * tick, {}, display);
+  clock.WaitForImage(start + 40 * tick);
+  clock.Stop();
+  Check(out.size() == 40 && out.back().published_steady_ns -
+            out.front().published_steady_ns >= 150000000,
+        "IMU publication was batched or lost packets");
+  for (size_t i = 0; i < out.size(); ++i) {
+    const auto& s = out[i];
+    Check(s.timestamp_ns == start + int64_t(i + 1) * tick &&
+              (s.BodyVelocity() - Vector3::UnitX()).norm() < 1e-8 &&
+              s.reference_frame == 12 &&
+              (s.reference_from_body.rotation - Matrix3::Identity()).norm() < 1e-8 &&
+              (s.reference_from_body.translation -
+               display.camera_from_gravity.Transform(
+                   s.GravityFromBody().translation) / 2).norm() < 1e-8,
+          "Incorrect IMU time, body velocity or relative display frame");
+  }
+  Check((out.back().GravityFromBody().translation - state.Position() -
+         .18 * state.Velocity()).norm() < 1e-8,
+        "Delayed correction did not replay packets");
+  out.clear();
+  ImuPlayback paused(imu, [&](const auto& s) { out.push_back(s); },
+                     [] { return -1.; });
+  paused.Correct(start, state, 1, start + 40 * tick);
+  paused.WaitForImage(start + 3 * tick);
+  paused.Stop();
+  Check(out.size() == 3, "Paused IMU step crossed the requested boundary");
 }
 void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
   std::filesystem::create_directories(dir / "imu0");
@@ -251,6 +368,27 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
               initial.offset_ns == 4000000 &&
               initial.body_from_camera.rotation == bc.rotation,
           "Refinement failed to recover tilt and bias with a frozen rig");
+    auto occasional = extended;
+    for (int i : {48, 71, 93, 114})
+      occasional[i].pose.translation.x() += .07;
+    auto robust = initial;
+    robust.bias.tail<3>() = Vector3(.03, .02, -.01);
+    auto robust_g = RefineGravity(occasional, imu, config, robust);
+    Check(robust_g && (robust.bias - bias).norm() < .005 &&
+              (*robust_g - tilt * VislamWindow::Gravity()).norm() < .005,
+          "Sparse visual defects biased the gravity fit");
+    // A transient map deformation must not be explained by a new tilt.
+    auto tail = extended;
+    tail.back().pose.translation.x() += .18;
+    auto checked = initial;
+    Check(!RefineGravity(tail, imu, config, checked) && checked.bias == initial.bias,
+          "A held-out 18 cm endpoint innovation was diluted by the fit history");
+    auto corrupt = extended;
+    corrupt[84].pose.translation.x() += .5;
+    const auto accepted = initial.bias;
+    Check(!RefineGravity(corrupt, imu, config, initial) &&
+              initial.bias == accepted,
+          "Inconsistent visual history replaced the trusted gravity fit");
   } else {
     Check(!gravity && initial.bias == bias,
           "Unexcited refit changed calibration");
@@ -320,6 +458,82 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
         "Extrinsic calibration must improve an excited rig");
   }
 }
+void OdometryRebase() {
+  OdometryFrame frame;
+  const Vector3 pivot(4, -2, 1);
+  const Vector3 v(1, .3, -.2);
+  const Matrix3 r = Eigen::AngleAxisd(.02, Vector3::UnitY()).toRotationMatrix();
+  const CameraPose correction{r, pivot - r * pivot};
+  const CameraPose start{
+      Eigen::AngleAxisd(.4, Vector3::UnitZ()).toRotationMatrix(), pivot};
+  ImuOdometrySample raw{1000000000, start, v, 990000000, 1};
+  const auto before = frame.Project(raw);
+  frame.Rebase(correction, raw.timestamp_ns);
+  raw.odom_from_body = Compose(correction, start);
+  raw.velocity = r * v;
+  const auto after = frame.Project(raw);
+  Check(
+      after.odom_from_body.rotation.isApprox(before.odom_from_body.rotation) &&
+          after.odom_from_body.translation.isApprox(pivot) &&
+          after.velocity.isApprox(v),
+      "Gravity refit jumped in odometry");
+  // A real angular increment on the next packet must not be low-pass filtered.
+  raw.timestamp_ns += 5000000;
+  const Matrix3 turn =
+      Eigen::AngleAxisd(.01, Vector3::UnitX()).toRotationMatrix();
+  raw.odom_from_body.rotation *= turn;
+  raw.odom_from_body.translation += .005 * raw.velocity;
+  const auto next = frame.Project(raw);
+  const auto recovered = Compose(next.gravity_from_odom, next.odom_from_body);
+  Check(
+      (next.odom_from_body.rotation - start.rotation * turn).norm() < .0001 &&
+          (next.odom_from_body.translation - pivot - .005 * v).norm() < 3e-7 &&
+          recovered.rotation.isApprox(raw.odom_from_body.rotation) &&
+          recovered.translation.isApprox(raw.odom_from_body.translation) &&
+          (next.gravity_from_odom.rotation * next.velocity)
+              .isApprox(raw.velocity),
+      "Output frame distorted motion or lost the exact gravity transform");
+  const Matrix3 r2 =
+      Eigen::AngleAxisd(-.015, Vector3::UnitX()).toRotationMatrix();
+  const CameraPose change{r2, pivot - r2 * pivot};
+  frame.Rebase(change, raw.timestamp_ns);
+  raw.odom_from_body = Compose(change, raw.odom_from_body);
+  raw.velocity = (r2 * raw.velocity).eval();
+  const auto again = frame.Project(raw);
+  Check(again.odom_from_body.rotation.isApprox(next.odom_from_body.rotation) &&
+            again.odom_from_body.translation.isApprox(
+                next.odom_from_body.translation) &&
+            again.velocity.isApprox(next.velocity),
+        "Successive refits failed to compose");
+  raw.velocity.setZero();
+  raw.timestamp_ns += 60000000000LL;
+  const auto settled = frame.Project(raw);
+  Check(settled.gravity_from_odom.rotation.isIdentity(2e-6) &&
+            settled.odom_from_body.translation.isApprox(
+                again.odom_from_body.translation),
+        "Releveling must keep the current IMU position fixed");
+  // Recover the residual offset only while moving. Even an unusually
+  // large accumulated offset must not cause a sudden position correction.
+  OdometryFrame recovery;
+  const CameraPose shift{Matrix3::Identity(), Vector3(.1, 0, 0)};
+  recovery.Rebase(shift, 0);
+  ImuOdometrySample test{0, shift, Vector3::Zero(), 0, 1};
+  const auto stopped = recovery.Project(test);
+  test.timestamp_ns = 1000000000;
+  Check(recovery.Project(test).odom_from_body.translation.isApprox(
+            stopped.odom_from_body.translation),
+        "Releveling introduced motion at rest");
+  test.velocity = Vector3::UnitX();
+  test.timestamp_ns += 5000000;
+  test.odom_from_body.translation.x() += .005;
+  const auto moving = recovery.Project(test);
+  Check(std::abs(moving.odom_from_body.translation.x() - .00505) < 1e-10 &&
+            (moving.gravity_from_odom.Transform(
+                 moving.odom_from_body.translation) -
+             test.odom_from_body.translation)
+                    .norm() < 1e-10,
+        "Distance correction exceeded the travel limit or lost its inverse");
+}
 void DelayedCorrection() {
   ImuOdometry odom;
   State state;
@@ -346,9 +560,10 @@ void DelayedCorrection() {
             !odom.Correct(packet(19), state, 3),
         "Reject retired segments and overlapping restarts");
 }
-void ContinuousAccelBias() {
+void ContinuousAccelBias(size_t recent = 0) {
   VislamWindow window;
   window.keyframe_capacity = 4;
+  window.recent_full_states = recent;
   const ImuNoise sensor{.0002, .002, .00002, .01};
   const Vector3 gyro(.01, -.02, .04);
   window.bias_center.head<3>() = gyro;
@@ -404,17 +619,24 @@ int main(int argc, char** argv) {
   try {
     Check(argc == 2, "Expected test directory");
     CalibrationTest(argv[1], false);
+    PlaybackTest(argv[1]);
     CalibrationTest(argv[1], true);
     TestVislamWindow();
     ContinuousAccelBias();
+    ContinuousAccelBias(2);
     ZeroVelocityTest();
+    OdometryRebase();
     DelayedCorrection();
     RotatingSpecificForce();
+    EmptyDeadline();
+    CachedEdge();
     TangentBiasAndFisher();
     TiltObservability();
     SquareRootPrior();
     GravityWindow(PreintegrationMethod::kTangent);
     GravityWindow(PreintegrationMethod::kMidpoint);
+    GravityWindow(PreintegrationMethod::kTangent, 4);
+    GravityWindow(PreintegrationMethod::kMidpoint, 4);
     StationaryGravityWindow();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

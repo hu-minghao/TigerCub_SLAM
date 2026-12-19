@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <opencv2/core.hpp>
@@ -241,6 +242,9 @@ static void ProcessStereo(const StereoSequence& reader,
   StereoImages previous;
   int count = static_cast<int>(reader.timestamps().size());
   if (config.max_frames > 0) count = std::min(count, config.max_frames);
+  const bool clocked_vi = vislam && (!hooks.offline_imu || hooks.imu_odometry);
+  if (clocked_vi && count)
+    vislam->StartPlayback(reader.timestamps()[count - 1], hooks.imu_playback_speed);
   if (hooks.started) hooks.started(reader, count);
   double frontend_finished_ms = 0.0;
   if (!config.map_input.empty()) {
@@ -417,12 +421,35 @@ static void ProcessStereo(const StereoSequence& reader,
     return std::chrono::duration<double, std::milli>(FrameClock::now() - start)
         .count();
   };
-  std::ofstream waits;
+  std::ofstream waits, timeline, vi_timing;
+  const auto timeline_origin = FrameClock::now();
   if (config.profile_frontend) {
+    if (vislam) {
+      vi_timing.open(output / "vislam_timing.csv");
+      if (!vi_timing) throw std::runtime_error("Cannot write VI timing");
+      vi_timing << "frame,request_id,prepare_wait_ms,solve_ms,install_wait_ms,"
+                   "finish_ms,ack_ms,history_age_ms,flow_reused,overlap_ms\n";
+    }
     waits.open(output / "frontend_waits.csv");
     if (!waits) throw std::runtime_error("Cannot write frontend wait profile");
     waits << "frame,boundary_ms,snapshot_ms,commit_ms,history_ms\n";
+    timeline.open(output / "frontend_timeline.csv");
+    if (!timeline)
+      throw std::runtime_error("Cannot write frontend timeline profile");
+    timeline
+        << "frame,before_frame_ms,frame_start_ms,image_ready_ms,published_ms,"
+           "next_ready_ms\n";
   }
+  struct PendingTimeline {
+    int frame = -1;
+    double before = 0, started = 0, image_ready = 0, published = 0;
+  } pending_timeline;
+  const auto timeline_ms = [&](FrameClock::time_point time) {
+    return std::chrono::duration<double, std::milli>(time - timeline_origin)
+        .count();
+  };
+  std::optional<PreparedStereoImages> ahead_image;
+  std::optional<ViFlow> ahead_flow;
   std::shared_ptr<const DisplayMapSample> display_map;
   std::shared_ptr<const StereoFrame> previous_display_frame;
   for (int id = first_frame; id < count; ++id) {
@@ -450,7 +477,17 @@ static void ProcessStereo(const StereoSequence& reader,
       hooks.before_frame_capture(capture_map);
     else if (hooks.before_frame)
       hooks.before_frame();
+    if (vislam) vislam->WaitForImage(reader.timestamps()[id]);
     const auto frame_started = std::chrono::steady_clock::now();
+    if (timeline.is_open() && pending_timeline.frame >= 0) {
+      timeline << pending_timeline.frame << ',' << pending_timeline.before
+               << ',' << pending_timeline.started << ','
+               << pending_timeline.image_ready << ','
+               << pending_timeline.published << ','
+               << timeline_ms(before_frame_started) << '\n';
+      if (!timeline)
+        throw std::runtime_error("Cannot write frontend timeline profile");
+    }
     if (diagnostics_log)
       diagnostics_log->BeginFrame(frame_started,
                                   std::chrono::duration<double, std::milli>(
@@ -469,8 +506,16 @@ static void ProcessStereo(const StereoSequence& reader,
     if (const auto* failure = std::get_if<FailureResult>(&*boundary_result))
       failure->Rethrow();
     const auto prepared = measure(Stage::kRead, [&] {
+      if (ahead_image) {
+        if (ahead_image->frame != id)
+          throw std::logic_error("Wrong prefetched VI target");
+        auto image = std::move(*ahead_image);
+        ahead_image.reset();
+        return image;
+      }
       return image_input.Next(id, hooks.cancel_checkpoint);
     });
+    const auto image_ready_at = FrameClock::now();
     image_input_log.Record(prepared);
     const auto& images = prepared.images;
     StereoLkPyramids stereo_flow(images);
@@ -481,6 +526,7 @@ static void ProcessStereo(const StereoSequence& reader,
     FrameTrackingCallbacks callbacks;
     callbacks.prepare = stamp;
     callbacks.vislam = vislam.get();
+    callbacks.flow = ahead_flow ? &*ahead_flow : nullptr;
     const bool publish_map =
         hooks.frame &&
         (id + 1 == count || !hooks.frame_snapshot_requested ||
@@ -604,17 +650,82 @@ static void ProcessStereo(const StereoSequence& reader,
     message.on_feedback = [&](const BundleSubmitMetrics& metrics) {
       commit_feedback = metrics;
     };
+    const bool split_vi = vislam && id > 0;
+    const uint64_t request_id = static_cast<uint64_t>(id) + 1;
+    message.defer_for_vislam = split_vi;
+    message.request_id = request_id;
     message.after_commit = [&](LocalMappingBackend& backend) {
       auto context = make_updates(backend);
       mapping_worker.RunCommittedFrame(context, images);
-      RefreshBackendLoad(context, id, "after_update");
+      if (!split_vi) RefreshBackendLoad(context, id, "after_update");
     };
     const auto commit_started = FrameClock::now();
     if (mapping_worker.Submit(std::move(message)) !=
         LocalMappingSubmit::kAccepted)
       throw std::runtime_error("Local mapping commit transaction was rejected");
-    const auto commit_result = mapping_worker.WaitResult();
-    const double commit_wait_ms = elapsed_ms(commit_started);
+    auto commit_result = mapping_worker.WaitResult();
+    const double prepare_ms = elapsed_ms(commit_started);
+    const bool flow_reused = ahead_flow && ahead_flow->reused;
+    ahead_flow.reset();
+    double solve_ms = 0, install_ms = 0, history_age = 0, overlap_ms = 0;
+    if (commit_result &&
+        std::holds_alternative<VislamPreparedResult>(*commit_result)) {
+      const auto prepared = std::get<VislamPreparedResult>(*commit_result);
+      if (!split_vi || prepared.frame != id ||
+          prepared.request_id != request_id)
+        throw std::logic_error("Unmatched VI preparation");
+      if (hooks.cancel_checkpoint) hooks.cancel_checkpoint();
+      if (clocked_vi && id + 1 < count)
+        ahead_flow = vislam->PredictNextFlow(id + 1, reader.timestamps()[id + 1]);
+      const auto solve_start = FrameClock::now();
+      const auto solve = [&] {
+        vislam->Solve(hooks.cancel_checkpoint);
+        return FrameClock::now();
+      };
+      if (clocked_vi) {
+        // One outstanding map version. The next image can run through
+        // LK and stereo while the VI worker owns the isolated VI input.
+        // The future joins on exceptional exit before the input is released.
+        auto done = std::async(std::launch::async, solve);
+        const auto begin = FrameClock::now();
+        if (ahead_flow) {
+          ahead_image = image_input.Next(id + 1);
+          auto& flow = *ahead_flow;
+          flow.matches = frontend.Track(images.left, ahead_image->images.left,
+                                         flow.source, 1., flow.predictions);
+          frontend.MatchStereo(ahead_image->images, flow.matches, !config.anchor_tracking);
+        }
+        const auto end = FrameClock::now();
+        const auto solved = done.get();
+        solve_ms = std::chrono::duration<double, std::milli>(solved - solve_start).count();
+        if (ahead_flow)
+          overlap_ms = std::max(0., std::chrono::duration<double, std::milli>(
+              std::min(end, solved) - begin).count());
+        telemetry.Add(Stage::kLocalBa, solve_ms);
+      } else {
+        measure(Stage::kLocalBa, solve);
+        solve_ms = elapsed_ms(solve_start);
+      }
+      if (hooks.cancel_checkpoint) hooks.cancel_checkpoint();
+      const auto install_start = FrameClock::now();
+      CompleteVislamMessage completion{
+          id, request_id, [&](LocalMappingBackend& backend) {
+            auto context = make_updates(backend);
+            mapping_worker.CompleteVislamFrame(context, images);
+            RefreshBackendLoad(context, id, "after_update");
+            if (config.profile_frontend && config.historical_ba) {
+              const auto load = context.local_ba->Load();
+              if (load) history_age = load->oldest_job_age_ms.value_or(0);
+            }
+          }};
+      if (mapping_worker.Submit(std::move(completion)) !=
+          LocalMappingSubmit::kAccepted)
+        throw std::runtime_error("VI completion submission failed");
+      commit_result = mapping_worker.WaitResult();
+      install_ms = elapsed_ms(install_start);
+    }
+    const auto acknowledged = FrameClock::now();
+    const double commit_wait_ms = prepare_ms + install_ms;
     if (commit_result &&
         std::holds_alternative<CancelledResult>(*commit_result))
       throw Cancelled{};
@@ -634,6 +745,20 @@ static void ProcessStereo(const StereoSequence& reader,
       }
     }
     auto result = std::get<CommitResult>(std::move(*commit_result));
+    if (result.frame != id || result.request_id != request_id)
+      throw std::logic_error("Unmatched frame commit");
+    if (split_vi) {
+      const auto finish_started = FrameClock::now();
+      measure(Stage::kLocalBa, [&] { vislam->Finish(); });
+      if (vi_timing.is_open()) {
+        vi_timing << id << ',' << request_id << ',' << prepare_ms << ','
+                  << solve_ms << ',' << install_ms << ','
+                  << elapsed_ms(finish_started) << ','
+                  << timeline_ms(acknowledged) << ',' << history_age << ','
+                  << flow_reused << ',' << overlap_ms << '\n';
+        if (!vi_timing) throw std::runtime_error("Cannot record VI timing");
+      }
+    }
     diagnostics.correction = result.correction;
     if (commit_feedback.applied_previous)
       telemetry.AddBundle(commit_feedback.timing);
@@ -740,6 +865,13 @@ static void ProcessStereo(const StereoSequence& reader,
             std::chrono::steady_clock::now() - frame_started)
             .count();
     telemetry.WriteFrame(id, frontend_total_ms);
+    const auto published_at = FrameClock::now();
+    if (timeline.is_open()) {
+      pending_timeline = {id, timeline_ms(before_frame_started),
+                          timeline_ms(frame_started),
+                          timeline_ms(image_ready_at),
+                          timeline_ms(published_at)};
+    }
     if (waits.is_open()) {
       waits << id << ',' << boundary_wait_ms << ',' << snapshot_wait_ms << ','
             << commit_wait_ms << ',' << history_wait_ms << '\n';
@@ -748,21 +880,29 @@ static void ProcessStereo(const StereoSequence& reader,
     frontend_finished_ms = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - started)
                                .count();
-    if (mapping_worker.Submit(AsyncFrameMessage{id, frontend_total_ms}) !=
-        LocalMappingSubmit::kAccepted)
-      throw std::runtime_error("Async frame metrics were rejected");
-    const auto metrics_result = mapping_worker.WaitResult();
-    if (!metrics_result) throw std::runtime_error("Async frame metrics failed");
-    if (std::holds_alternative<CancelledResult>(*metrics_result))
-      throw Cancelled{};
-    if (const auto* failure = std::get_if<FailureResult>(&*metrics_result))
-      failure->Rethrow();
-    if (!std::holds_alternative<RunResult>(*metrics_result))
-      throw std::logic_error("Unexpected async frame metrics result");
+    // Best-effort non-blocking timing record. Do not make the frontend wait
+    // for a telemetry acknowledgement on the next frame.
+    (void)mapping_worker.Submit(AsyncFrameMessage{id, frontend_total_ms});
   }
+  if (vislam) vislam->StopPlayback();
   if (waits.is_open()) {
     waits.close();
     if (!waits) throw std::runtime_error("Cannot finish frontend wait profile");
+  }
+  if (timeline.is_open()) {
+    if (pending_timeline.frame >= 0)
+      timeline << pending_timeline.frame << ',' << pending_timeline.before << ','
+               << pending_timeline.started << ','
+               << pending_timeline.image_ready << ','
+               << pending_timeline.published << ','
+               << pending_timeline.published << '\n';
+    timeline.close();
+    if (!timeline)
+      throw std::runtime_error("Cannot finish frontend timeline profile");
+  }
+  if (vi_timing.is_open()) {
+    vi_timing.close();
+    if (!vi_timing) throw std::runtime_error("Cannot finish VI timing");
   }
   image_input.Stop();
   image_input_log.Finish();

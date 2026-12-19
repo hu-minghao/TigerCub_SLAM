@@ -8,6 +8,18 @@
 #include "tiger_vslam/online_vislam.h"
 
 namespace keyframe {
+// Applied once to each newly published sample, never to the integration
+// state or to packets being replayed after a delayed visual update.
+class OdometryFrame {
+ public:
+  void Rebase(const CameraPose& new_from_old, int64_t timestamp_ns);
+  ImuOdometrySample Project(ImuOdometrySample sample);
+
+ private:
+  CameraPose odom_from_gravity_;
+  std::optional<int64_t> last_ns_;
+};
+
 // One Push per sensor packet. Correct may be called by the visual estimator
 // after a delay. Replay is internal and never republishes old timestamps.
 class ImuOdometry {

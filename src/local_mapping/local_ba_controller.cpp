@@ -4,7 +4,10 @@
 #include <stdexcept>
 
 #include "tiger_vslam/frontend_telemetry.h"
+#include "tiger_vslam/historical_bundle.h"
+#include "tiger_vslam/local_ba_neighborhood.h"
 #include "tiger_vslam/local_mapping_backend.h"
+#include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/runtime_data.h"
 #include "tiger_vslam/stereo_joint.h"
 #include "tiger_vslam/stereo_pipeline_config.h"
@@ -13,13 +16,15 @@ namespace keyframe {
 LocalBaController::LocalBaController(
     Camera camera, const StereoConfig& config,
     std::shared_ptr<const StereoFactorFactory> factory,
-    std::filesystem::path output) {
-  if (config.online_vislam) return;
+    std::filesystem::path output, std::shared_ptr<BackgroundBudget> budget)
+    : budget_(std::move(budget)) {
+  historical_ = config.online_vislam && config.historical_ba;
+  if (config.online_vislam && !historical_) return;
   if (config.bundle_adjustment && !config.dense_local_adjustment)
     owned_worker_ = std::make_unique<BundleWorker>(
         camera, config.ba_window, EffectiveLocalBaIterations(config), factory,
         config.local_ba_budget);
-  if (config.defer_local_ba)
+  if (config.defer_local_ba && !historical_)
     owned_scheduler_ =
         std::make_unique<LocalBaScheduler>(output, config.profile_frontend);
   worker_ = owned_worker_.get();
@@ -41,7 +46,7 @@ std::optional<BundleLoadSnapshot> LocalBaController::Load() const {
 }
 
 void LocalBaController::WaitUntilIdle() {
-  if (worker_ && !scheduler_) worker_->WaitUntilIdle();
+  if (worker_ && !scheduler_ && !historical_) worker_->WaitUntilIdle();
 }
 
 BundleSubmitMetrics LocalBaController::ApplyFeedback(
@@ -67,6 +72,43 @@ void LocalBaController::ApplyBoundary(LocalMappingBackend& backend, int frame,
   });
   if (applied.applied_previous) telemetry.AddBundle(applied.timing);
   telemetry.RecordLocalBundle(frame, "boundary", applied);
+}
+
+void LocalBaController::ScheduleHistory(LocalMappingBackend& backend,
+                                        const OnlineVislam& vi,
+                                        const StereoConfig& config,
+                                        FrontendTelemetry& telemetry,
+                                        bool has_aliases) {
+  if (!historical_ || !worker_) return;
+  const int id = vi.ReleasedKeyframe();
+  if (id < 0) return;
+  released_.erase(std::remove(released_.begin(), released_.end(), id),
+                  released_.end());
+  released_.push_back(id);
+  if (released_.size() > kLocalBaCandidateFrameLimit)
+    released_.erase(released_.begin());
+  const auto token = backend.CurrentToken();
+  const auto metrics = telemetry.Measure(FrontendStage::kLocalBa, [&] {
+    if (!worker_->Load().submission_available) {
+      BundleSubmitMetrics busy;
+      busy.busy = true;
+      return busy;
+    }
+    auto lease = budget_ ? budget_->TryReserve() : BackgroundBudget::Lease{};
+    if (budget_ && !lease) {
+      BundleSubmitMetrics busy;
+      busy.busy = true;
+      busy.rejection_reason = "background budget busy";
+      return busy;
+    }
+    auto selection =
+        SelectHistoricalBundle(backend, released_, vi.ActiveFrames(),
+                               config.local_ba_budget, has_aliases);
+    return worker_->SubmitHistorical(
+        std::move(selection),
+        {token, token.reference_frame, token.reference_timestamp}, std::move(lease));
+  });
+  telemetry.RecordLocalBundle(token.reference_frame, "history_submit", metrics);
 }
 
 void LocalBaController::ScheduleKeyframe(LocalMappingBackend& backend,
@@ -120,8 +162,8 @@ void LocalBaController::ScheduleKeyframe(LocalMappingBackend& backend,
                   config.dense_local_adjustment ? &joint_optimizer : nullptr,
                   hooks.cancel_checkpoint, &metrics.timing, &metrics.selection);
             });
-        metrics.applied_previous =
-            !metrics.selection.skipped && EffectiveLocalBaIterations(config) > 0;
+        metrics.applied_previous = !metrics.selection.skipped &&
+                                   EffectiveLocalBaIterations(config) > 0;
         return metrics.geometry_changed;
       });
   telemetry.AddBundle(metrics.timing);

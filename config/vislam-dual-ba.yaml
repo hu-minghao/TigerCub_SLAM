@@ -1,0 +1,4 @@
+# Synchronous VI window and asynchronous visual BA on released keyframes.
+use_imu: true
+preintegration: tangent
+historical_ba: true

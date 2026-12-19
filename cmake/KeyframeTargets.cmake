@@ -14,6 +14,7 @@ add_library(tiger_vslam_stereo STATIC
   src/local_mapping/local_ba_scheduler.cpp
   include/tiger_vslam/local_ba_scheduler.h
   src/local_mapping/local_ba_controller.cpp
+  src/local_mapping/historical_bundle.cpp
   include/tiger_vslam/local_ba_controller.h
   src/local_mapping/keyframe_lifecycle.cpp
   include/tiger_vslam/keyframe_lifecycle.h
@@ -142,8 +143,10 @@ add_library(tiger_vslam_stereo STATIC
   src/io/imu_reader.cpp
   src/optimization/imu_preintegration.cpp
   src/optimization/imu_odometry.cpp
+  src/optimization/imu_playback.cpp
   src/optimization/online_vislam.cpp
   src/optimization/vislam_window.cpp
+  src/optimization/vislam_rig.cpp
   src/optimization/vislam_factors.cpp
   src/optimization/vislam_selection.cpp
   src/optimization/vislam_marginalization.cpp

@@ -13,6 +13,7 @@
 
 namespace keyframe {
 
+class BackgroundBudget;
 class AsyncLoopBackend {
  public:
   using EventSink = std::function<void(const LoopEvent&)>;
@@ -20,7 +21,7 @@ class AsyncLoopBackend {
   AsyncLoopBackend(const Camera& camera, const StereoConfig& config,
                    const StereoSequence& sequence,
                    const std::filesystem::path& output_path,
-                   EventSink event_sink);
+                   EventSink event_sink, std::shared_ptr<BackgroundBudget> budget = {});
 
   void Process(const AsyncLoopTask& task,
                const AsyncLoopWorker::PublishProposal& publish,
@@ -40,6 +41,7 @@ class AsyncLoopBackend {
   const StereoSequence& reader_;
   std::filesystem::path output_path_;
   EventSink event_sink_;
+  std::shared_ptr<BackgroundBudget> budget_;
   FeatureParallelExecutor parallel_;
   std::unique_ptr<GlobalLoopDetector> detector_;
   AsyncLoopGraph graph_;

@@ -176,7 +176,7 @@ inertial::Solution SolveInertialBatch(
   const bool constant_bias = config.constant_inertial_bias;
   const double gravity_sigma = config.gravity_sigma;
   ImuData imu(dataset);
-  if (config.online_vislam) imu.ScaleNoise(config.imu_noise_scale);
+  if (config.online_vislam) imu.ScaleNoise(config);
   const double scale = calibrated ? calibrated->scale : 1.;
   const int64_t offset = calibrated ? calibrated->offset_ns : 0;
   const auto integrate =

@@ -67,6 +67,12 @@ int main(int argc, char** argv) {
     vi.defer_local_ba = true;
     Check(!ValidateStereoPipelineConfig(vi).defer_local_ba,
           "VISLAM must not submit a second visual local solve");
+    auto compact = vi;
+    compact.recent_full_states = 6;
+    Check(ValidateStereoPipelineConfig(compact).recent_full_states == 6,
+          "VI full-state target lost");
+    compact.recent_full_states = 1;
+    Reject([&] { ValidateStereoPipelineConfig(compact); }, "recent_full_states");
     auto wide = vi;
     wide.ba_window = 10;
     Check(ValidateStereoPipelineConfig(wide).ba_window == 40,
@@ -74,6 +80,9 @@ int main(int argc, char** argv) {
     vi.imu_noise_scale = 0;
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "IMU noise scale");
     vi.imu_noise_scale = 10;
+    vi.vislam_solve_budget_ms = -1;
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "solve budget");
+    vi.vislam_solve_budget_ms = 0;
     vi.monocular = true;
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "live stereo");
     vi.monocular = false;
@@ -247,7 +256,6 @@ int main(int argc, char** argv) {
         &StereoConfig::multiview_triangulation,
         &StereoConfig::photometric_bundle,
         &StereoConfig::dense_local_adjustment,
-        &StereoConfig::inertial_adjustment,
         &StereoConfig::inertial_initialization,
         &StereoConfig::inertial_stationary,
         &StereoConfig::constant_inertial_bias,

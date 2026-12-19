@@ -1,0 +1,5 @@
+# Partial VI marginalization and historical BA are independent switches.
+use_imu: true
+preintegration: tangent
+recent_full_states: 6
+historical_ba: true

@@ -24,7 +24,7 @@ def read_rows(path):
         return list(csv.DictReader(stream))
 
 
-def body_errors(dataset, stamps, positions, rotations, segment):
+def body_errors(dataset, stamps, positions, rotations, segment, refits=None):
     """Score IMU poses directly against body truth on the IMU clock."""
     mask, truth, truth_rotation = evaluate_euroc.read_truth(dataset, stamps, body=True)
     if not mask.any():
@@ -44,6 +44,21 @@ def body_errors(dataset, stamps, positions, rotations, segment):
     if len(t):
         result.update(translation_rpe_1s_cm=100 * evaluate_euroc.summarize(t)["rmse"],
                       rotation_rpe_1s_deg=evaluate_euroc.summarize(r)["rmse"])
+    if refits is not None and len(r):
+        # Keep the headline score intact. Stratify the exact same 1 s pairs
+        # by whether the estimator has changed gravity frame between them.
+        same = np.unique(np.column_stack((groups.ravel(), refits[mask])),
+                         axis=0, return_inverse=True)[1].ravel()
+        _, within = evaluate_euroc.relative_errors(
+            stamps[mask], positions, rotations, truth, truth_rotation, segments=same)
+        crossing = len(r) - len(within)
+        result["cross_refit_pairs"] = crossing
+        if crossing:
+            result["cross_refit_rotation_rpe_1s_deg"] = float(
+                np.sqrt(max(0., r @ r - within @ within) / crossing))
+        if len(within):
+            result["within_refit_rotation_rpe_1s_deg"] = float(
+                np.sqrt(np.mean(within**2)))
     if len(set(segment)) == 1:
         aligned, _ = evaluate_euroc.trajectory_alignment(positions, truth, False)
         errors = np.linalg.norm(aligned - truth, axis=1)
@@ -91,6 +106,17 @@ def inertial_summary(dataset, directory, frontend):
         for s in fused:
             members = s["frame_ids"].split()
             ids = [int(m[1:]) for m in members]
+            if "pose_only" in s:
+                k = int(s["pose_only"])
+                # A normal append can leave the new frame outside the
+                # previous prior. All compact poses and the first full state
+                # on their IMU boundary must still be covered.
+                if (not 0 <= k < len(ids)
+                        or any(not m.startswith("K") for m in members[:k])
+                        or int(s["nav_dims"]) != 15 * len(ids) - 9 * k
+                        or (k and int(s["prior_states"]) <= k)
+                        or int(s["released_keyframe"]) in ids):
+                    raise ValueError(f"Invalid mixed VI layout at {s['timestamp_ns']}")
             retained = [int(s[k]) for k in ("protected_id", "partner_id")]
             dropped = [int(s["dropped_id"]), int(s.get("expired_id", -1))]
             if (not ids or ids != sorted(set(ids)) or len(ids) != int(s["states"])
@@ -108,14 +134,77 @@ def inertial_summary(dataset, directory, frontend):
                       "prior_states")
         }
         summary["window"].update(
+            median_optimized_points=float(np.median([int(s["optimized_points"]) for s in fused])),
             supported_baseline_frames=len(supported),
             max_baseline_age_frames=max(
                 (int(s["frame_ids"].split()[-1][1:]) - int(s["protected_id"])
                  for s in supported), default=0))
+        if "fixed_pixels" in fused[0]:
+            for s in fused:
+                if (not 0 <= int(s["fixed_pixels"]) <= int(s["pixel_factors"])
+                        or int(s["rejected_pixels"]) < 0 or int(s["weak_axes"]) not in range(3)):
+                    raise ValueError(f"Invalid VI support at {s['timestamp_ns']}")
+            summary["window"].update(
+                median_fixed_pixels=float(np.median([int(s["fixed_pixels"]) for s in fused])),
+                rejected_pixels=sum(int(s["rejected_pixels"]) for s in fused),
+                weak_axis_counts=dict(sorted(Counter(int(s["weak_axes"]) for s in fused).items())),
+                refit_frames=sorted({int(s["refined_at"]) for s in fused
+                                     if int(s["refined_at"]) >= 0}))
+        if "held_out" in fused[0]:
+            summary["window"].update(
+                median_held_out=float(np.median([int(s["held_out"]) for s in fused])),
+                blocked_point_updates=sum(int(s["blocked_points"]) for s in fused))
+        if "imu_reused" in fused[0]:
+            for s in fused:
+                if (int(s["imu_reused"]) < 1 or int(s["imu_integrated"]) < 0
+                        or int(s["deferred_pixels"]) < 0 or int(s["solver_steps"]) < 0
+                        or (s["early_stop"] == "1" and s["warm"] != "1")
+                        or (s["timed_out"] == "1" and int(s["solver_steps"]) == 0)):
+                    raise ValueError(f"Invalid VI solve counters at {s['timestamp_ns']}")
+            counts = {k: sum(int(s[k]) for s in fused) for k in (
+                "imu_reused", "imu_integrated", "deferred_pixels",
+                "warm", "early_stop", "polished", "timed_out")}
+            counts["cache_hit_fraction"] = counts["imu_reused"] / (
+                counts["imu_reused"] + counts["imu_integrated"])
+            counts["early_without_polish"] = sum(
+                s["early_stop"] == "1" and s["polished"] == "0" for s in fused)
+            counts["step_counts"] = dict(sorted(Counter(
+                int(s["solver_steps"]) for s in fused).items()))
+            summary["window"]["solve"] = counts
+        if "pose_only" in fused[0]:
+            compact = [int(s["pose_only"]) for s in fused]
+            dims = [int(s["nav_dims"]) for s in fused]
+            full = [int(s["states"]) - k for s, k in zip(fused, compact)]
+            summary["window"].update(
+                partial_frames=sum(k > 0 for k in compact),
+                max_pose_only=max(compact),
+                full_state_counts=dict(sorted(Counter(full).items())),
+                median_nav_dims=float(np.median(dims)),
+                max_nav_dims=max(dims),
+                mean_saved_nav_dims=9 * float(np.mean(compact)))
     if initialized is None:
         return summary
-    summary.update(offset_ns=int(initialized["offset_ns"]),
+    # The final trajectory is transformed with the last committed rig.
+    # Live odometry already carries physical timestamps and uses its own anchor.
+    final = fused[-1] if fused else initialized
+    summary.update(offset_ns=int(final["offset_ns"]),
                    scale=float(initialized["metric_scale"]))
+    if "calibration_revision" in final:
+        def rig_at(row):
+            q = [float(row[k]) for k in ("qbc_x", "qbc_y", "qbc_z", "qbc_w")]
+            t = np.array([float(row[k]) for k in ("tbc_x", "tbc_y", "tbc_z")])
+            return Rotation.from_quat(q), t
+        r0, t0 = rig_at(initialized)
+        r1, t1 = rig_at(final)
+        summary["calibration"] = dict(
+            initial_offset_ns=int(initialized["offset_ns"]),
+            final_offset_ns=int(final["offset_ns"]),
+            revisions=int(final["calibration_revision"]),
+            rotation_change_deg=float(np.degrees((r1 * r0.inv()).magnitude())),
+            translation_change_mm=float(1000 * np.linalg.norm(t1 - t0)),
+            **{key: sum(int(row[key]) for row in fused) for key in
+               ("offset_active", "rotation_active", "translation_active",
+                "calibration_frozen", "calibration_retry")})
     if not frontend:
         times, p, r, valid, _ = evaluate_euroc.read_estimates(directory / "trajectory_imu.csv")
         if not valid.all():
@@ -139,15 +228,194 @@ def inertial_summary(dataset, directory, frontend):
             not np.allclose(np.linalg.norm(values[:, 3:], axis=1), 1, atol=1e-5)):
         raise ValueError("Invalid IMU pose")
     rotations = evaluate_euroc.matrix(Rotation.from_quat(values[:, 3:]))
+    if "vbx" in odometry[0]:
+        velocities = np.array([[float(row[k]) for k in
+                                ("vx", "vy", "vz", "vbx", "vby", "vbz")]
+                               for row in odometry])
+        body = np.einsum("nji,nj->ni", rotations, velocities[:, :3])
+        if not np.isfinite(velocities).all() or not np.allclose(body, velocities[:, 3:]):
+            raise ValueError("Inconsistent IMU body velocity")
+    if "published_steady_ns" in odometry[0]:
+        published = np.array([int(row["published_steady_ns"]) for row in odometry],
+                             dtype=np.int64)
+        if published.any():
+            if (published <= 0).any() or (np.diff(published) <= 0).any():
+                raise ValueError("Invalid IMU publication clock")
+            elapsed = np.diff(published)[np.diff(segment) == 0] * 1e-6
+            if len(elapsed):
+                summary["publication"] = dict(
+                    mean_hz=1000. / float(elapsed.mean()),
+                    interval_ms=dict(zip(("p50", "p95", "p99", "max"),
+                                         np.percentile(elapsed, [50, 95, 99, 100]).tolist())),
+                    prediction_age_p95_ms=float(np.percentile(stamps - updates, 95)) * 1e-6)
+    refits = None
+    if "refined_at" in states[0]:
+        by_time = {int(s["timestamp_ns"]) + int(s["offset_ns"]): int(s["refined_at"])
+                   for s in states if s["status"] in ("initialized", "fused")}
+        if all(t in by_time for t in updates):
+            refits = np.array([by_time[t] for t in updates])
+    if "go_qw" in odometry[0]:
+        keys = ("go_tx", "go_ty", "go_tz", "go_qx", "go_qy", "go_qz", "go_qw")
+        transform = np.array([[float(s[k]) for k in keys] for s in odometry])
+        if (not np.isfinite(transform).all() or
+                not np.allclose(np.linalg.norm(transform[:, 3:], axis=1), 1, atol=1e-5)):
+            raise ValueError("Invalid gravity-from-odometry transform")
+        go = evaluate_euroc.matrix(Rotation.from_quat(transform[:, 3:]))
+        gravity_xyz = np.einsum("nij,nj->ni", go, values[:, :3]) + transform[:, :3]
+        summary["gravity_odometry"] = body_errors(
+            dataset, stamps, gravity_xyz, go @ rotations, segment, refits)
     summary.update(imu_samples=len(stamps), segments=len(set(segment)),
                    imu_median_hz=1e9 / float(np.median(intervals)) if len(intervals) else None,
                    max_prediction_age_ms=float((stamps - updates).max()) * 1e-6,
-                   odometry=body_errors(dataset, stamps, values[:, :3], rotations, segment))
+                   odometry=body_errors(dataset, stamps, values[:, :3], rotations, segment, refits))
     return summary
 
 
-def compare(dataset, directory, frontend, max_frames=None):
+def replay_summary(timeline, stages):
+    """Measure replay capacity including startup, excluding final map processing."""
+    if not timeline or len(timeline) != len(stages):
+        raise ValueError("Missing frontend timing rows")
+    clock = np.array([[float(row[k]) for k in (
+        "before_frame_ms", "frame_start_ms", "image_ready_ms",
+        "published_ms", "next_ready_ms")] for row in timeline])
+    duration = clock[-1, 3] - clock[0, 0]
+    totals = np.array([float(row["frontend_total_ms"]) for row in stages])
+    if (not np.isfinite(clock).all() or (np.diff(clock.ravel()) < 0).any()
+            or duration <= 0 or not np.isfinite(totals).all() or (totals < 0).any()
+            or any(int(t["frame"]) != i or int(s["frame"]) != i
+                   for i, (t, s) in enumerate(zip(timeline, stages)))):
+        raise ValueError("Invalid frontend replay timeline")
+    # Use the original high-resolution stage measurements for the 20 Hz
+    # target. The absolute CSV clock can round long sequences to whole ms.
+    late = totals > 50.
+    longest = streak = 0
+    for missed in late:
+        streak = streak + 1 if missed else 0
+        longest = max(longest, streak)
+    return dict(frames=len(totals), elapsed_ms=float(duration),
+                pairs_per_second=1000. * len(totals) / float(duration),
+                frontend_max_ms=float(totals.max()),
+                over_50_ms=int(late.sum()), longest_over_50_ms=longest)
+
+
+def window_update_summary(times, timeline, stages, states, timing):
+    """Count accepted updates on camera time and on the replay clock.
+
+    Include the interval ending at each fused frame. A restart or missing
+    measurement contributes neither a solve nor its preceding interval.
+    """
+    fused = [i for i, row in enumerate(states) if row["status"] == "fused"]
+    if not fused:
+        return {}
+    if any(states[i]["latest_only"] not in ("0", "1") for i in fused):
+        raise ValueError("Invalid VI update type")
+    sensor_s = sum(int(times[i+1]) - int(times[i]) for i in fused) * 1e-9
+    wall_s = sum(float(timeline[i+1]["published_ms"]) -
+                 float(timeline[i]["published_ms"]) for i in fused) * 1e-3
+    if sensor_s <= 0 or wall_s <= 0:
+        raise ValueError("Invalid VI measurement duration")
+
+    def stats(values):
+        a = np.asarray(values, dtype=float)
+        if not np.isfinite(a).all() or (a < 0).any():
+            raise ValueError("Invalid VI update timing")
+        return dict(mean=float(a.mean()), p50=float(np.median(a)),
+                    p95=float(np.percentile(a, 95)))
+
+    summary = {}
+    if "joint_retry" in states[0]:
+        retries = [row for row in states if row["joint_retry"] == "1"]
+        if any(row["latest_only"] != "0" for row in retries):
+            raise ValueError("Conditional solve reported as a joint retry")
+        summary["joint_retries"] = len(retries)
+        summary["accepted_retries"] = sum(row["status"] == "fused" for row in retries)
+    for flag, mode in (("0", "joint"), ("1", "latest")):
+        indices = [i for i in fused if states[i]["latest_only"] == flag]
+        count = len(indices)
+        item = dict(frames=count, sensor_hz=count / sensor_s, replay_hz=count / wall_s)
+        if count:
+            item["frontend_total_ms"] = stats([stages[i+1]["frontend_total_ms"] for i in indices])
+            item["solve_ms"] = stats([timing[i]["solve_ms"] for i in indices])
+            for key in ("ceres_ms", "linear_ms", "marginalization_ms"):
+                item[key] = stats([states[i][key] for i in indices])
+        summary[mode] = item
+    summary["outside_solve_ms"] = stats([
+        float(stages[i+1]["frontend_total_ms"]) - float(timing[i]["solve_ms"]) for i in fused])
+    return summary
+
+
+def handoff_summary(directory, times):
+    """Audit the per-frame VI handoff and the independent history receipts."""
+    timing = read_rows(directory / "vislam_timing.csv")
+    waits = read_rows(directory / "frontend_waits.csv")
+    timeline = read_rows(directory / "frontend_timeline.csv")
+    states = read_rows(directory / "vislam.csv")
+    n = len(times)
+    if not (len(waits) == len(timeline) == n and len(timing) == len(states) == n - 1):
+        raise ValueError("Incomplete VI transaction log")
+    for i, row in enumerate(timing, 1):
+        if (any(int(r["frame"]) != i for r in (row, waits[i], timeline[i]))
+                or int(row["request_id"]) != i + 1
+                or int(states[i-1]["timestamp_ns"]) != times[i]
+                or not float(timeline[i]["frame_start_ms"]) <= float(row["ack_ms"])
+                <= float(timeline[i]["published_ms"])
+                or not np.isclose(float(row["prepare_wait_ms"]) + float(row["install_wait_ms"]),
+                                  float(waits[i]["commit_ms"]), rtol=2e-5)):
+            raise ValueError(f"Inconsistent VI handoff at frame {i}")
+
+    def percentiles(values):
+        a = np.asarray(values, dtype=float)
+        if not np.isfinite(a).all() or (a < 0).any():
+            raise ValueError("Invalid VI timing")
+        return dict(zip(("p50", "p95", "p99"), np.percentile(a, [50, 95, 99]).tolist()))
+
+    summary = {"transactions": len(timing)}
+    if timing:
+        for key in ("prepare_wait_ms", "solve_ms", "install_wait_ms", "finish_ms"):
+            summary[key] = percentiles([r[key] for r in timing])
+        summary["commit_wait_ms"] = percentiles([r["commit_ms"] for r in waits[1:]])
+        stages = read_rows(directory / "frontend_stages.csv")
+        summary["replay"] = replay_summary(timeline, stages)
+        if "latest_only" in states[0]:
+            summary["updates"] = window_update_summary(times, timeline, stages, states, timing)
+        if "overlap_ms" in timing[0]:
+            overlap = [float(row["overlap_ms"]) for row in timing]
+            summary["overlap"] = dict(frames=sum(t > 0 for t in overlap),
+                                      total_ms=sum(overlap),
+                                      reused=sum(int(r["flow_reused"]) for r in timing))
+        # The last row repeats published_ms because no next frame exists.
+        summary["next_frame_ms"] = percentiles([
+            float(row["next_ready_ms"]) - float(row["before_frame_ms"])
+            for row in timeline[:-1]])
+        summary["frontend_total_ms"] = percentiles([r["frontend_total_ms"] for r in stages])
+        queued = [float(r["history_age_ms"]) for r in timing if float(r["history_age_ms"]) > 0]
+        if queued:
+            summary["history_age_at_install_ms"] = percentiles(queued)
+    events = directory / "local_ba_feedback.csv"
+    history = [r for r in read_rows(events) if r["event"] == "history_submit"] if events.exists() else []
+    submitted = [int(r["frame"]) for r in history if r["submitted"] == "1"]
+    feedback = read_rows(directory / "map_feedback_events.csv")
+    if (submitted != [int(r["source_reference_frame"]) for r in feedback]
+            or submitted != sorted(set(submitted))):
+        raise ValueError("Missing, unordered or duplicate history BA receipts")
+    for i, receipt in zip(submitted, feedback):
+        released = "K" + states[i-1]["released_keyframe"]
+        if (i < 2 or states[i-1]["status"] != "fused"
+                or int(receipt["source_reference_timestamp_ns"]) != times[i]
+                or released not in states[i-2]["frame_ids"].split()
+                or released in states[i-1]["frame_ids"].split()):
+            raise ValueError(f"Invalid history BA handoff at frame {i}")
+    summary["history"] = dict(submitted=len(submitted),
+                              busy=sum(int(r["busy"]) for r in history),
+                              skipped=sum(int(r["skipped"]) for r in history),
+                              receipts=dict(Counter(r["status"] for r in feedback)))
+    return summary
+
+
+def compare(dataset, directory, frontend, max_frames=None, online=False):
     name = "frontend_finished.csv" if frontend else "trajectory.csv"
+    if online:
+        name = "online_odometry.csv"
     path = directory / name
     metrics = evaluate_euroc.evaluate(dataset, path, max_frames=max_frames)
     pairs = np.intersect1d(sensor_times(dataset, "cam0"), sensor_times(dataset, "cam1"))[:max_frames]
@@ -167,7 +435,9 @@ def compare(dataset, directory, frontend, max_frames=None):
         "original_evaluator_passed": metrics["passed"],
     }
     if metrics["run_completed"] and (directory / "vislam.csv").is_file():
-        result["inertial"] = inertial_summary(dataset, directory, frontend)
+        result["inertial"] = inertial_summary(dataset, directory, frontend or online)
+        if (directory / "vislam_timing.csv").exists():
+            result["handoff"] = handoff_summary(directory, times)
     return result
 
 
@@ -175,10 +445,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("runs", type=Path, nargs="+")
-    parser.add_argument("--frontend", action="store_true",
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--online", action="store_true",
+                        help="Score first-published camera odometry (--record-online-odometry)")
+    source.add_argument("--frontend", action="store_true",
                         help="Score the snapshot before final loop processing")
     parser.add_argument("--max-frames", type=int,
                         help="Match an explicit --max-frames input prefix")
     args = parser.parse_args()
-    print(json.dumps([compare(args.dataset, d, args.frontend, args.max_frames) for d in args.runs],
+    print(json.dumps([compare(args.dataset, d, args.frontend, args.max_frames, args.online) for d in args.runs],
                      indent=2, allow_nan=False))

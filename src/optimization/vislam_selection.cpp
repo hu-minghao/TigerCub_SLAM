@@ -5,6 +5,48 @@
 #include "tiger_vslam/vislam_window.h"
 
 namespace keyframe::inertial {
+// Bound the leverage of correlated fixed poses. Prefer a stereo view for
+// depth, then maximize the minimum angular separation from the selected
+// bearings and the latest live bearing. Work in the metric gravity frame.
+void WindowGeometry::SelectBoundary(WindowTrack& track, const State& latest,
+                                    size_t room) {
+  auto& views = track.boundary;
+  if (views.empty()) return;
+  const auto bearing = [&](const State& s) -> Vector3 {
+    return (track.position - s.Position() -
+            s.Rotation() * body_from_camera.translation)
+        .normalized();
+  };
+  const auto live = bearing(latest);
+  std::vector<Vector3> rays;
+  for (const auto& view : views)
+    rays.push_back(bearing(fixed_states.at(view.first)));
+  const size_t limit = std::min(views.size(), room);
+  size_t count = 0;
+  while (count < limit) {
+    size_t best = count;
+    double score = -1;
+    for (size_t j = count; j < views.size(); ++j) {
+      double separation = (live - rays[j]).squaredNorm();
+      for (size_t k = 0; k < count; ++k)
+        separation = std::min(separation, (rays[j] - rays[k]).squaredNorm());
+      // Preserve one anchor even at rest, suppress near-duplicate views.
+      if (count && separation < .005 * .005) continue;
+      if (!count && views[j].second.right >= 0) separation += 5.;
+      if (separation > score) {
+        score = separation;
+        best = j;
+      }
+    }
+    if (score < 0) break;
+    std::swap(views[count], views[best]);
+    std::swap(rays[count], rays[best]);
+    ++count;
+  }
+  track.validation.assign(views.begin() + count, views.end());
+  views.resize(count);
+}
+
 std::optional<size_t> VislamWindow::SelectRemoval(
     const WindowGeometry& geometry) {
   std::vector<size_t> keys, ordinary;

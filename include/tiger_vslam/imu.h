@@ -14,9 +14,12 @@ class ImuData {
  public:
   explicit ImuData(const std::filesystem::path& dataset);
   std::vector<ImuSample> Between(int64_t begin, int64_t end) const;
+  const std::vector<ImuSample>& packets() const { return samples_; }
+  ImuSample At(int64_t timestamp) const { return Interpolate(timestamp); }
   // Scale the accelerometer white-noise density; gyro noise and bias walks
   // retain their datasheet calibration.
   void ScaleNoise(double factor);
+  void ScaleNoise(const StereoConfig& config);
   const ImuNoise& noise() const { return noise_; }
 
  private:
@@ -30,8 +33,9 @@ struct Preintegration {
   Vector3 velocity = Vector3::Zero(), position = Vector3::Zero();
   Eigen::Matrix<double, 9, 6> bias_jacobian =
       Eigen::Matrix<double, 9, 6>::Zero();
-  Eigen::Matrix<double, 9, 9> information =
-      Eigen::Matrix<double, 9, 9>::Identity();
+  // Lower triangular inverse Cholesky, ordered theta, v, p, bg, ba.
+  Eigen::Matrix<double, 15, 15> information =
+      Eigen::Matrix<double, 15, 15>::Identity();
   Eigen::Matrix<double, 6, 1> bias = Eigen::Matrix<double, 6, 1>::Zero();
 };
 Preintegration Preintegrate(const std::vector<ImuSample>& samples,

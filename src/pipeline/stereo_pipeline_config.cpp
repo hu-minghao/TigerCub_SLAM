@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "tiger_vslam/local_ba_neighborhood.h"
 #include "tiger_vslam/map_export.h"
@@ -41,13 +42,31 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
     const auto yaml = YAML::LoadFile(path.string());
     if (!yaml.IsMap())
       throw std::invalid_argument("Expected use_imu: true or false");
-    bool has_switch = false, has_method = false;
+    bool has_switch = false, has_method = false, has_history = false;
+    bool has_recent = false, has_rate = false;
+    std::unordered_set<std::string> calibration_keys;
     for (const auto& item : yaml) {
       const auto key = item.first.as<std::string>();
+      if (key == "gyro_noise_scale" || key == "accel_noise_scale" ||
+          key == "gyro_walk_scale" || key == "accel_walk_scale" ||
+          key == "online_calibration" || key == "estimate_time_offset" ||
+          key == "estimate_extrinsic_rotation" ||
+          key == "estimate_extrinsic_translation" || key == "time_offset" ||
+          key == "time_offset_prior_sigma" || key == "calibration_update_hz") {
+        if (!calibration_keys.insert(key).second)
+          throw std::invalid_argument("Duplicate calibration key " + key);
+        continue;
+      }
       if (key == "use_imu" && !has_switch)
         has_switch = true;
       else if (key == "preintegration" && !has_method)
         has_method = true;
+      else if (key == "historical_ba" && !has_history)
+        has_history = true;
+      else if (key == "recent_full_states" && !has_recent)
+        has_recent = true;
+      else if (key == "vislam_window_hz" && !has_rate)
+        has_rate = true;
       else
         throw std::invalid_argument("Unknown or duplicate backend key " + key);
     }
@@ -62,16 +81,80 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
     const auto method = has_method ? yaml["preintegration"].Scalar() : "tangent";
     if (method != "tangent" && method != "midpoint")
       throw std::invalid_argument("Expected preintegration: tangent or midpoint");
+    if (has_history) {
+      const auto value = yaml["historical_ba"].Scalar();
+      if (value != "true" && value != "false" && value != "1" && value != "0")
+        throw std::invalid_argument("Expected historical_ba: true or false");
+      requested.historical_ba = value == "true" || value == "1";
+    }
+    if (has_recent) {
+      const auto count = yaml["recent_full_states"].as<int>(-1);
+      if (count != 0 && count < 2)
+        throw std::invalid_argument("Expected recent_full_states: 0 or >= 2");
+      requested.recent_full_states = count;
+    }
+    if (has_rate) {
+      requested.vislam_window_hz = yaml["vislam_window_hz"].as<int>(-1);
+      if (requested.vislam_window_hz < 0)
+        throw std::invalid_argument(
+            "Expected vislam_window_hz: 0 or positive integer");
+    }
     if (enabled == "false" || enabled == "0") {
+      if (!calibration_keys.empty())
+        throw std::invalid_argument("Calibration settings require use_imu: true");
+      if (requested.vislam_window_hz)
+        throw std::invalid_argument("vislam_window_hz requires use_imu: true");
+      if (requested.recent_full_states)
+        throw std::invalid_argument(
+            "recent_full_states requires use_imu: true");
+      if (requested.historical_ba)
+        throw std::invalid_argument("historical_ba requires use_imu: true");
       if (requested.online_vislam || requested.inertial_adjustment ||
           requested.inertial_initialization || requested.inertial_stationary ||
-          requested.camera_imu_offset_s != 0 || !requested.estimate_time_offset ||
-          requested.estimate_imu_extrinsics)
+          requested.camera_imu_offset_s != 0 ||
+          !requested.estimate_time_offset || requested.estimate_imu_extrinsics)
         throw std::invalid_argument("use_imu: false conflicts with IMU options");
       return requested;
     }
+    const auto boolean = [&](const char* key, bool fallback) {
+      if (!yaml[key]) return fallback;
+      const auto value = yaml[key].Scalar();
+      if (value == "true" || value == "1") return true;
+      if (value == "false" || value == "0") return false;
+      throw std::invalid_argument(std::string("Expected boolean for ") + key);
+    };
+    requested.online_calibration =
+        boolean("online_calibration", requested.online_calibration);
+    const bool estimate_time = boolean("estimate_time_offset", true);
+    requested.estimate_time_offset &= estimate_time;
+    requested.estimate_extrinsic_rotation = boolean(
+        "estimate_extrinsic_rotation", requested.estimate_extrinsic_rotation);
+    requested.estimate_extrinsic_translation =
+        boolean("estimate_extrinsic_translation",
+                requested.estimate_extrinsic_translation);
+    const auto number = [&](const char* key, double fallback) {
+      if (!yaml[key]) return fallback;
+      const double v = yaml[key].as<double>(NAN);
+      if (!std::isfinite(v))
+        throw std::invalid_argument(std::string("Expected number for ") + key);
+      return v;
+    };
+    requested.gyro_noise_scale =
+        number("gyro_noise_scale", requested.gyro_noise_scale);
+    requested.imu_noise_scale =
+        number("accel_noise_scale", requested.imu_noise_scale);
+    requested.gyro_walk_scale =
+        number("gyro_walk_scale", requested.gyro_walk_scale);
+    requested.accel_walk_scale =
+        number("accel_walk_scale", requested.accel_walk_scale);
+    requested.camera_imu_offset_s =
+        number("time_offset", requested.camera_imu_offset_s);
+    requested.time_offset_prior_sigma =
+        number("time_offset_prior_sigma", requested.time_offset_prior_sigma);
+    requested.calibration_update_hz =
+        number("calibration_update_hz", requested.calibration_update_hz);
     const auto selected = method == "tangent" ? PreintegrationMethod::kTangent
-                                               : PreintegrationMethod::kMidpoint;
+                                              : PreintegrationMethod::kMidpoint;
     if (has_method && requested.online_vislam &&
         requested.online_vislam != selected)
       throw std::invalid_argument("Conflicting preintegration options");
@@ -95,10 +178,38 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
     throw std::invalid_argument("Invalid camera to IMU time offset");
   if (!config.online_vislam &&
       (config.camera_imu_offset_s != 0 || !config.estimate_time_offset ||
-       config.estimate_imu_extrinsics))
+       config.EstimateRotation() || config.EstimateTranslation() ||
+       config.online_calibration))
     throw std::invalid_argument("IMU calibration options require --vislam");
-  if (!std::isfinite(config.imu_noise_scale) || config.imu_noise_scale <= 0)
-    throw std::invalid_argument("Invalid IMU noise scale");
+  if (!std::isfinite(config.time_offset_prior_sigma) ||
+      config.time_offset_prior_sigma <= 0)
+    throw std::invalid_argument("time_offset_prior_sigma must be positive");
+  if (!std::isfinite(config.calibration_update_hz) ||
+      config.calibration_update_hz <= 0)
+    throw std::invalid_argument("calibration_update_hz must be positive");
+  if (config.online_calibration && !config.EstimateRotation() &&
+      !config.EstimateTranslation() && !config.estimate_time_offset)
+    throw std::invalid_argument("online_calibration requires a free parameter");
+  for (const double scale : {config.imu_noise_scale, config.gyro_noise_scale,
+                             config.gyro_walk_scale, config.accel_walk_scale})
+    if (!std::isfinite(scale) || scale <= 0)
+      throw std::invalid_argument("Invalid IMU noise scale");
+  if (!std::isfinite(config.vislam_solve_budget_ms) ||
+      config.vislam_solve_budget_ms < 0)
+    throw std::invalid_argument("Invalid VISLAM solve budget");
+  if (config.vislam_window_hz < 0 ||
+      (config.vislam_window_hz && !config.online_vislam))
+    throw std::invalid_argument(
+        "Invalid vislam_window_hz for selected backend");
+  if (config.recent_full_states &&
+      (!config.online_vislam || config.recent_full_states < 2))
+    throw std::invalid_argument(
+        "recent_full_states requires online VISLAM and at least two full states");
+  if (config.historical_ba &&
+      (!config.online_vislam || !config.bundle_adjustment ||
+       config.dense_local_adjustment || *config.ba_iterations <= 0))
+    throw std::invalid_argument(
+        "historical_ba requires online VISLAM and enabled sparse BA with positive iterations");
   if (config.online_vislam && config.ba_window < 2)
     throw std::invalid_argument("--vislam requires at least two keyframes");
   if (config.online_vislam && config.ba_window == 10) config.ba_window = 40;

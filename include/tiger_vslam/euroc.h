@@ -114,16 +114,32 @@ struct StereoConfig {
   bool local_map_tracking = false;
   bool inertial_adjustment = false;
   std::optional<PreintegrationMethod> online_vislam;
+  double vislam_solve_budget_ms = 0;
+  int vislam_window_hz = 0;  // Full joint updates per sensor second, 0 = every frame.
+  bool historical_ba = false;
+  int recent_full_states = 0;  // Zero disables partial VI marginalization.
   // t_imu = t_camera + camera_imu_offset_s.
   double camera_imu_offset_s = 0;
   bool estimate_time_offset = true;
-  bool estimate_imu_extrinsics = false;
+  bool estimate_imu_extrinsics = false;  // Legacy switch enables both.
+  bool estimate_extrinsic_rotation = false;
+  bool estimate_extrinsic_translation = false;
+  bool online_calibration = false;
+  double time_offset_prior_sigma = .003;  // seconds
+  double calibration_update_hz = 2.;
+  bool EstimateRotation() const {
+    return estimate_imu_extrinsics || estimate_extrinsic_rotation;
+  }
+  bool EstimateTranslation() const {
+    return estimate_imu_extrinsics || estimate_extrinsic_translation;
+  }
   bool constant_inertial_bias = false;
   int inertial_stride = 1;
   int inertial_rounds = 2;
   bool inertial_initialization = false;
   bool inertial_stationary = false;
-  double imu_noise_scale = 10.;
+  double imu_noise_scale = 10.;  // Accelerometer white-noise density.
+  double gyro_noise_scale = 1., gyro_walk_scale = 1., accel_walk_scale = 1.;
   bool support_diagnostics = false;
   bool landmark_quality = true;
   bool keyframe_lifecycle_evaluation = false;

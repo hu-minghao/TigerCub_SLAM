@@ -10,6 +10,45 @@ bool Valid(const ImuSample& s) {
 constexpr int64_t kMaxGapNs = 20000000;
 }  // namespace
 
+void OdometryFrame::Rebase(const CameraPose& new_from_old,
+                           int64_t timestamp_ns) {
+  // T_ON T_NB = T_OG T_GB, including rotations about a nonzero pivot.
+  odom_from_gravity_ = Compose(odom_from_gravity_, Inverse(new_from_old));
+  last_ns_ = timestamp_ns;
+}
+
+ImuOdometrySample OdometryFrame::Project(ImuOdometrySample sample) {
+  if (!last_ns_) return sample;
+  const double dt = (sample.timestamp_ns - *last_ns_) * 1e-9;
+  if (dt < 0) throw std::logic_error("Non-monotonic odometry projection");
+  last_ns_ = sample.timestamp_ns;
+  auto& transform = odom_from_gravity_;
+  const auto& pivot = sample.odom_from_body.translation;
+  const Vector3 position = transform.Transform(pivot);
+  // Relax only the coordinate correction. A moving pivot keeps position
+  // continuous, and actual IMU angular motion passes through immediately.
+  constexpr double kLevelTimeSeconds = 6.;
+  const Eigen::Quaterniond q(transform.rotation);
+  transform.rotation =
+      Eigen::Quaterniond::Identity()
+          .slerp(std::exp(-dt / kLevelTimeSeconds), q.normalized())
+          .toRotationMatrix();
+  // Rotating increments during releveling leaves an accumulated origin
+  // offset. Release it over distance, never over time at rest. Limit the
+  // resulting correction to one percent of each packet's travel.
+  constexpr double kRecoveryDistance = 3.;
+  const double speed = sample.velocity.norm();
+  const double distance = speed > .02 ? speed * dt : 0.;
+  const Vector3 offset = position - pivot;
+  const double gain = std::min(-std::expm1(-distance / kRecoveryDistance),
+                               .01 * distance / std::max(1e-12, offset.norm()));
+  transform.translation = position - gain * offset - transform.rotation * pivot;
+  sample.odom_from_body = Compose(transform, sample.odom_from_body);
+  sample.velocity = (transform.rotation * sample.velocity).eval();
+  sample.gravity_from_odom = Inverse(transform);
+  return sample;
+}
+
 void ImuOdometry::Advance(const ImuSample& packet) {
   const auto& a = *previous_;
   const double dt = (packet.timestamp - a.timestamp) * 1e-9;

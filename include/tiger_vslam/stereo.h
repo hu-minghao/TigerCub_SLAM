@@ -79,9 +79,13 @@ struct PipelineHooks {
   std::function<void(std::shared_ptr<const MapBundle>)> map_ready;
   // Synchronous early tracking result. Copy for use after the callback returns.
   std::function<void(const TrackingResult&)> tracking;
-  // One prediction per physical sample, delivered in order at image boundaries
-  // by the file adapter. The timestamp is on the IMU clock.
+  // Offline benchmarking is opt-in and only available without subscribers.
+  bool offline_imu = false;
+  // Independent packet-clock replay. Called on the
+  // odometry worker, never under the map lock. Do not block this callback.
   ImuOdometryCallback imu_odometry;
+  // Optional playback control. Negative pauses, zero runs unpaced.
+  std::function<double()> imu_playback_speed;
   std::function<void(const KeyframeEvent&)> keyframe;
   std::function<void(std::vector<LandmarkDisplaySample>)> landmark_display;
   std::function<void(FinalLoopStatus, const std::vector<StereoFrame>&,

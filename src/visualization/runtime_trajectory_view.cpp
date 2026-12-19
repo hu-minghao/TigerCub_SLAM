@@ -9,10 +9,12 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iterator>
 
 #include "tiger_vslam/camera_frustum.h"
+#include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/runtime_views.h"
 namespace keyframe {
 namespace {
@@ -117,7 +119,8 @@ void DrawLandmarkLegend(QPainter& painter, int width, int height) {
   }
 }
 }  // namespace
-TrajectoryView::TrajectoryView(QWidget* parent) : QWidget(parent) {
+TrajectoryView::TrajectoryView(QWidget* parent, bool imu)
+    : QWidget(parent), imu_visible_(imu) {
   setMinimumSize(300, 300);
   setObjectName("trajectoryView");
   auto* header = new QVBoxLayout(this);
@@ -153,6 +156,10 @@ TrajectoryView::TrajectoryView(QWidget* parent) : QWidget(parent) {
                 false, &TrajectoryView::SetFollow);
   add_layer("地图", "mapLayerControl", "显示稀疏地图点及当前观测标记。", map_,
             &TrajectoryView::SetMapVisible);
+  if (imu)
+    add_layer("IMU", "imuLayerControl",
+              "紫色虚线显示 IMU 原点的轨迹。红、绿、蓝分别表示机体 X、Y、Z 轴。",
+              true, &TrajectoryView::SetImuVisible);
   add_layer("参考", "referenceLayerControl", "显示对齐后的参考轨迹。", truth_,
             &TrajectoryView::SetTruthVisible);
   add_layer("回环", "loopEdgesControl", "显示已提交的回环边。",
@@ -180,6 +187,51 @@ TrajectoryView::TrajectoryView(QWidget* parent) : QWidget(parent) {
       "蓝色虚线环为当前单目观测，白色实线环为当前双目观测。\n"
       "网格位于地图 XY 平面（Z = 0），单目划分为地图单位，双目以米为单位。\n"
       "视锥前框的小方形标出相机图像的左上角，并随相机滚转。");
+}
+void TrajectoryView::SetImuVisible(bool visible) {
+  imu_visible_ = visible;
+  update();
+}
+void TrajectoryView::AppendImu(const std::vector<ImuOdometrySample>& samples,
+                               int generation, bool paused, bool finished) {
+  if (generation != imu_generation_) {
+    imu_points_.clear();
+    imu_arrivals_.clear();
+    imu_generation_ = generation;
+    update();
+  }
+  // Retain the last packet per visual anchor and the live propagation head.
+  for (const auto& sample : samples) {
+    if (sample.reference_frame < 0) continue;
+    if (!imu_points_.empty() && imu_points_.back().segment != sample.segment)
+      imu_arrivals_.clear();
+    imu_arrivals_.push_back(sample.published_steady_ns);
+    while (imu_arrivals_.back() - imu_arrivals_.front() > 1000000000)
+      imu_arrivals_.pop_front();
+    if (!imu_points_.empty() &&
+        imu_points_.back().reference == sample.reference_frame &&
+        imu_points_.back().segment == sample.segment)
+      imu_points_.pop_back();
+    imu_points_.push_back(
+        {sample.reference_frame, sample.reference_from_body, sample.segment});
+    if (imu_points_.size() > 12000) imu_points_.pop_front();
+  }
+  QString label = "IMU";
+  if (paused || finished) {
+    imu_arrivals_.clear();
+  } else if (imu_arrivals_.size() > 1) {
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+    const auto span = imu_arrivals_.back() - imu_arrivals_.front();
+    if (now - imu_arrivals_.back() > 250000000)
+      label += " 等待更新";
+    else if (span > 0)
+      label += QString(" %1 Hz").arg(1e9 * (imu_arrivals_.size() - 1) / span, 0,
+                                     'f', 1);
+  }
+  if (imu_visible_ && (!samples.empty() || label != imu_label_)) update();
+  imu_label_ = label;
 }
 void TrajectoryView::SetSnapshot(
     std::shared_ptr<const RuntimeSnapshot> snapshot) {
@@ -429,6 +481,49 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
                                                   snapshot_->loop_edges))
         p.drawLine(Project(edge.reference), Project(edge.current));
   }
+  const QColor imu_color("#e19bff");
+  std::optional<CameraPose> map_from_body;
+  if (imu_visible_ && imu_generation_ == snapshot_->generation) {
+    // Use the exact cam0 anchor in the currently displayed map revision.
+    // The render snapshot can omit older frames or lag the IMU producer.
+    auto anchor = snapshot_->trajectory.begin();
+    uint64_t segment = 0;
+    QPainterPath path;
+    for (const auto& point : imu_points_) {
+      while (anchor != snapshot_->trajectory.end() &&
+             anchor->frame < point.reference)
+        ++anchor;
+      if (anchor == snapshot_->trajectory.end()) break;
+      if (anchor->frame != point.reference) continue;
+      const bool start = !map_from_body || segment != point.segment;
+      map_from_body = Compose(Inverse(anchor->pose), point.reference_from_body);
+      const auto at = Project(map_from_body->translation);
+      if (start)
+        path.moveTo(at);
+      else
+        path.lineTo(at);
+      segment = point.segment;
+    }
+    if (map_from_body) {
+      p.setPen(QPen(imu_color, 2.2, Qt::DashLine));
+      p.drawPath(path);
+      const auto& body = *map_from_body;
+      const auto origin = Project(body.translation);
+      const QColor axes[] = {QColor("#ff6b68"), QColor("#77e493"),
+                             QColor("#69a9ff")};
+      for (int i = 0; i < 3; ++i) {
+        p.setPen(QPen(axes[i], 2));
+        p.drawLine(origin, Project(body.translation +
+                                   (23 / scale_) * body.rotation.col(i)));
+      }
+      p.setPen(QPen(imu_color, 2));
+      p.drawEllipse(origin, 4, 4);
+      const auto label = origin + QPointF(10, -11);
+      p.fillRect(QRectF(label + QPointF(-3, -14), QSizeF(35, 19)),
+                 QColor(15, 25, 36, 215));
+      p.drawText(label, "IMU");
+    }
+  }
   p.restore();
   p.setPen(QColor("#8fa6c0"));
   p.drawText(QRect(8, height() - (map_ ? 61 : 42), width() - 16, 16),
@@ -457,6 +552,7 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     legend.push_back({"回环", QColor("#f080d0")});
   if (associations_visible_ && !snapshot_->associations.keyframe_edges.empty())
     legend.push_back({"共视", QColor("#4da3ff")});
+  if (map_from_body) legend.push_back({imu_label_, imu_color, Qt::DashLine});
   int right = width() - 8;
   for (auto it = legend.rbegin(); it != legend.rend(); ++it) {
     const int label_width = p.fontMetrics().horizontalAdvance(it->label);

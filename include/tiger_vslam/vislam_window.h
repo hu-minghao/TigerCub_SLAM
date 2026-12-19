@@ -1,7 +1,10 @@
 #ifndef TIGER_VSLAM_VISLAM_WINDOW_H_
 #define TIGER_VSLAM_VISLAM_WINDOW_H_
 
+#include <algorithm>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <unordered_set>
 
 #include "tiger_vslam/inertial_batch.h"
@@ -13,6 +16,22 @@ struct LinearFactor {
   Eigen::Matrix<double, N, N> root = Eigen::Matrix<double, N, N>::Zero();
   Eigen::Matrix<double, N, 1> offset = Eigen::Matrix<double, N, 1>::Zero();
 };
+// One linearization per live interval. Samples may be re-sliced on refit.
+class ImuEdgeCache {
+ public:
+  const Preintegration& Get(const std::vector<ImuSample>& samples,
+                            const ImuNoise& noise, PreintegrationMethod method,
+                            const Bias& bias, bool* reused = nullptr);
+ private:
+  struct Entry {
+    std::vector<ImuSample> samples;
+    ImuNoise noise;
+    PreintegrationMethod method;
+    Preintegration delta;
+  };
+  std::shared_ptr<const Entry> entry_;
+};
+
 struct WindowFrame {
   State state;
   int id = -1;
@@ -21,38 +40,129 @@ struct WindowFrame {
   LinearFactor<6> visual;  // Only the initial gauge anchor in map-backed BA.
   // Empty between retained states when that edge has entered the prior.
   std::vector<ImuSample> from_previous;
-  std::unordered_set<uint64_t> absorbed;
+  ImuEdgeCache integration;
+  void RetireInterval() {
+    from_previous.clear();
+    integration = {};
+  }
+  std::unordered_set<uint64_t> absorbed, rejected;
 };
 uint64_t MeasurementKey(const Observation& obs);
+// One set of corrections relative to the same rig throughout a segment.
+// Blocks are left rotation (rad), lever arm in B (m), clock shift (s).
+using RigVector = Eigen::Matrix<double, 7, 1>;
+struct RigState {
+  CameraPose nominal;
+  int64_t nominal_ns = 0;
+  RigVector x = RigVector::Zero();
+  double clock_sigma = .003;
+  bool rotation = false, translation = false, clock = false;
+  CameraPose Pose() const;
+  int64_t OffsetNs() const {
+    return nominal_ns + std::llround(x[6] * 1e9);
+  }
+};
+using BiasMatrix = Eigen::Matrix<double, 6, 6>;
 struct WindowPrior {
+  // Marginal at the oldest full navigation state, without live factors.
+  std::optional<BiasMatrix> BiasCovariance() const;
+  std::optional<RigVector> rig;
   std::vector<int> ids;
   std::vector<State> reference;
   Eigen::MatrixXd root;
   Eigen::VectorXd offset;
+  // Oldest K retained keyframes have pose columns only. The remaining
+  // states, including all ordinary frames, have full navigation columns.
+  size_t pose_only = 0;
+  int Dimension(size_t i) const { return i < pose_only ? 6 : 15; }
+  int Column(size_t i) const {
+    return static_cast<int>(15 * i - 9 * (i < pose_only ? i : pose_only));
+  }
+};
+// Only pixels that never entered the prior may cross this boundary.
+struct FixedView {
+  int id = -1;
+  std::unordered_set<uint64_t> measurements;
 };
 struct WindowTrack {
   int point = -1;
   Vector3 position = Vector3::Zero();  // Gravity frame, metres
   bool fixed = false;
+  bool requires_boundary = false;
   std::vector<std::pair<size_t, Observation>> observations;
+  std::vector<std::pair<size_t, Observation>> boundary;
+  // Inliers from the original map snapshot held out of the objective.
+  std::vector<std::pair<size_t, Observation>> validation;
+  bool HasDepth() const {
+    const auto stereo = [](const auto& view) { return view.second.right >= 0; };
+    return std::any_of(observations.begin(), observations.end(), stereo) ||
+           std::any_of(boundary.begin(), boundary.end(), stereo);
+  }
 };
 struct WindowGeometry {
   const StereoFactorFactory* factory = nullptr;
   CameraPose body_from_camera;
   double scale = 1;
   std::vector<WindowTrack> tracks;
+  std::vector<State> fixed_states;  // Same indices as VislamWindow::boundary.
+  size_t rejected = 0, held_out = 0, blocked_points = 0;
+  void SelectBoundary(WindowTrack& track, const State& latest, size_t room);
   std::vector<State> solved;  // includes the departing frame for writeback
 };
+// Count fractional periods on the sensor clock. Taking a frame never
+// discards the remainder (20 Hz input and 15 Hz target give 3 of every 4).
+class WindowCadence {
+ public:
+  bool JointDue(int64_t timestamp_ns, int hz) {
+    constexpr int64_t second = 1000000000;
+    const auto previous = previous_;
+    previous_ = timestamp_ns;
+    if (!hz || !previous || timestamp_ns <= *previous ||
+        timestamp_ns - *previous >= second) {
+      // EuRoC timestamps rounded at epoch scale alternate by 128 ns.
+      // Allow 1 us of jitter so an equal-rate stream cannot lose every
+      // second update at a period boundary.
+      phase_ = std::min<int64_t>(1000LL * hz, second / 2);
+      return true;
+    }
+    phase_ += (timestamp_ns - *previous) * hz;
+    const bool due = phase_ >= second;
+    phase_ %= second;  // Never enqueue catch-up solves.
+    return due;
+  }
+
+ private:
+  std::optional<int64_t> previous_;
+  int64_t phase_ = 0;
+};
+
+enum class WindowUpdate { kJoint, kLatest };
 struct VislamWindow {
   static constexpr size_t kRecentOrdinary = 3;
   // Keep at most three ordinary frames in the most recent six images.
   // Consecutive keyframes must not leave stale ordinary states in the solve.
   static constexpr int kRecentSpan = 2 * kRecentOrdinary;
   size_t keyframe_capacity = 10;
+  size_t recent_full_states = 0;
+  size_t PoseOnlyCount() const { return prior ? prior->pose_only : 0; }
   std::deque<WindowFrame> frames;
+  size_t fixed_capacity = 0;
+  std::deque<FixedView> boundary;
+  std::optional<Vector3> accel_reference;
+  int weak_axes = 0;
+  struct SolveStats {
+    int reused = 0, integrated = 0, steps = 0;
+    bool latest_only = false;
+    double ceres_ms = 0, linear_ms = 0, marginalization_ms = 0;
+    bool warm = false, early_stop = false, polished = false, timed_out = false;
+  } stats;
   Bias bias_center = Bias::Zero();
+  std::optional<BiasMatrix> restart_covariance;
+  std::optional<Vector3> restart_velocity;
+  double restart_speed_sigma = 0;
   static Vector3 Gravity() { return {0, 0, 9.81}; }
   std::optional<WindowPrior> prior;
+  std::optional<RigState> rig;
   int dropped_id = -1;
   int expired_id = -1;
   int protected_id = -1;
@@ -68,7 +178,10 @@ struct VislamWindow {
   // bearings. Indices are into the current chronological deque.
   std::optional<size_t> SelectRemoval(const WindowGeometry& geometry);
   bool Solve(const ImuNoise& noise, PreintegrationMethod method,
-             WindowGeometry* geometry = nullptr, int iterations = 8);
+             WindowGeometry* geometry = nullptr, int iterations = 8,
+             double time_budget_ms = 0,
+             const std::function<void()>& checkpoint = {},
+             WindowUpdate update = WindowUpdate::kJoint);
 };
 
 Eigen::MatrixXd Eliminate(const Eigen::MatrixXd& augmented, int drop);

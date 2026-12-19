@@ -5,37 +5,126 @@
 #include "vislam_factors.h"
 
 namespace keyframe::inertial {
+std::optional<BiasMatrix> WindowPrior::BiasCovariance() const {
+  if (pose_only >= ids.size()) return std::nullopt;
+  const int first = Column(pose_only) + 9;
+  const int n = root.cols();
+  if (first + 6 > n || !root.allFinite()) return std::nullopt;
+  // Eliminate poses, velocities, other biases and shared calibration, even
+  // when the original prior has gauge null directions.
+  Eigen::MatrixXd system(root.rows(), n + 1);
+  system.leftCols(first) = root.leftCols(first);
+  system.middleCols(first, n - first - 6) = root.rightCols(n - first - 6);
+  system.middleCols(n - 6, 6) = root.middleCols(first, 6);
+  system.col(n).setZero();
+  const BiasMatrix r = Eliminate(system, n - 6).leftCols(6);
+  if (!r.allFinite() || r.diagonal().cwiseAbs().minCoeff() < 1e-8)
+    return std::nullopt;
+  const BiasMatrix inverse =
+      r.triangularView<Eigen::Upper>().solve(BiasMatrix::Identity());
+  return inverse * inverse.transpose();
+}
+
 bool Marginalize(ceres::Problem& problem, VislamWindow& window,
                  const std::vector<size_t>& drops,
-                 ceres::ResidualBlockId previous,
-                 const std::vector<TrackRows>& tracks) {
+                 const std::vector<ceres::ResidualBlockId>& previous,
+                 const std::vector<TrackRows>& tracks,
+                 const std::vector<MotionRows>& motion) {
   auto& frames = window.frames;
   ceres::Problem::EvaluateOptions options;
+  const size_t compact = window.PoseOnlyCount();
+  const auto dim = [compact](size_t i) { return i < compact ? 6 : 15; };
+  if (motion.size() != frames.size()) return false;
   std::vector<bool> departing(frames.size());
+  int eliminate = 0;
+  const auto append_state = [&](size_t i) {
+    auto* pose = frames[i].state.pose.data();
+    options.parameter_blocks.push_back(pose);
+    if (i >= compact) options.parameter_blocks.push_back(pose + 6);
+  };
   for (size_t drop : drops) {
     departing[drop] = true;
-    options.parameter_blocks.push_back(frames[drop].state.pose.data());
+    append_state(drop);
+    eliminate += dim(drop);
   }
-  const int eliminate = 15 * drops.size();
+  // Compute the cut AFTER full removals. Ordinary frames always keep their
+  // motion variables. Never recreate eliminated variables when the window
+  // shrinks; only a rebuild from raw measurements may do that.
+  const size_t kept = frames.size() - drops.size();
+  const auto recent = window.recent_full_states;
+  size_t cut = compact;
+  if (recent && kept > recent) {
+    size_t n = 0;
+    for (size_t i = 0; i < frames.size() && n < kept - recent; ++i) {
+      if (departing[i]) continue;
+      if (!frames[i].keyframe) break;
+      cut = std::max(cut, i + 1);
+      ++n;
+    }
+  }
+  if (drops.empty() && cut == compact) return true;
+
+  // Each pose precedes its optional motion block. Scatter columns into QR
+  // order: [departing states, retiring v/bg/ba, surviving poses and full
+  // states].
+  int motion_col = eliminate;
+  for (size_t i = compact; i < cut; ++i)
+    if (!departing[i]) eliminate += 9;
+  const int nav = window.prior ? window.prior->Column(frames.size())
+                               : static_cast<int>(15 * frames.size());
+  const int cols = nav + (window.rig ? 7 : 0);
+  std::vector<int> dest_col;
+  dest_col.reserve(cols);
+  for (int j = 0; j < motion_col; ++j) dest_col.push_back(j);
   WindowPrior next;
+  int keep_col = eliminate;
   for (size_t i = 0; i < frames.size(); ++i) {
     if (departing[i]) continue;
-    options.parameter_blocks.push_back(frames[i].state.pose.data());
+    append_state(i);
     next.ids.push_back(frames[i].id);
     next.reference.push_back(frames[i].state);
+    if (i < cut) ++next.pose_only;
+    for (int j = 0; j < dim(i); ++j)
+      dest_col.push_back(i < cut && j >= 6 ? motion_col++ : keep_col++);
   }
+  // Always retain all shared columns, even on a frozen or latest-only
+  // solve. The permanent rig regularizer never enters this QR.
+  if (window.rig) {
+    auto* x = window.rig->x.data();
+    for (auto* block : {x, x + 3, x + 6}) {
+      problem.SetParameterBlockVariable(block);
+      options.parameter_blocks.push_back(block);
+    }
+    next.rig = window.rig->x;
+    for (int j = 0; j < 7; ++j) dest_col.push_back(keep_col++);
+  }
+  if (keep_col != cols || motion_col != eliminate) return false;
   // For an interior removal both adjacent IMU factors go into the same
   // prior. Never also add a re-integrated edge across this interval.
   // Adjacent departures can share an IMU edge and the previous prior.
   auto& blocks = options.residual_blocks;
-  std::unordered_set<ceres::ResidualBlockId> seen{previous};
-  blocks.push_back(previous);
+  std::unordered_set<ceres::ResidualBlockId> seen(previous.begin(),
+                                                  previous.end());
+  blocks.insert(blocks.end(), previous.begin(), previous.end());
   for (size_t drop : drops) {
-    std::vector<ceres::ResidualBlockId> connected;
-    problem.GetResidualBlocksForParameterBlock(frames[drop].state.pose.data(),
-                                               &connected);
-    for (auto block : connected)
-      if (seen.insert(block).second) blocks.push_back(block);
+    const auto collect = [&](double* parameters) {
+      std::vector<ceres::ResidualBlockId> connected;
+      problem.GetResidualBlocksForParameterBlock(parameters, &connected);
+      for (auto block : connected)
+        if (seen.insert(block).second) blocks.push_back(block);
+    };
+    auto* pose = frames[drop].state.pose.data();
+    collect(pose);
+    if (drop >= compact) collect(pose + 6);
+  }
+
+  // Partial retirement touches motion factors only. Keep the gauge anchor
+  // and all active pixel factors nonlinear, including fixed-point pixels.
+  for (size_t i = compact; i < cut; ++i) {
+    if (departing[i]) continue;
+    for (auto block : {motion[i].stationary, motion[i].from_previous,
+                       motion[i + 1].from_previous})
+      if (block && seen.insert(block).second) blocks.push_back(block);
   }
 
   // Shared points are nuisance variables. Retire a track when its host
@@ -44,10 +133,26 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   // relinearized at the surviving keyframes.
   std::unordered_set<ceres::ResidualBlockId> variable_pixels;
   std::vector<const TrackRows*> retiring;
+  FixedView released;
   for (const auto& t : tracks) {
-    if (t.track->fixed) continue;
+    if (t.track->fixed || t.rows.empty()) continue;
     variable_pixels.insert(t.rows.begin(), t.rows.end());
     const auto& views = t.track->observations;
+    // A released keyframe can remain a fixed-pose observer. Keep its
+    // pixels nonlinear, outside QR, while the point still has a live view.
+    // At most one keyframe departs per solve (other drops are ordinary).
+    if (window.fixed_capacity &&
+        std::any_of(views.begin(), views.end(),
+                    [&](const auto& v) { return !departing[v.first]; })) {
+      bool retained = !t.track->boundary.empty();
+      for (const auto& [i, obs] : views) {
+        if (!departing[i] || !frames[i].keyframe) continue;
+        released.id = frames[i].id;
+        released.measurements.insert(MeasurementKey(obs));
+        retained = true;
+      }
+      if (retained) continue;
+    }
     if (!departing[views.front().first]) continue;
     // A track spanning the protected pair stays live even when an earlier
     // observation leaves. XYZ is world-parameterized, so no reanchoring
@@ -76,7 +181,6 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   ceres::CRSMatrix jac;
   std::vector<double> residual;
   double cost;
-  const int cols = 15 * frames.size();
   if (!problem.Evaluate(options, &cost, &residual, nullptr, &jac) ||
       jac.num_cols != cols + int(3 * retiring.size()))
     return false;
@@ -89,7 +193,7 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
       for (int j = jac.rows[source]; j < jac.rows[source + 1]; ++j) {
         const int column = jac.cols[j];
         if (column < cols)
-          system(dest + k, column) = jac.values[j];
+          system(dest + k, dest_col[column]) = jac.values[j];
         else if (point)
           (*point)(k, (column - cols) % 3) = jac.values[j];
       }
@@ -116,7 +220,7 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   system.conservativeResize(dest, Eigen::NoChange);
   for (size_t i = 0; i < next.reference.size(); ++i) {
     const Eigen::Map<const Vector3> a(next.reference[i].pose.data());
-    system.middleCols<3>(eliminate + 15 * i) *= RightInverse(a);
+    system.middleCols<3>(eliminate + next.Column(i)) *= RightInverse(a);
   }
   if (!system.allFinite()) return false;
   const auto compressed = Eliminate(system, eliminate);
@@ -124,9 +228,18 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   next.root = compressed.leftCols(cols - eliminate);
   next.offset = compressed.col(cols - eliminate);
   window.prior = std::move(next);
+  if (released.id >= 0) {
+    window.boundary.push_back(std::move(released));
+    while (window.boundary.size() > window.fixed_capacity)
+      window.boundary.pop_front();
+  }
+  for (size_t i = compact; i < cut; ++i) {
+    frames[i].RetireInterval();
+    frames[i + 1].RetireInterval();
+  }
   for (auto it = drops.rbegin(); it != drops.rend(); ++it) {
     frames.erase(frames.begin() + *it);
-    if (*it < frames.size()) frames[*it].from_previous.clear();
+    if (*it < frames.size()) frames[*it].RetireInterval();
   }
   return true;
 }

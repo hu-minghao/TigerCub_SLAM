@@ -14,7 +14,8 @@ struct InertialResidual {
   template <class T>
   bool operator()(const T* pi, const T* vi, const T* bi, const T* pj,
                   const T* vj, const T* bj, const T* gravity,
-                  T* residual) const {
+                  T* residual, const T* clock_delta = nullptr,
+                  const double* clock_jacobian = nullptr) const {
     T qi[4], qj[4], inverse[4], relative[4], delta[4], corrected[4];
     ceres::AngleAxisToQuaternion(pi, qi);
     ceres::AngleAxisToQuaternion(pj, qj);
@@ -23,8 +24,11 @@ struct InertialResidual {
     ceres::QuaternionProduct(inverse, qj, relative);
     Eigen::Matrix<T, 6, 1> bias;
     for (int k = 0; k < 6; ++k) bias[k] = bi[k] - T(integration.bias[k]);
-    const Eigen::Matrix<T, 9, 1> correction =
+    Eigen::Matrix<T, 9, 1> correction =
         integration.bias_jacobian.cast<T>() * bias;
+    if (clock_delta)
+      for (int k = 0; k < 9; ++k)
+        correction[k] += T(clock_jacobian[k]) * *clock_delta;
     ceres::AngleAxisToQuaternion(correction.data(), delta);
     const auto& r = integration.rotation;
     const T original[4] = {T(r.w()), T(r.x()), T(r.y()), T(r.z())};
@@ -33,7 +37,7 @@ struct InertialResidual {
                       -corrected[3]};
     T error[4];
     ceres::QuaternionProduct(conjugate, relative, error);
-    Eigen::Matrix<T, 9, 1> raw;
+    Eigen::Matrix<T, 15, 1> raw;
     ceres::QuaternionToAngleAxis(error, raw.data());
     T velocity[3], position[3], local_velocity[3], local_position[3];
     for (int k = 0; k < 3; ++k) {
@@ -49,9 +53,14 @@ struct InertialResidual {
       raw[k + 6] =
           local_position[k] - T(integration.position[k]) - correction[k + 6];
     }
-    const Eigen::Matrix<T, 9, 1> weighted =
-        integration.information.cast<T>() * raw;
-    for (int k = 0; k < 9; ++k) residual[k] = weighted[k];
+    for (int k = 0; k < 6; ++k) raw[k + 9] = bj[k] - bi[k];
+    // The last six rows condition the walk on the motion error. Keep
+    // Log(E) in these rows even when using the Fisher rotation marginal.
+    for (int i = 0; i < 15; ++i) {
+      residual[i] = T(0);
+      for (int j = 0; j <= i; ++j)
+        residual[i] += T(integration.information(i, j)) * raw[j];
+    }
     if (matrix_fisher) {
       // L is the leading block of the lower triangular whitening matrix.
       // A=L^T L, S=tr(A)/2 I-A. For E=(w,u), tr(S(I-E))=2 u^T A u.
@@ -62,10 +71,6 @@ struct InertialResidual {
         for (int j = 0; j <= i; ++j)
           residual[i] += T(2 * integration.information(i,j)) * error[j+1];
       }
-    }
-    for (int k = 0; k < 6; ++k) {
-      const double walk = k < 3 ? noise.gyro_walk : noise.acceleration_walk;
-      residual[k + 9] = (bj[k] - bi[k]) / T(walk * std::sqrt(integration.dt));
     }
     return true;
   }

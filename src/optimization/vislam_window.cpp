@@ -1,13 +1,69 @@
 #include "tiger_vslam/vislam_window.h"
 
 #include <ceres/ceres.h>
+#include <ceres/normal_prior.h>
+#include <Eigen/Cholesky>
 
 #include <Eigen/QR>
+#include <chrono>
 
 #include "tiger_vslam/inertial_residuals.h"
+#include "tiger_vslam/stereo_factor_factory.h"
+#include "tiger_vslam/vislam_observability.h"
 #include "vislam_factors.h"
 
 namespace keyframe::inertial {
+const Preintegration& ImuEdgeCache::Get(const std::vector<ImuSample>& samples,
+                                        const ImuNoise& noise,
+                                        PreintegrationMethod method,
+                                        const Bias& bias, bool* reused) {
+  const auto matches = [&](const Entry& e) {
+    if (method != e.method || e.noise.gyro != noise.gyro ||
+        e.noise.acceleration != noise.acceleration ||
+        e.noise.gyro_walk != noise.gyro_walk ||
+        e.noise.acceleration_walk != noise.acceleration_walk ||
+        samples.size() != e.samples.size())
+      return false;
+    // InertialResidual applies the stored bias Jacobian exactly once. Limit
+    // both the bias change and its cumulative effect on long intervals.
+    const Bias db = bias - e.delta.bias;
+    if (!db.allFinite() || db.head<3>().norm() > .001 ||
+        db.tail<3>().norm() > .02 || db.head<3>().norm() * e.delta.dt > .0002 ||
+        db.tail<3>().norm() * e.delta.dt > .005)
+      return false;
+    return std::equal(samples.begin(), samples.end(), e.samples.begin(),
+                      [](const ImuSample& a, const ImuSample& b) {
+                        return a.timestamp == b.timestamp &&
+                               a.interpolated == b.interpolated &&
+                               a.gyro == b.gyro &&
+                               a.acceleration == b.acceleration;
+                      });
+  };
+  const bool hit = entry_ && matches(*entry_);
+  if (reused) *reused = hit;
+  if (!hit) {
+    const auto integrate = method == PreintegrationMethod::kTangent
+                               ? TangentPreintegrate
+                               : Preintegrate;
+    entry_ = std::make_shared<Entry>(
+        Entry{samples, noise, method, integrate(samples, noise, bias)});
+  }
+  return entry_->delta;
+}
+
+Eigen::Matrix<double, 9, 1> ClockDerivative(const Preintegration& d,
+                                            const ImuSample& start,
+                                            const ImuSample& end) {
+  const Vector3 w = start.gyro - d.bias.head<3>();
+  const Vector3 a = start.acceleration - d.bias.tail<3>();
+  Eigen::Matrix<double, 9, 1> j;
+  j.head<3>() = end.gyro - d.bias.head<3>() - d.rotation.conjugate() * w;
+  j.segment<3>(3) = d.rotation * (end.acceleration - d.bias.tail<3>()) - a -
+                    w.cross(d.velocity);
+  j.tail<3>() = d.velocity - a * d.dt - w.cross(d.position);
+  return j;
+}
+
 Eigen::MatrixXd Eliminate(const Eigen::MatrixXd& augmented, int drop) {
   const int keep = augmented.cols() - drop - 1;
   if (drop < 0 || keep <= 0)
@@ -30,8 +86,54 @@ Eigen::MatrixXd Eliminate(const Eigen::MatrixXd& augmented, int drop) {
 }
 
 namespace {
-template <int N>
+struct MotionEdge {
+  InertialResidual factor;
+  template <class T>
+  bool operator()(const T* a, const T* va, const T* b, const T* vb, const T* g,
+                  T* residual) const {
+    return factor(a, va, va + 3, b, vb, vb + 3, g, residual);
+  }
+};
+
+// Shift both integration endpoints by the same clock increment. dt stays
+// fixed. Rotation uses the same right tangent as the gyro bias correction.
+struct ClockEdge {
+  InertialResidual factor;
+  double origin;
+  Eigen::Matrix<double, 9, 1> derivative;
+  template <class T>
+  bool operator()(const T* a, const T* va, const T* b, const T* vb, const T* g,
+                  const T* clock, T* residual) const {
+    const T shift = *clock - T(origin);
+    return factor(a, va, va + 3, b, vb, vb + 3, g, residual, &shift,
+                  derivative.data());
+  }
+};
+
+struct RigPrior {
+  double sigma;
+  template <class T>
+  bool operator()(const T* rotation, const T* translation, const T* shift,
+                  T* residual) const {
+    for (int i = 0; i < 3; ++i) {
+      residual[i] = rotation[i] / T(.01);
+      residual[i + 3] = translation[i] / T(.01);
+    }
+    residual[6] = *shift / T(sigma);
+    return true;
+  }
+};
+
+struct StoppedMotion {
+  template <class T>
+  bool operator()(const T* motion, T* residual) const {
+    for (int k = 0; k < 3; ++k) residual[k] = motion[k] / T(.02);
+    return true;
+  }
+};
+
 struct AnchoredCost {
+  static constexpr int N = 6;
   LinearFactor<N> factor;
   template <class T>
   bool operator()(const T* x, T* residual) const {
@@ -111,108 +213,442 @@ std::optional<CameraPose> VislamWindow::AlignGravity(
   return aligned;
 }
 
+namespace {
+struct WeakBiasCost final : ceres::SizedCostFunction<3, 9> {
+  Matrix3 root;
+  Vector3 center;
+  bool Evaluate(double const* const* x, double* residual,
+                double** jac) const override {
+    Eigen::Map<Vector3> error(residual);
+    error = root * (Eigen::Map<const Vector3>(x[0] + 6) - center);
+    if (jac && jac[0]) {
+      Eigen::Map<Eigen::Matrix<double, 3, 9, Eigen::RowMajor>> j(jac[0]);
+      j.setZero();
+      j.rightCols<3>() = root;
+    }
+    return true;
+  }
+};
+
+struct TrackCheck {
+  Vector3 original;
+  std::vector<ceres::ResidualBlockId> fixed_rows;
+};
+
+// Test each measurement in the same camera model and units as visual BA.
+// Remove the Ceres row as well as its bookkeeping before collecting QR rows.
+void RejectPixels(ceres::Problem& problem, VislamWindow& window,
+                  WindowGeometry& geometry, std::vector<TrackRows>& tracks,
+                  std::vector<TrackCheck>& checks) {
+  const auto camera = [&](const State& state, const CameraPose& extrinsic) {
+    auto pose = Inverse(Compose({state.Rotation(), state.Position()},
+                                extrinsic));
+    pose.translation /= geometry.scale;
+    return pose;
+  };
+  std::vector<CameraPose> live, fixed;
+  const auto bc = window.rig ? window.rig->Pose() : geometry.body_from_camera;
+  for (const auto& f : window.frames) live.push_back(camera(f.state, bc));
+  for (const auto& s : geometry.fixed_states)
+    fixed.push_back(camera(s, geometry.body_from_camera));
+  for (size_t k = 0; k < tracks.size(); ++k) {
+    auto& rows = tracks[k];
+    auto& t = *rows.track;
+    const auto filter = [&](auto& views, auto& blocks, bool historical) {
+      size_t keep = 0;
+      for (size_t j = 0; j < views.size(); ++j) {
+        const auto& [i, obs] = views[j];
+        if (!geometry.factory->Inlier((historical ? fixed : live).at(i), obs,
+                                      {t.position / geometry.scale}, 2.5)) {
+          if (historical)
+            window.boundary.at(i).measurements.erase(MeasurementKey(obs));
+          else
+            window.frames.at(i).rejected.insert(MeasurementKey(obs));
+          problem.RemoveResidualBlock(blocks[j]);
+          ++geometry.rejected;
+          continue;
+        }
+        if (j != keep) {
+          views[keep] = views[j];
+          blocks[keep] = blocks[j];
+        }
+        ++keep;
+      }
+      views.resize(keep);
+      blocks.resize(keep);
+    };
+    const auto before = geometry.rejected;
+    filter(t.observations, rows.rows, false);
+    if (t.fixed) continue;
+    filter(t.boundary, checks[k].fixed_rows, true);
+    // A point shared with the historical map must retain support after
+    // robust filtering. Validation pixels never enter Ceres or the prior.
+    const bool lost_anchor = t.requires_boundary && t.boundary.empty();
+    const bool inconsistent = std::any_of(
+        t.validation.begin(), t.validation.end(), [&](const auto& view) {
+          return !geometry.factory->Inlier(fixed.at(view.first), view.second,
+                                           {t.position / geometry.scale}, 2.5);
+        });
+    if (lost_anchor || inconsistent) ++geometry.blocked_points;
+    if (!lost_anchor && !inconsistent && before == geometry.rejected) continue;
+    if (lost_anchor || inconsistent || t.observations.empty() ||
+        t.observations.size() + t.boundary.size() < 2 || !t.HasDepth()) {
+      // Never publish a point supported only by a rejected stereo pair.
+      for (auto block : checks[k].fixed_rows)
+        problem.RemoveResidualBlock(block);
+      checks[k].fixed_rows.clear();
+      t.boundary.clear();
+      t.position = checks[k].original;
+      t.fixed = true;
+      problem.SetParameterBlockConstant(t.position.data());
+      // Freezing a singleton at its original XYZ would turn its own
+      // initialization error into a spurious constraint on the camera.
+      for (auto block : rows.rows) problem.RemoveResidualBlock(block);
+      rows.rows.clear();
+      t.observations.clear();
+    }
+  }
+}
+
+class IterationControl final : public ceres::IterationCallback {
+ public:
+  IterationControl(double budget_ms, std::function<void()> checkpoint,
+                   VislamWindow::SolveStats& stats)
+      : deadline_(
+            budget_ms > 0
+                ? std::optional<std::chrono::steady_clock::time_point>(
+                      std::chrono::steady_clock::now() +
+                      std::chrono::duration_cast<
+                          std::chrono::steady_clock::duration>(
+                          std::chrono::duration<double, std::milli>(budget_ms)))
+                : std::nullopt),
+        checkpoint_(std::move(checkpoint)),
+        stats_(stats) {}
+  ceres::CallbackReturnType operator()(
+      const ceres::IterationSummary& step) override {
+    if (checkpoint_) checkpoint_();
+    if (!step.iteration) accepted_ = 0;
+    if (step.iteration && step.step_is_successful) ++accepted_;
+    if (deadline_ && std::chrono::steady_clock::now() >= *deadline_) {
+      stats_.timed_out = true;
+      // SOLVER_ABORT leaves the input untouched. Never report an untouched
+      // prediction as a successful optimization.
+      return accepted_ ? ceres::SOLVER_TERMINATE_SUCCESSFULLY
+                       : ceres::SOLVER_ABORT;
+    }
+    if (stats_.warm && !stats_.polished && accepted_ >= 2 &&
+        accepted_ == step.iteration && step.step_norm < .005 &&
+        step.cost_change >= 0 && step.cost_change <= 1e-5 * step.cost) {
+      stats_.early_stop = true;
+      return ceres::SOLVER_TERMINATE_SUCCESSFULLY;
+    }
+    return ceres::SOLVER_CONTINUE;
+  }
+
+ private:
+  std::optional<std::chrono::steady_clock::time_point> deadline_;
+  std::function<void()> checkpoint_;
+  VislamWindow::SolveStats& stats_;
+  int accepted_ = 0;
+};
+}  // namespace
+
 bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
-                         WindowGeometry* geometry, int iterations) {
-  if (frames.size() < 2 || keyframe_capacity < 2 ||
+                         WindowGeometry* geometry, int iterations,
+                         double time_budget_ms,
+                         const std::function<void()>& checkpoint,
+                         WindowUpdate update) {
+  if (frames.size() < 2 || keyframe_capacity < 2 || recent_full_states == 1 ||
       frames.size() > keyframe_capacity + kRecentOrdinary + 1 || iterations < 1)
     return false;
+  const bool clean_start = !stats.polished && !stats.timed_out;
+  stats = {};
   dropped_id = expired_id = -1;
   ceres::Problem problem;
   auto order = std::make_shared<ceres::ParameterBlockOrdering>();
-  for (auto& f : frames) {
-    problem.AddParameterBlock(f.state.pose.data(), 15);
-    order->AddElementToGroup(f.state.pose.data(), 1);
+  const size_t compact = PoseOnlyCount();
+  if (prior) {
+    const auto n = prior->ids.size();
+    if (prior->rig.has_value() != rig.has_value()) return false;
+    const int cols = prior->Column(n) + (rig ? 7 : 0);
+    if (!n || compact >= n || n >= frames.size() ||
+        n != prior->reference.size() || prior->root.cols() != cols ||
+        prior->root.rows() != cols || prior->offset.size() != cols)
+      return false;
   }
-  ceres::ResidualBlockId previous_prior;
+  const auto dimension = [&](size_t i) { return i < compact ? 6 : 15; };
+  for (size_t i = 0; i < frames.size(); ++i) {
+    auto& f = frames[i];
+    if (i < compact && !f.keyframe) return false;
+    // Keep the state contiguous for propagation and QR. In Ceres only
+    // motion factors and the prior need the nine velocity and bias columns.
+    double* pose = f.state.pose.data();
+    problem.AddParameterBlock(pose, 6);
+    order->AddElementToGroup(pose, 1);
+    if (i >= compact) {
+      problem.AddParameterBlock(pose + 6, 9);
+      order->AddElementToGroup(pose + 6, 1);
+    }
+  }
+  double* x = rig ? rig->x.data() : nullptr;
+  if (rig) {
+    problem.AddResidualBlock(
+        new ceres::AutoDiffCostFunction<RigPrior, 7, 3, 3, 1>(
+            new RigPrior{rig->clock_sigma}),
+        nullptr, x, x + 3, x + 6);
+    const auto configure = [&](double* block, bool active, int n, double step,
+                               double limit) {
+      order->AddElementToGroup(block, 1);
+      if (!active || update == WindowUpdate::kLatest) {
+        problem.SetParameterBlockConstant(block);
+        return;
+      }
+      for (int k = 0; k < n; ++k) {
+        problem.SetParameterLowerBound(block, k,
+                                       std::max(-limit, block[k] - step));
+        problem.SetParameterUpperBound(block, k,
+                                       std::min(limit, block[k] + step));
+      }
+    };
+    configure(x, rig->rotation, 3, .0005, .015);
+    configure(x + 3, rig->translation, 3, .0005, .015);
+    configure(x + 6, rig->clock, 1, .0002, .01);
+  }
+  std::vector<ceres::ResidualBlockId> previous_prior;
   double* first = frames.front().state.pose.data();
   if (prior) {
-    if (prior->ids.size() >= frames.size()) return false;
     std::vector<double*> params;
     for (size_t i = 0; i < prior->ids.size(); ++i) {
       if (prior->ids[i] != frames[i].id) return false;
       params.push_back(frames[i].state.pose.data());
     }
-    previous_prior =
-        problem.AddResidualBlock(PriorCost(*prior), nullptr, params);
+    previous_prior = AddPriorCosts(problem, *prior, params, x);
   } else {
-    LinearFactor<15> start;
-    start.reference = frames.front().state;
-    start.reference.BiasValues() = bias_center;
-    start.root.diagonal().tail<6>() << 50, 50, 50, 2, 2, 2;
-    previous_prior = problem.AddResidualBlock(
-        new ceres::AutoDiffCostFunction<AnchoredCost<15>, 15, 15>(
-            new AnchoredCost<15>{start}),
-        nullptr, first);
+    // A restart anchor enters QR exactly once, like the original bias prior.
+    Eigen::VectorXd center = Eigen::VectorXd::Zero(9);
+    center.tail<6>() = bias_center;
+    Eigen::MatrixXd root = Eigen::MatrixXd::Zero(restart_velocity ? 9 : 6, 9);
+    if (restart_covariance) {
+      Eigen::LLT<BiasMatrix> llt(*restart_covariance);
+      if (llt.info() != Eigen::Success) return false;
+      root.topRightCorner<6, 6>() = llt.matrixL().solve(BiasMatrix::Identity());
+    } else {
+      root.topRightCorner<6, 6>().diagonal() << 50., 50., 50., 2., 2., 2.;
+    }
+    if (restart_velocity) {
+      if (!(restart_speed_sigma > 0)) return false;
+      center.head<3>() = *restart_velocity;
+      root.bottomLeftCorner<3, 3>().diagonal().setConstant(1 /
+                                                           restart_speed_sigma);
+    }
+    previous_prior.push_back(problem.AddResidualBlock(
+        new ceres::NormalPrior(root, center), nullptr, first + 6));
   }
   Vector3 gravity = Gravity();
   problem.AddParameterBlock(gravity.data(), 3);
   problem.SetParameterBlockConstant(gravity.data());
   order->AddElementToGroup(gravity.data(), 1);
+  std::vector<MotionRows> motion(frames.size());
   for (size_t i = 0; i < frames.size(); ++i) {
     auto& f = frames[i];
-    if (!f.visual.root.isZero())
+    if (!f.visual.root.isZero()) {
       problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<AnchoredCost<6>, 6, 15>(
-              new AnchoredCost<6>{f.visual}),
+          new ceres::AutoDiffCostFunction<AnchoredCost, 6, 6>(
+              new AnchoredCost{f.visual}),
           nullptr, f.state.pose.data());
+    }
+    // ZUPT and both incident IMU edges were absorbed when this keyframe
+    // lost its motion variables. The pose anchor and pixels remain live.
+    if (i < compact) {
+      if (!f.from_previous.empty()) return false;
+      continue;
+    }
     if (f.stationary)
-      problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<StationaryVelocity, 3, 15>(
-              new StationaryVelocity),
-          new ceres::HuberLoss(2.), f.state.pose.data());
+      motion[i].stationary = problem.AddResidualBlock(
+          new ceres::AutoDiffCostFunction<StoppedMotion, 3, 9>(
+              new StoppedMotion),
+          new ceres::HuberLoss(2.), f.state.pose.data() + 6);
     if (!i || (f.from_previous.empty() && prior && i < prior->ids.size()))
       continue;
+    if (i == compact || f.from_previous.empty()) return false;
     auto& previous = frames[i - 1].state;
-    const auto integrate = method == PreintegrationMethod::kTangent
-                               ? TangentPreintegrate
-                               : Preintegrate;
-    // Reintegrate live edges at their own optimized gyro and accel biases.
-    const auto delta = integrate(f.from_previous, noise, previous.BiasValues());
-    problem.AddResidualBlock(
-        new ceres::AutoDiffCostFunction<NavigationResidual, 15, 15, 15, 3>(
-            new NavigationResidual{{delta, noise, true}}),
-        nullptr, previous.pose.data(), f.state.pose.data(), gravity.data());
+    bool reused;
+    const auto& delta = f.integration.Get(f.from_previous, noise, method,
+                                          previous.BiasValues(), &reused);
+    if (reused)
+      ++stats.reused;
+    else
+      ++stats.integrated;
+    if (clean_start && prior && geometry && i + 1 == frames.size() &&
+        delta.dt <= .1 && (delta.bias - previous.BiasValues()).isZero()) {
+      const auto predicted = Propagate(previous, delta, Gravity());
+      stats.warm = (predicted.Position() - f.state.Position()).norm() < .025 &&
+                   Eigen::AngleAxisd(predicted.Rotation().transpose() *
+                                     f.state.Rotation())
+                           .angle() < .01;
+    }
+    if (rig) {
+      const auto& packets = f.from_previous;
+      motion[i].from_previous = problem.AddResidualBlock(
+          new ceres::AutoDiffCostFunction<ClockEdge, 15, 6, 9, 6, 9, 3, 1>(
+              new ClockEdge{
+                  {delta, noise, true},
+                  x[6],
+                  ClockDerivative(delta, packets.front(), packets.back())}),
+          nullptr, previous.pose.data(), previous.pose.data() + 6,
+          f.state.pose.data(), f.state.pose.data() + 6, gravity.data(), x + 6);
+      continue;
+    }
+    motion[i].from_previous = problem.AddResidualBlock(
+        new ceres::AutoDiffCostFunction<MotionEdge, 15, 6, 9, 6, 9, 3>(
+            new MotionEdge{{delta, noise, true}}),
+        nullptr, previous.pose.data(), previous.pose.data() + 6,
+        f.state.pose.data(), f.state.pose.data() + 6, gravity.data());
+  }
+  weak_axes = 0;
+  if (accel_reference) {
+    std::vector<State> recent;
+    for (size_t i = compact; i < frames.size(); ++i)
+      recent.push_back(frames[i].state);
+    const auto weak = WeakTiltProjector(recent);
+    weak_axes = std::lround(weak.trace());
+    if (weak_axes) {
+      // Only the newest state sees this temporary regularizer. It is never
+      // retired or folded into the motion prior, so information cannot stack.
+      auto* cost = new WeakBiasCost;
+      Eigen::Matrix<double, 3, 2> tangent;
+      const Matrix3 r = recent.back().Rotation();
+      tangent.col(0) = -r.row(1).transpose();
+      tangent.col(1) = r.row(0).transpose();
+      cost->root = tangent * weak * tangent.transpose() / .025;
+      cost->center = *accel_reference;
+      problem.AddResidualBlock(cost, nullptr,
+                               frames.back().state.pose.data() + 6);
+    }
   }
   std::vector<TrackRows> tracks;
+  std::vector<TrackCheck> checks;
   bool has_points = false;
   if (geometry) {
+    if (geometry->fixed_states.size() != boundary.size()) return false;
+    geometry->rejected = geometry->held_out = geometry->blocked_points = 0;
+    for (auto& s : geometry->fixed_states) {
+      problem.AddParameterBlock(s.pose.data(), 6);
+      problem.SetParameterBlockConstant(s.pose.data());
+      order->AddElementToGroup(s.pose.data(), 1);
+    }
     for (auto& t : geometry->tracks) {
       if (t.observations.empty()) continue;
       auto& track = tracks.emplace_back(TrackRows{&t, {}});
+      auto& check = checks.emplace_back(TrackCheck{t.position, {}});
       problem.AddParameterBlock(t.position.data(), 3);
       order->AddElementToGroup(t.position.data(), 0);
       if (t.fixed)
         problem.SetParameterBlockConstant(t.position.data());
       else
         has_points = true;
+      if (!t.fixed) {
+        geometry->held_out += t.validation.size();
+        for (const auto& [i, obs] : t.boundary) {
+          if (!boundary.at(i).measurements.count(MeasurementKey(obs)))
+            return false;
+          check.fixed_rows.push_back(problem.AddResidualBlock(
+              PixelCost(*geometry, obs), new ceres::HuberLoss(2.5),
+              geometry->fixed_states.at(i).pose.data(), t.position.data()));
+        }
+      }
       for (const auto& [i, obs] : t.observations) {
-        track.rows.push_back(problem.AddResidualBlock(
-            PixelCost(*geometry, obs), new ceres::HuberLoss(2.5),
-            frames.at(i).state.pose.data(), t.position.data()));
+        auto* pose = frames.at(i).state.pose.data();
+        auto* cost = PixelCost(*geometry, obs, rig ? &*rig : nullptr);
+        auto* loss = new ceres::HuberLoss(2.5);
+        track.rows.push_back(rig ? problem.AddResidualBlock(cost, loss, pose,
+                                                            t.position.data(),
+                                                            x, x + 3)
+                                 : problem.AddResidualBlock(cost, loss, pose,
+                                                            t.position.data()));
       }
     }
   }
   ceres::Solver::Options options;
-  options.linear_solver_type =
-      has_points ? ceres::SPARSE_SCHUR : ceres::SPARSE_NORMAL_CHOLESKY;
-  if (has_points) options.linear_solver_ordering = order;
-  options.max_num_iterations = iterations;
-  options.initial_trust_region_radius = 1e8;
-  ceres::Solver::Summary summary;
-  ceres::Solve(options, &problem, &summary);
-  if (!summary.IsSolutionUsable()) return false;
-  for (auto& frame : frames) {
-    auto& s = frame.state;
-    if (!Eigen::Map<const Eigen::VectorXd>(s.pose.data(), 15).allFinite() ||
-        s.BiasValues().head<3>().norm() > .3 ||
-        s.BiasValues().tail<3>().norm() > 3)
-      return false;
-    s.SetPose(s.Rotation(), s.Position());
+  options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
+  stats.latest_only = update == WindowUpdate::kLatest;
+  // A conditional solve changes just the newest navigation state. Keep the
+  // original factor graph so QR still sees all cross-correlations afterwards.
+  const auto set_history_constant = [&](bool freeze) {
+    const auto set = [&](double* data) {
+      if (freeze)
+        problem.SetParameterBlockConstant(data);
+      else
+        problem.SetParameterBlockVariable(data);
+    };
+    for (size_t i = 0; i + 1 < frames.size(); ++i) {
+      auto* pose = frames[i].state.pose.data();
+      set(pose);
+      if (i >= compact) set(pose + 6);
+    }
+    for (auto& rows : tracks)
+      if (!rows.track->fixed) set(rows.track->position.data());
+  };
+  if (stats.latest_only) {
+    set_history_constant(true);
+    options.linear_solver_type = ceres::DENSE_QR;
+  } else if (has_points) {
+    // The mixed window has a small, densely coupled reduced system. Bound
+    // dense storage by the navigation dimension, excluding fixed cameras.
+    const size_t nav = compact * 6 + (frames.size() - compact) * 15;
+    options.linear_solver_type =
+        nav <= 162 ? ceres::DENSE_SCHUR : ceres::SPARSE_SCHUR;
+    options.linear_solver_ordering = order;
   }
+  const bool split = !tracks.empty() && iterations >= 3;
+  options.max_num_iterations = iterations - int(split);
+  options.initial_trust_region_radius = 1e8;
+  stats.warm = stats.warm && split && tracks.size() >= 30;
+  IterationControl control(time_budget_ms, checkpoint, stats);
+  options.callbacks.push_back(&control);
+  const auto solve = [&] {
+    ceres::Solver::Summary summary;
+    ceres::Solve(options, &problem, &summary);
+    stats.ceres_ms += 1e3 * summary.total_time_in_seconds;
+    stats.linear_ms += 1e3 * summary.linear_solver_time_in_seconds;
+    stats.steps += std::max(0, summary.num_successful_steps - 1);
+    return summary;
+  };
+  const auto summary = solve();
+  if (!summary.IsSolutionUsable()) return false;
+  if (!tracks.empty()) {
+    RejectPixels(problem, *this, *geometry, tracks, checks);
+    const bool changed = geometry->rejected || geometry->blocked_points;
+    if (split && !stats.timed_out &&
+        (changed || (!stats.early_stop &&
+                     summary.termination_type != ceres::CONVERGENCE))) {
+      // Give the remaining steps to the clean problem after outlier removal.
+      stats.polished = true;
+      options.max_num_iterations =
+          stats.early_stop ? std::max(1, iterations - stats.steps) : 1;
+      if (!solve().IsSolutionUsable()) return false;
+      RejectPixels(problem, *this, *geometry, tracks, checks);
+    }
+  }
+  // RejectPixels may have permanently frozen unsupported tracks.
+  if (stats.latest_only) set_history_constant(false);
+  for (size_t i = 0; i < frames.size(); ++i) {
+    auto& s = frames[i].state;
+    if (!Eigen::Map<const Eigen::VectorXd>(s.pose.data(), dimension(i))
+             .allFinite() ||
+        (i >= compact && (s.BiasValues().head<3>().norm() > .3 ||
+                          s.BiasValues().tail<3>().norm() > 3)))
+      return false;
+    if (!stats.latest_only || i + 1 == frames.size())
+      s.SetPose(s.Rotation(), s.Position());
+  }
+  if (rig && !rig->x.allFinite()) return false;
   if (geometry) {
+    if (rig) geometry->body_from_camera = rig->Pose();
     geometry->solved.clear();
     for (auto& f : frames) geometry->solved.push_back(f.state);
   }
+  const auto start = std::chrono::steady_clock::now();
   const auto drop = geometry ? SelectRemoval(*geometry) : SelectRemoval({});
   std::vector<size_t> drops;
   for (size_t i = 0; i < frames.size(); ++i) {
@@ -225,9 +661,13 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
       drops.push_back(i);
     }
   }
-  if (!drops.empty() &&
-      !Marginalize(problem, *this, drops, previous_prior, tracks))
+  if ((!drops.empty() ||
+       (recent_full_states && frames.size() > compact + recent_full_states)) &&
+      !Marginalize(problem, *this, drops, previous_prior, tracks, motion))
     return false;
+  stats.marginalization_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
   return true;
 }
 }  // namespace keyframe::inertial

@@ -248,6 +248,9 @@ void RuntimeWindow::Refresh() {
           .arg(Value(usage.peak_mib, usage.memory_valid, "MiB", 1)));
   const auto state = controller_.State();
   const auto snapshot = controller_.Latest();
+  if (controller_.vislam())
+    trajectory_->AppendImu(controller_.TakeImu(), state.generation,
+                           state.paused, state.finished);
   run_->setEnabled(!state.finished && state.paused);
   pause_->setEnabled(!state.finished && !state.paused);
   step_->setEnabled(!state.finished && state.paused);

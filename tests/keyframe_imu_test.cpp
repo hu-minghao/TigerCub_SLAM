@@ -1,6 +1,7 @@
 #include <Eigen/LU>
 #include <array>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 
 #include "tiger_vslam/imu_stationary.h"
@@ -111,6 +112,88 @@ void PreintegrationAndResidual() {
   }
   Check(rejected, "IMU gaps cannot be silently integrated");
 }
+// With zero specific force the continuous scalar velocity/bias covariance
+// has a closed form. Recover it through the actual 15 residuals, including
+// the sign of the conditional whitening rows.
+void WalkCovariance() {
+  const ImuNoise noise{.002, .01, .001, .03};
+  for (auto integrate : {Preintegrate, keyframe::TangentPreintegrate}) {
+    for (int n : {10, 200, 300}) {
+      std::vector<ImuSample> packets(1);
+      for (int k = 0; k < n; ++k)
+        packets.push_back(
+            {packets.back().timestamp + (k % 2 ? 3000000 : 7000000)});
+      const auto d = integrate(packets, noise, inertial::Bias::Zero());
+      const double t = n * .005;
+      const double q = .03 * .03;
+      for (bool fisher : {false, true}) {
+        const InertialResidual factor{d, noise, fisher};
+        Eigen::MatrixXd root(15, 15);
+        for (int j = 0; j < 15; ++j) {
+          double zero[6]{}, x[15]{};
+          x[j] = 1e-6;
+          double pose[6]{x[0], x[1], x[2], x[6], x[7], x[8]};
+          factor(zero, zero, zero, pose, x + 3, x + 9, zero,
+                 root.col(j).data());
+        }
+        const Eigen::MatrixXd inv = (root / 1e-6).inverse();
+        const Eigen::MatrixXd p = inv * inv.transpose();
+        Check(std::abs(p(3, 12) + q * t * t / 2) < 1e-11 &&
+                  std::abs(p(0, 9) + 1e-6 * t * t / 2) < 1e-12,
+              "Missing or reversed motion / bias walk correlation");
+        Check(std::abs(p(12, 12) - q * t) < 1e-12 &&
+                  std::abs(p(3, 3) - (.0001 * t + q * t * t * t / 3)) < 1e-11,
+              "Wrong variable-step bias diffusion or double whitening");
+      }
+    }
+  }
+}
+// Sample interval mean white noise and Brownian increments independently.
+// The reference integrator composes quaternions and never propagates a
+// covariance. Check all cross terms after whitening in the tangent chart.
+void RotatingWalkMonteCarlo() {
+  const ImuNoise noise{.001, .01, .002, .02};
+  constexpr int count = 2500;
+  std::mt19937 generator(628);
+  std::normal_distribution<double> gaussian;
+  const auto draw = [&]() -> Vector3 {
+    return {gaussian(generator), gaussian(generator), gaussian(generator)};
+  };
+  const Vector3 gyro(.65, -.4, .25), acc(1., .5, -9.);
+  std::vector<ImuSample> packets;
+  for (int i = 0; i <= 200; ++i) packets.push_back({i * 5000000LL, gyro, acc});
+  const auto baseline = keyframe::TangentPreintegrate(packets, noise);
+  Eigen::MatrixXd samples(15, count);
+  constexpr double dt = .005;
+  const double h = std::sqrt(dt);
+  for (int trial = 0; trial < count; ++trial) {
+    Vector3 bg = Vector3::Zero(), ba = bg, v = bg, p = bg;
+    Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+    for (int step = 0; step < 200; ++step) {
+      const Vector3 dg = noise.gyro_walk * h * draw();
+      const Vector3 da = noise.acceleration_walk * h * draw();
+      const Vector3 angle =
+          dt * (gyro + bg + .5 * dg) + noise.gyro * h * draw();
+      const Eigen::Quaterniond half(
+          Eigen::AngleAxisd(angle.norm() / 2, angle.normalized()));
+      const Vector3 dv = (q * half) * (dt * (acc + ba + .5 * da) +
+                                       noise.acceleration * h * draw());
+      p += dt * (v + .5 * dv);
+      v += dv;
+      q = q * half * half;
+      bg += dg;
+      ba += da;
+    }
+    const Eigen::AngleAxisd error(q.conjugate() * baseline.rotation);
+    samples.col(trial) << error.axis() * error.angle(), baseline.velocity - v,
+        baseline.position - p, bg, ba;
+  }
+  samples = (baseline.information * samples).eval();
+  const Eigen::MatrixXd error =
+      samples * samples.transpose() / count - Eigen::MatrixXd::Identity(15, 15);
+  Check(error.cwiseAbs().maxCoeff() < .13 && error.norm() < .55,
+        "Rotating IMU Monte Carlo errors are not jointly whitened");
+}
 void BodyCameraProjection() {
   const Camera camera{430, 440, 320, 240, .11};
   const Vector3 angle(.1, -.2, .3), position(1, -3, .5),
@@ -186,7 +269,7 @@ void PropagationUsesRawMotion() {
 }
 void NonCommutingCovariance(bool tangent) {
   const auto integrate = tangent ? keyframe::TangentPreintegrate : Preintegrate;
-  const ImuNoise noise{.002, .03, 1e-5, .001};
+  const ImuNoise noise{.002, .03, 0, 0};  // Isolate white noise.
   const Vector3 omega(1, -.5, .8), acceleration(.4, .3, 9.81);
   const double dt = .005;
   std::vector<ImuSample> samples;
@@ -228,11 +311,12 @@ void NonCommutingCovariance(bool tangent) {
   Eigen::Matrix<double, 9, 9> expected =
       jacobian * variance.asDiagonal() * jacobian.transpose();
   expected.diagonal().array() += 1e-14;
-  const Eigen::Matrix<double, 9, 9> inverse = original.information.inverse();
+  const Eigen::Matrix<double, 9, 9> inverse = original.information.topLeftCorner<9, 9>().inverse();
   const Eigen::Matrix<double, 9, 9> covariance = inverse * inverse.transpose();
-  Check((covariance - expected).norm() / expected.norm() < 1e-7,
-        "Preintegration covariance must match noncommuting multi-step numerical "
-        "noise propagation");
+  Check(
+      (covariance - expected).norm() / expected.norm() < 1e-7,
+      "Preintegration covariance must match noncommuting multi-step numerical "
+      "noise propagation");
   const Eigen::Matrix<double, 6, 1> shift =
       (Eigen::Matrix<double, 6, 1>() << 2e-5, -1e-5, 3e-5, 0, 0, 0).finished();
   const auto shifted = integrate(samples, noise, shift);
@@ -298,6 +382,8 @@ void StationaryRequiresVisualAndImuEvidence() {
 int main() {
   try {
     PreintegrationAndResidual();
+    WalkCovariance();
+    RotatingWalkMonteCarlo();
     BodyCameraProjection();
     PropagationUsesRawMotion();
     NonCommutingCovariance(false);

@@ -24,6 +24,8 @@ class RuntimeController {
                     int pose_every = kDefaultPoseInterval);
   ~RuntimeController();
   StereoImageMode imageMode() const { return config_.image_mode; }
+  bool vislam() const { return config_.online_vislam.has_value(); }
+  std::vector<ImuOdometrySample> TakeImu();
   bool monocular() const { return config_.monocular; }
   void Run();
   void Pause();
@@ -60,6 +62,9 @@ class RuntimeController {
   std::shared_ptr<const RuntimeSnapshot> latest_;
   std::shared_ptr<const MapBundle> map_bundle_;
   std::chrono::steady_clock::time_point last_start_{};
+  // Single UI consumer. Only the display copy may be dropped.
+  std::vector<ImuOdometrySample> imu_display_;
+  bool imu_started_ = false;
   std::thread worker_;
 };
 }  // namespace keyframe

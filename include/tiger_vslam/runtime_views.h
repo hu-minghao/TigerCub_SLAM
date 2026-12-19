@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QPoint>
 #include <QWidget>
+#include <deque>
 #include <utility>
 #include <vector>
 
@@ -11,6 +12,7 @@
 class QCheckBox;
 class QPushButton;
 namespace keyframe {
+struct ImuOdometrySample;
 struct RuntimeLoopSegment {
   Vector3 reference = Vector3::Zero();
   Vector3 current = Vector3::Zero();
@@ -45,7 +47,10 @@ class FeatureView : public QWidget {
 };
 class TrajectoryView : public QWidget {
  public:
-  explicit TrajectoryView(QWidget* parent = nullptr);
+  explicit TrajectoryView(QWidget* parent = nullptr, bool imu = false);
+  void AppendImu(const std::vector<ImuOdometrySample>& samples, int generation,
+                 bool paused = false, bool finished = false);
+  void SetImuVisible(bool visible);
   void SetSnapshot(std::shared_ptr<const RuntimeSnapshot> snapshot);
   void Fit();
   void SetFollow(bool enabled);
@@ -64,6 +69,16 @@ class TrajectoryView : public QWidget {
   void wheelEvent(QWheelEvent* event) override;
 
  private:
+  struct ImuPoint {
+    int reference;
+    CameraPose reference_from_body;
+    uint64_t segment;
+  };
+  std::deque<ImuPoint> imu_points_;
+  std::deque<int64_t> imu_arrivals_;
+  QString imu_label_;
+  int imu_generation_ = -1;
+  bool imu_visible_;
   enum class ViewMode { kFit, kFollow, kManual };
   QRect SceneRect() const;
   QPointF Project(const Vector3& point) const;
