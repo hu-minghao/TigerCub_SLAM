@@ -119,6 +119,8 @@ LocalBundleSelection SelectNeighborhoodBundle(
                selection.point_ids.push_back(observation.point);
                selection.data.positions.push_back(
                    points[observation.point].position);
+               selection.data.depth_information.push_back(
+                   points[observation.point].depth_information);
              }
              active_features[i].emplace_back(it->second, observation);
              active_ordinals[i].push_back(ordinal);

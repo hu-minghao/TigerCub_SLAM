@@ -1,3 +1,4 @@
+#include "tiger_vslam/depth_loss.h"
 #include "tiger_vslam/vislam_window.h"
 
 #include <ceres/ceres.h>
@@ -553,14 +554,14 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
           if (!boundary.at(i).measurements.count(MeasurementKey(obs)))
             return false;
           check.fixed_rows.push_back(problem.AddResidualBlock(
-              PixelCost(*geometry, obs), new ceres::HuberLoss(2.5),
+              PixelCost(*geometry, obs), DepthWeightedHuber(2.5, t.depth_information),
               geometry->fixed_states.at(i).pose.data(), t.position.data()));
         }
       }
       for (const auto& [i, obs] : t.observations) {
         auto* pose = frames.at(i).state.pose.data();
         auto* cost = PixelCost(*geometry, obs, rig ? &*rig : nullptr);
-        auto* loss = new ceres::HuberLoss(2.5);
+        auto* loss = DepthWeightedHuber(2.5, t.depth_information);
         track.rows.push_back(rig ? problem.AddResidualBlock(cost, loss, pose,
                                                             t.position.data(),
                                                             x, x + 3)

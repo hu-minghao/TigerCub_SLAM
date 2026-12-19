@@ -43,7 +43,8 @@ LocalMapSnapshot::LocalMapSnapshot(LocalMapToken token,
   for (size_t i = 0; i < points_.size(); ++i) {
     auto& point = points_[i];
     if (point.id < 0 || point.canonical_id < -1 ||
-        !point.position.allFinite())
+        !point.position.allFinite() ||
+        !(point.depth_information > 0 && point.depth_information <= 1))
       throw std::invalid_argument("Invalid or duplicate snapshot point");
     if (!dense_point_indices_.empty()) {
       auto& slot = dense_point_indices_[point.id];
@@ -58,6 +59,7 @@ LocalMapSnapshot::LocalMapSnapshot(LocalMapToken token,
   for (const auto& point : points_) {
     const auto* target = FindPoint(point.canonical_id);
     if (!target || target->canonical_id != target->id ||
+        point.depth_information != target->depth_information ||
         !point.position.isApprox(target->position, 0))
       throw std::invalid_argument("Missing or inconsistent canonical point");
   }

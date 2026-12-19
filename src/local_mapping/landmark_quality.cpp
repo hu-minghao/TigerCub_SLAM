@@ -102,7 +102,7 @@ LandmarkQuality EvaluateLandmarkQuality(const StereoFactorFactory& factory,
   result.distance = distance;
   result.sigma = sigma;
   result.relative_sigma = relative_sigma;
-  result.weak_depth = relative_sigma >= .25;
+  result.weak_depth = relative_sigma >= kWeakDepthRelativeSigma;
   result.reason = LandmarkQualityReason::kAvailable;
   return result;
 }

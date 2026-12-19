@@ -7,6 +7,7 @@
 
 namespace keyframe {
 class StereoFactorFactory;
+inline constexpr double kWeakDepthRelativeSigma = .25;
 enum class LandmarkQualityReason {
   kAvailable,
   kUnknownBirth,

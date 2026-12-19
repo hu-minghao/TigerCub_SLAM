@@ -61,6 +61,21 @@ int main(int argc, char** argv) {
     vi.estimate_imu_extrinsics = true;
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "require --vislam");
     vi.online_vislam = PreintegrationMethod::kTangent;
+    auto mapping = vi;
+    mapping.cross_keyframe_landmarks = false;
+    const auto filtered = ValidateStereoPipelineConfig(mapping);
+    Check(filtered.stereo_depth_filter == true &&
+              filtered.weak_depth_rescue == true &&
+              filtered.cross_keyframe_landmarks == false,
+          "VI rescue must work independently of temporal triangulation");
+    mapping.cross_keyframe_landmarks = true;
+    mapping.stereo_depth_filter = false;
+    const auto unfiltered = ValidateStereoPipelineConfig(mapping);
+    Check(unfiltered.weak_depth_rescue == false &&
+              unfiltered.cross_keyframe_landmarks == true,
+          "disabling the depth gate disabled temporal triangulation");
+    mapping.weak_depth_rescue = true;
+    Reject([&] { ValidateStereoPipelineConfig(mapping); }, "stereo_depth_filter");
     vi.ba_window = 1;
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "two keyframes");
     vi.ba_window = 3;
@@ -124,6 +139,8 @@ int main(int argc, char** argv) {
             IsLiveStereoMapping(resolved) &&
                 !resolved.loop_vocabulary.empty() && resolved.defer_local_ba &&
                 resolved.cross_keyframe_landmarks == true &&
+                resolved.stereo_depth_filter == true &&
+                resolved.weak_depth_rescue == false &&
                 resolved.async_loop_keyframe_stride == 2 &&
                 resolved.async_loop_max_queue_wait_ms == 300,
             "live stereo must enable loop closure and cross-keyframe creation");

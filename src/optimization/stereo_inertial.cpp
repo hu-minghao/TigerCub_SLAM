@@ -1,3 +1,4 @@
+#include "tiger_vslam/depth_loss.h"
 #include <ceres/ceres.h>
 
 #include <Eigen/Cholesky>
@@ -285,7 +286,9 @@ inertial::Solution SolveInertialBatch(
                                 {camera, rectified_from_body, camera_in_body,
                                  feature, visual_sigma}}));
         }
-        problem.AddResidualBlock(visual, new ceres::HuberLoss(2),
+        problem.AddResidualBlock(visual,
+                                 DepthWeightedHuber(
+                                     2., points.at(feature.point).depth_information),
                                  state.pose.data(), point);
         ordering->AddElementToGroup(point, 0);
       }

@@ -225,6 +225,10 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"model_multiview\":" << (config.model_multiview ? "true" : "false")
       << ",\"cross_keyframe_landmarks\":"
       << (config.cross_keyframe_landmarks.value_or(false) ? "true" : "false")
+      << ",\"stereo_depth_filter\":"
+      << (config.stereo_depth_filter.value_or(false) ? "true" : "false")
+      << ",\"weak_depth_rescue\":"
+      << (config.weak_depth_rescue.value_or(false) ? "true" : "false")
       << ",\"cross_keyframe_association\":"
       << (config.cross_keyframe_association ? "true" : "false")
       << ",\"recent_full_states\":" << config.recent_full_states

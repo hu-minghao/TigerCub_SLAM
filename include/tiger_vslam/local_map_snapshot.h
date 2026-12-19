@@ -11,6 +11,7 @@ struct SnapshotPoint {
   int id = -1;
   Vector3 position = Vector3::Zero();
   int canonical_id = -1;
+  float depth_information = 1.f;
 };
 struct SnapshotRequirements {
   std::vector<int> host_frames, point_ids;

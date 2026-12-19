@@ -278,7 +278,7 @@ FrameTrackingOutput FrameTracker::Process(
                 }), observations.end());
             PoseDiagnostics trusted_diagnostics;
             if (observations.size() >= 30 &&
-                optimizer_.TrackWithPointLookup(trusted, lookup, &trusted_diagnostics) &&
+                optimizer_.TrackWithSnapshot(trusted, *snapshot, &trusted_diagnostics) &&
                 observations.size() >= 25) {
               const size_t trusted_count = observations.size();
               std::unordered_set<int> retained;
@@ -300,7 +300,7 @@ FrameTrackingOutput FrameTracker::Process(
               if (observations.size() - trusted_count >=
                       std::max<size_t>(5, trusted_count / 10) && !expired()) {
                 StereoFrame polished = trusted;
-                if (optimizer_.RefineTrackedWithPointLookup(polished, lookup) &&
+                if (optimizer_.TrackWithSnapshot(polished, *snapshot, nullptr, true) &&
                     polished.observations.size() >= observations.size())
                   trusted = std::move(polished);
               }
@@ -320,8 +320,7 @@ FrameTrackingOutput FrameTracker::Process(
           const auto track_flow = [&] {
             StereoFrame flowed = frame;
             flowed.observations.resize(temporal_observations);
-            if (!optimizer_.TrackWithPointLookup(flowed, lookup,
-                                                &diagnostics.pose))
+            if (!optimizer_.TrackWithSnapshot(flowed, *snapshot, &diagnostics.pose))
               return false;
             for (size_t i = temporal_observations; i < frame.observations.size(); ++i) {
               const auto& added = frame.observations[i];
@@ -332,7 +331,7 @@ FrameTrackingOutput FrameTracker::Process(
             return true;
           };
           return (prefer_flow && track_flow()) ||
-                 optimizer_.TrackWithPointLookup(frame, lookup, &diagnostics.pose) ||
+                 optimizer_.TrackWithSnapshot(frame, *snapshot, &diagnostics.pose) ||
                  (can_retry_flow && !prefer_flow && track_flow());
         })) {
       bool recovered_with_left = false;
@@ -351,9 +350,7 @@ FrameTrackingOutput FrameTracker::Process(
           stamp(retry);
           const auto retry_cohort = CaptureTrackingCohort(retry);
           recovered_with_left = measure(Stage::kPose, [&] {
-            return optimizer_.TrackWithPointLookup(
-                retry, [&](int point) { return snapshot->Point(point); },
-                &diagnostics.pose);
+            return optimizer_.TrackWithSnapshot(retry, *snapshot, &diagnostics.pose);
           });
           if (recovered_with_left) {
             frame = std::move(retry);
@@ -406,9 +403,7 @@ FrameTrackingOutput FrameTracker::Process(
           diagnostics.candidates = frame.observations;
         if (!measure(Stage::kPose, [&] {
               cohort = CaptureTrackingCohort(frame);
-              return optimizer_.TrackWithPointLookup(
-                  frame, [&](int point) { return snapshot->Point(point); },
-                  &diagnostics.pose);
+              return optimizer_.TrackWithSnapshot(frame, *snapshot, &diagnostics.pose);
             })) {
           output.failure = FrameTrackingFailure::kRecoveryStereo;
           output.error = "Stereo recovery validation failed";
@@ -438,9 +433,7 @@ FrameTrackingOutput FrameTracker::Process(
       stamp(recovered);
       PoseDiagnostics recovered_pose;
       stronger = measure(Stage::kPose, [&] {
-        return optimizer_.TrackWithPointLookup(
-            recovered, [&](int point) { return snapshot->Point(point); },
-            &recovered_pose);
+        return optimizer_.TrackWithSnapshot(recovered, *snapshot, &recovered_pose);
       }) && recovered.observations.size() > frame.observations.size();
       if (stronger) diagnostics.pose = recovered_pose;
     }
@@ -482,12 +475,8 @@ FrameTrackingOutput FrameTracker::Process(
     stamp(frame);
     if (!measure(Stage::kPose, [&] {
           cohort = CaptureTrackingCohort(frame);
-          const auto lookup = [&](int point) { return snapshot->Point(point); };
-          return *config_.realtime_priority
-                     ? optimizer_.RefineTrackedWithPointLookup(
-                           frame, lookup, &diagnostics.pose)
-                     : optimizer_.TrackWithPointLookup(frame, lookup,
-                                                       &diagnostics.pose);
+          return optimizer_.TrackWithSnapshot(frame, *snapshot, &diagnostics.pose,
+                                              *config_.realtime_priority);
         })) {
       frame = original;
       diagnostics.pose = original_diagnostics;

@@ -10,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "tiger_vslam/depth_loss.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 
 namespace keyframe {
@@ -119,7 +120,8 @@ bool JointStereoOptimizer::Optimize(
             factory_ ? factory_->MakeCost(feature).release()
                      : new ceres::AutoDiffCostFunction<Reprojection, 3, 6, 3>(
                            new Reprojection{camera_, feature}),
-            new ceres::HuberLoss(pass == 0 ? 1.0 : .7),
+            DepthWeightedHuber(pass == 0 ? 1.0 : .7,
+                               points[feature.point].depth_information),
             variables[i].values.data(), point);
         ordering->AddElementToGroup(point, 0);
         used = true;

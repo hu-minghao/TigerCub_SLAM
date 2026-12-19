@@ -9,6 +9,7 @@
 #include "tiger_vslam/cross_keyframe_landmarks.h"
 #include "tiger_vslam/landmark_quality.h"
 #include "tiger_vslam/local_mapping_backend.h"
+#include "tiger_vslam/raw_stereo_frontend.h"
 
 namespace keyframe {
 namespace {
@@ -55,6 +56,42 @@ void ValidateSeedGeometry(const StereoSeed& seed,
       throw std::invalid_argument(
           "Stereo seed position disagrees with measurement");
   }
+}
+
+// Decide on the whole batch before compacting it. Strong seeds always win,
+// even when weak ones appear first in the detector's output.
+std::vector<float> StereoInformation(
+    const StereoFactorFactory& factory, const StereoFrame& frame,
+    const std::vector<StereoSeed>& seeds, bool rescue, size_t previous_support) {
+  const size_t tracked = frame.observations.size() - seeds.size();
+  std::vector<float> information(seeds.size(), 0.f);
+  std::vector<std::pair<double, size_t>> weak;
+  size_t support = tracked;
+  for (size_t i = 0; i < seeds.size(); ++i) {
+    const auto quality = EvaluateLandmarkQuality(
+        factory, frame.observations[tracked + i], seeds[i].position);
+    if (!quality.available() || !quality.inlier) continue;
+    if (!quality.weak_depth) {
+      information[i] = 1.f;
+      ++support;
+    } else if (rescue) {
+      weak.emplace_back(quality.relative_sigma, i);
+    }
+  }
+  // Match the frontend's weak stereo gate. Also anticipate a collapse when
+  // more than half the support disappears in an already sparse frame.
+  const bool collapsing =
+      support < kWeakTrackingObservations && 2 * support < previous_support;
+  if (weak.empty() || (support >= 40 && !collapsing)) return information;
+  const size_t keep =
+      std::min(weak.size(), 2 * kWeakTrackingObservations - support);
+  std::partial_sort(weak.begin(), weak.begin() + keep, weak.end());
+  for (size_t j = 0; j < keep; ++j) {
+    const auto [sigma, i] = weak[j];
+    const double ratio = kWeakDepthRelativeSigma / sigma;
+    information[i] = static_cast<float>(std::clamp(ratio * ratio, .1, .8));
+  }
+  return information;
 }
 
 bool FreePixel(const StereoFrame& frame, cv::Point2f pixel) {
@@ -260,7 +297,13 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
     Stamp(frame, proposal.exposure_seconds);
     ValidateFrame(frame, points_.size() + promoted.size());
     const size_t first_seed = frame.observations.size() - promoted.size();
+    // Preserve the original initialization prior. Rescue only changes
+    // subsequent mapping decisions when there is a tracked predecessor.
     const bool select = select_stereo_quality_ && !frames_.empty();
+    const auto information =
+        select ? StereoInformation(*factory_, frame, all_seeds, weak_depth_rescue_,
+                                   frames_.back().observations.size())
+               : std::vector<float>{};
     std::vector<StereoSeed> accepted;
     std::vector<cv::Point2f> deferred;
     if (select) accepted.reserve(promoted.size());
@@ -270,12 +313,11 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
         throw std::invalid_argument("Stereo seed outside observation geometry");
       if (!select) continue;
       const auto& seed = all_seeds[i];
-      const auto quality =
-          EvaluateLandmarkQuality(*factory_, observation, seed.position);
-      if (!quality.available() || !quality.inlier || quality.weak_depth) {
+      if (information[i] == 0.f) {
         deferred.push_back(observation.pixel);
         continue;
       }
+      promoted[i].depth_information = information[i];
       const size_t offset = accepted.size();
       observation.point = static_cast<int>(points_.size() + offset);
       if (offset != i) {
@@ -292,7 +334,7 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
     // Leave room for the temporal maintenance pass when filtering alone
     // would discard a previously viable keyframe with established tracks.
     const bool recoverable =
-        select && first_seed >= 15 &&
+        select && cross_keyframe_landmarks_ && first_seed >= 15 &&
         first_seed + all_seeds.size() >= kMinimumKeyframeSupport &&
         frame.observations.size() >=
             kMinimumKeyframeSupport - kCrossKeyframeBirthLimit;

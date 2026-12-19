@@ -2,6 +2,7 @@
 
 #include "keyframe_landmark_origins_fixture.h"
 #include "tiger_vslam/cross_keyframe_landmarks.h"
+#include "tiger_vslam/depth_loss.h"
 #include "tiger_vslam/local_map_snapshot.h"
 
 namespace {
@@ -59,6 +60,89 @@ void PreferReliableStereo(bool raw) {
   Check(recovered.keyframe && recovered.observations.size() == 25 &&
             owner.Read().points.size() == 60,
         "weak stereo vetoed a recovery keyframe or entered the map");
+}
+void WeakDepthRescue(bool raw) {
+  Fixture fixture(raw);
+  fixture.config.cross_keyframe_landmarks = false;
+  fixture.config.stereo_depth_filter = true;
+  fixture.config.weak_depth_rescue = true;
+  LocalMappingBackend owner(fixture.camera, fixture.config, fixture.session,
+                            fixture.factory);
+  fixture.Initialize(owner);
+  const auto& rig = fixture.factory->geometry()->workingModel()->rig();
+  const auto weak = [&](double depth) {
+    const Vector3 p(1, -1, depth);
+    Eigen::Vector2d a, b;
+    Check(rig.ProjectLeft(p, a) && rig.ProjectRight(p, b), "weak seed");
+    return StereoSeed{{-1, {float(a.x()), float(a.y())}, float(b.x()),
+                       float(b.y())}, p};
+  };
+  // Weak candidates precede reliable seeds. The decision must not depend on
+  // arrival order, and only the best weak candidates should fill the budget.
+  auto proposal = fixture.Proposal(owner);
+  proposal.seeds.insert(proposal.seeds.begin(), 120, weak(20));
+  proposal.seeds.insert(proposal.seeds.begin(), weak(45));
+  const auto& frame = owner.Process(*owner.Admit(std::move(proposal)).ticket);
+  Check(frame.observations.size() == 150 &&
+            owner.DeferredStereoPixels().size() == 1 &&
+            owner.DeferredStereoPixels().front() == weak(45).measurement.pixel,
+        "rescue must cap refill and defer the least reliable candidate");
+  Consistent(owner, 180, 2);
+  const auto& obs = frame.observations.front();
+  const float info = owner.Read().points.at(obs.point).depth_information;
+  Check(info > 0 && info < 1 && obs.weight == 1 &&
+            owner.Read().points.back().depth_information == 1,
+        "rescue must scale only weak points and preserve patch weights");
+  SnapshotRequirements request;
+  request.point_ids = {obs.point};
+  const auto snapshot = owner.CaptureSnapshot(request, {});
+  Check(snapshot->FindPoint(obs.point) &&
+            snapshot->FindPoint(obs.point)->depth_information == info,
+        "tracking snapshot lost depth information");
+  std::unique_ptr<ceres::LossFunction> loss(DepthWeightedHuber(2.5, info));
+  for (double e : {1., 16.}) {
+    double weighted[3], reference[3];
+    loss->Evaluate(e, weighted);
+    ceres::HuberLoss(2.5).Evaluate(e, reference);
+    for (int i = 0; i < 3; ++i)
+      Check(std::abs(weighted[i] - info * reference[i]) < 1e-10,
+            "depth multiplier changed the robust kernel");
+  }
+  auto stable = fixture.Proposal(owner);
+  stable.frame.observations.assign(frame.observations.end() - 75,
+                                   frame.observations.end());
+  stable.seeds.insert(stable.seeds.begin(), weak(20));
+  const auto& normal = owner.Process(*owner.Admit(std::move(stable)).ticket);
+  Check(normal.observations.size() == 105 &&
+            owner.DeferredStereoPixels().size() == 1,
+        "stable support should restore the usual depth gate");
+
+  // The same 45 reliable observations trigger rescue after a sudden drop,
+  // then return to strict selection once support stops declining.
+  for (bool falling : {true, false}) {
+    auto batch = fixture.Proposal(owner);
+    const auto& previous = owner.Read().frames.back().observations;
+    batch.frame.observations.assign(previous.begin(), previous.begin() + 15);
+    batch.seeds.push_back(weak(20));
+    const auto& result = owner.Process(*owner.Admit(std::move(batch)).ticket);
+    Check(result.observations.size() == (falling ? 46u : 45u) &&
+              owner.DeferredStereoPixels().empty() == falling,
+          "rescue did not adapt to the support drop");
+  }
+
+  fixture.config.cross_keyframe_landmarks = true;
+  fixture.config.stereo_depth_filter = false;
+  fixture.config.weak_depth_rescue = false;
+  LocalMappingBackend unfiltered(fixture.camera, fixture.config, fixture.session,
+                                 fixture.factory);
+  fixture.Initialize(unfiltered);
+  auto all = fixture.Proposal(unfiltered);
+  all.seeds.push_back(weak(20));
+  unfiltered.Process(*unfiltered.Admit(std::move(all)).ticket);
+  Check(unfiltered.Read().points.size() == 61 &&
+            unfiltered.Read().points.back().depth_information == 1 &&
+            unfiltered.DeferredStereoPixels().empty(),
+        "temporal triangulation forced depth filtering");
 }
 void AtomicBirth(bool raw) {
   Fixture fixture(raw);
@@ -225,6 +309,8 @@ int main() {
     DelayedRelocalizerIndex();
     PreferReliableStereo(false);
     PreferReliableStereo(true);
+    WeakDepthRescue(false);
+    WeakDepthRescue(true);
     AtomicBirth(false);
     AtomicBirth(true);
     SupplementalAssociation(false);

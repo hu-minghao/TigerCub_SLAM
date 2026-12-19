@@ -131,17 +131,18 @@ class Selector {
     if (canonical < 0 || static_cast<size_t>(canonical) >= map_.points.size())
       throw std::invalid_argument("Invalid canonical source point ID");
     if (retired_ && (*retired_)[canonical]) return false;
-    const auto& position = map_.points[canonical].position;
+    const auto& point = map_.points[canonical];
+    const auto& position = point.position;
     if (!position.allFinite())
       throw std::invalid_argument("Invalid selected source point");
     const bool new_canonical = canonical != id && !PointSelected(canonical);
     const size_t needed = 1 + static_cast<size_t>(new_canonical);
     if (needed > PointCap() - points_.size()) return false;
     if (new_canonical) {
-      points_.push_back({canonical, position, canonical});
+      points_.push_back({canonical, position, canonical, point.depth_information});
       RecordPoint(canonical);
     }
-    points_.push_back({id, position, canonical});
+    points_.push_back({id, position, canonical, point.depth_information});
     RecordPoint(id);
     return true;
   }

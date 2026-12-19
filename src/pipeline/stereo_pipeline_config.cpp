@@ -44,9 +44,15 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
       throw std::invalid_argument("Expected use_imu: true or false");
     bool has_switch = false, has_method = false, has_history = false;
     bool has_recent = false, has_rate = false;
-    std::unordered_set<std::string> calibration_keys;
+    std::unordered_set<std::string> mapping_keys, calibration_keys;
     for (const auto& item : yaml) {
       const auto key = item.first.as<std::string>();
+      if (key == "cross_keyframe_landmarks" || key == "stereo_depth_filter" ||
+          key == "weak_depth_rescue") {
+        if (!mapping_keys.insert(key).second)
+          throw std::invalid_argument("Duplicate mapping key " + key);
+        continue;
+      }
       if (key == "gyro_noise_scale" || key == "accel_noise_scale" ||
           key == "gyro_walk_scale" || key == "accel_walk_scale" ||
           key == "online_calibration" || key == "estimate_time_offset" ||
@@ -70,6 +76,22 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
       else
         throw std::invalid_argument("Unknown or duplicate backend key " + key);
     }
+    const auto boolean = [&](const char* key, bool fallback) {
+      if (!yaml[key]) return fallback;
+      const auto value = yaml[key].Scalar();
+      if (value == "true" || value == "1") return true;
+      if (value == "false" || value == "0") return false;
+      throw std::invalid_argument(std::string("Expected boolean for ") + key);
+    };
+    // Parse even overridden keys so invalid YAML cannot be hidden by CLI flags.
+    const auto mapping = [&](const char* key, std::optional<bool>& option) {
+      if (!mapping_keys.count(key)) return;
+      const bool configured = boolean(key, false);
+      if (!option.has_value()) option = configured;
+    };
+    mapping("cross_keyframe_landmarks", requested.cross_keyframe_landmarks);
+    mapping("stereo_depth_filter", requested.stereo_depth_filter);
+    mapping("weak_depth_rescue", requested.weak_depth_rescue);
     if (!has_switch || !yaml["use_imu"].IsScalar())
       throw std::invalid_argument("Expected use_imu: true or false");
     const auto enabled = yaml["use_imu"].Scalar();
@@ -116,13 +138,6 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
         throw std::invalid_argument("use_imu: false conflicts with IMU options");
       return requested;
     }
-    const auto boolean = [&](const char* key, bool fallback) {
-      if (!yaml[key]) return fallback;
-      const auto value = yaml[key].Scalar();
-      if (value == "true" || value == "1") return true;
-      if (value == "false" || value == "0") return false;
-      throw std::invalid_argument(std::string("Expected boolean for ") + key);
-    };
     requested.online_calibration =
         boolean("online_calibration", requested.online_calibration);
     const bool estimate_time = boolean("estimate_time_offset", true);
@@ -240,6 +255,14 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   }
   config.cross_keyframe_landmarks = config.cross_keyframe_landmarks.value_or(
       live && !config.monocular && !config.reclaim_retired_payloads);
+  config.stereo_depth_filter = config.stereo_depth_filter.value_or(
+      config.online_vislam.has_value() || *config.cross_keyframe_landmarks);
+  config.weak_depth_rescue = config.weak_depth_rescue.value_or(
+      config.online_vislam.has_value() && *config.stereo_depth_filter);
+  if (*config.stereo_depth_filter && (!live || config.monocular))
+    throw std::invalid_argument("stereo_depth_filter requires live stereo mapping");
+  if (*config.weak_depth_rescue && !*config.stereo_depth_filter)
+    throw std::invalid_argument("weak_depth_rescue requires stereo_depth_filter");
   const bool supports_priority = live && !config.dense_local_adjustment;
   const bool priority = config.realtime_priority.value_or(supports_priority);
   if (priority && !supports_priority)

@@ -50,9 +50,24 @@ def run(exe, demo, root):
     manifest = json.loads((visual / "run.json").read_text())
     assert not manifest["online_vislam"] and not manifest["inertial_ba"]
     assert manifest["local_ba_schedule"]["enabled"]
+    assert manifest["stereo_depth_filter"] and not manifest["weak_depth_rescue"]
     assert manifest["local_ba_schedule"]["submitted"] > 0
     for name in ("vislam.csv", "imu_odometry.csv", "trajectory_imu.csv"):
         assert not (visual / name).exists()
+
+    for mode, flags, expected in [
+        ("rescue-only", ["--no-cross-keyframe-landmarks"], (False, True, True)),
+        ("strict", ["--no-weak-depth-rescue"], (True, True, False)),
+        ("ungated", ["--no-stereo-depth-filter"], (True, False, False)),
+    ]:
+        trial = root / mode
+        subprocess.run([exe, "--euroc-dir", root, "--output", trial, "--no-gui",
+                        "--config", configs / "vislam-online-calibration.yaml",
+                        "--offline-imu", "--max-frames", "20", *flags], check=True)
+        settings = json.loads((trial / "run.json").read_text())
+        assert tuple(settings[k] for k in ("cross_keyframe_landmarks",
+                                          "stereo_depth_filter",
+                                          "weak_depth_rescue")) == expected
 
     output = root / "result"
     subprocess.run([exe, "--euroc-dir", root, "--output", output, "--no-gui", "--offline-imu",
@@ -210,6 +225,8 @@ def run(exe, demo, root):
                     "--profile-frontend", "--fixed-imu-offset"], check=True)
     settings = json.loads((throttled / "run.json").read_text())
     assert settings["vislam_window_hz"] == 15 and settings["online_calibration"]
+    assert settings["cross_keyframe_landmarks"] and settings["stereo_depth_filter"]
+    assert settings["weak_depth_rescue"]
     assert settings["estimate_extrinsic_rotation"] and not settings["estimate_extrinsic_translation"]
     assert not settings["estimate_time_offset"] and settings["camera_imu_offset_s"] == .001
     updates = handoff_summary(throttled, stamps)["updates"]
@@ -336,6 +353,9 @@ def run(exe, demo, root):
     reject(["--imu", "--config", configs / "visual.yaml"], "conflicts")
     reject(["--vislam-midpoint", "--config", configs / "vislam.yaml"], "Conflicting")
     for text, reason in [("use_imu: maybe", "use_imu"),
+                         ("use_imu: true\nstereo_depth_filter: maybe", "stereo_depth_filter"),
+                         ("use_imu: true\nweak_depth_rescue: 1\nweak_depth_rescue: 0", "Duplicate"),
+                         ("use_imu: true\nstereo_depth_filter: false\nweak_depth_rescue: true", "requires stereo_depth_filter"),
                          ("use_imu: false\ngyro_noise_scale: 1", "use_imu"),
                          ("use_imu: true\ngyro_walk_scale: 0", "Invalid IMU noise"),
                          ("use_imu: true\naccel_walk_scale: .nan", "accel_walk_scale"),

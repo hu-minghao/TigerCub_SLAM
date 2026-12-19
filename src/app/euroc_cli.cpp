@@ -104,6 +104,8 @@ int RunEuroc(int argc, char** argv) {
              "--photometric-ba "
              "--stereo-cycle --local-map "
              "--cross-keyframe-landmarks --no-cross-keyframe-landmarks "
+             "--stereo-depth-filter --no-stereo-depth-filter "
+             "--weak-depth-rescue --no-weak-depth-rescue "
              "--cross-keyframe-association "
              "--async-loop-keyframe-stride N "
              "--async-loop-max-queue-wait-ms MS --async-pgo-time-ms MS "
@@ -318,6 +320,10 @@ int RunEuroc(int argc, char** argv) {
           static_cast<size_t>(std::stod(value()) * 1024 * 1024);
     else if (arg == "--stereo-cycle")
       config.stereo_temporal_cycle = true;
+    else if (arg == "--stereo-depth-filter" || arg == "--no-stereo-depth-filter")
+      config.stereo_depth_filter = arg == "--stereo-depth-filter";
+    else if (arg == "--weak-depth-rescue" || arg == "--no-weak-depth-rescue")
+      config.weak_depth_rescue = arg == "--weak-depth-rescue";
     else if (arg == "--cross-keyframe-landmarks")
       config.cross_keyframe_landmarks = true;
     else if (arg == "--no-cross-keyframe-landmarks")

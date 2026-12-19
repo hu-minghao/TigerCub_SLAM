@@ -1,3 +1,4 @@
+#include "tiger_vslam/depth_loss.h"
 #include "tiger_vslam/bundle_solver.h"
 
 #include <algorithm>
@@ -80,16 +81,15 @@ WindowBundleResult SolveWindowBundle(
   std::vector<Variables> variables;
   variables.reserve(data.poses.size());
   for (const auto& pose : data.poses) variables.emplace_back(pose);
-  ceres::HuberLoss loss(1.0);
-  ceres::Problem::Options problem_options;
-  problem_options.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-  ceres::Problem problem(problem_options);
+  ceres::Problem problem;
   for (size_t i = 0; i < data.features.size(); ++i) {
     if (budget_expired()) return result;
     bool used = false;
     for (const auto& [slot, feature] : data.features[i]) {
       problem.AddResidualBlock(
-          factory.MakeCost(feature).release(), &loss,
+          factory.MakeCost(feature).release(),
+          DepthWeightedHuber(1., data.depth_information.empty()
+                                     ? 1.f : data.depth_information.at(slot)),
           variables[i].data.data(), data.positions[slot].data());
       if (!data.fixed_points.empty() && data.fixed_points.at(slot))
         problem.SetParameterBlockConstant(data.positions[slot].data());

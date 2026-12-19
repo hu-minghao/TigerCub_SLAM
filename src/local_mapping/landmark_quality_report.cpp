@@ -156,7 +156,7 @@ LandmarkQualityReport BuildLandmarkQualityReport(
       row.birth.sigma = row.birth.distance * birth.relative_sigma;
       row.birth.parallax_radians = birth.parallax_radians;
       row.birth.inlier = true;
-      row.birth.weak_depth = birth.relative_sigma >= .25;
+      row.birth.weak_depth = birth.relative_sigma >= kWeakDepthRelativeSigma;
     } else if (origin.source != LandmarkSource::kArchiveUnknown) {
       Checkpoint(checkpoint, report.birth_evaluations++);
       row.birth = EvaluateLandmarkQuality(

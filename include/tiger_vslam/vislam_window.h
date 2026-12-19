@@ -93,6 +93,7 @@ struct WindowTrack {
   std::vector<std::pair<size_t, Observation>> boundary;
   // Inliers from the original map snapshot held out of the objective.
   std::vector<std::pair<size_t, Observation>> validation;
+  float depth_information = 1.f;
   bool HasDepth() const {
     const auto stereo = [](const auto& view) { return view.second.right >= 0; };
     return std::any_of(observations.begin(), observations.end(), stereo) ||

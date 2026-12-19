@@ -28,6 +28,8 @@ struct WindowBundleData {
   bool deterministic = false;
   // Optional per-slot mask for read-only landmarks at the VI boundary.
   std::vector<unsigned char> fixed_points;
+  // Optional per-slot robust objective multipliers. Empty means unit weights.
+  std::vector<float> depth_information;
 };
 
 struct WindowBundleResult {

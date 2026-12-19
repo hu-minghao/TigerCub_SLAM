@@ -3,25 +3,40 @@
 #include <utility>
 
 #include "tiger_vslam/euroc.h"
+#include "tiger_vslam/local_map_snapshot.h"
 
 namespace keyframe {
 bool StereoOptimizer::TrackWithPointLookup(
     StereoFrame& frame, const std::function<Vector3(int)>& point_lookup,
     PoseDiagnostics* diagnostics) const {
-  return TrackUsingPointLookup(frame, point_lookup, diagnostics, false);
+  if (!point_lookup)
+    throw std::invalid_argument("Point lookup callback must be callable");
+  return TrackUsingPointLookup(frame, [&](int id) { return Landmark{point_lookup(id)}; },
+                               diagnostics, false);
 }
 
 bool StereoOptimizer::RefineTrackedWithPointLookup(
     StereoFrame& frame, const std::function<Vector3(int)>& point_lookup,
     PoseDiagnostics* diagnostics) const {
-  return TrackUsingPointLookup(frame, point_lookup, diagnostics, true);
+  if (!point_lookup)
+    throw std::invalid_argument("Point lookup callback must be callable");
+  return TrackUsingPointLookup(frame, [&](int id) { return Landmark{point_lookup(id)}; },
+                               diagnostics, true);
+}
+
+bool StereoOptimizer::TrackWithSnapshot(
+    StereoFrame& frame, const LocalMapSnapshot& snapshot,
+    PoseDiagnostics* diagnostics, bool refine_tracked_pose) const {
+  return TrackUsingPointLookup(frame, [&](int id) {
+    const auto* p = snapshot.FindPoint(id);
+    if (!p) throw std::out_of_range("Missing snapshot point");
+    return Landmark{p->position, p->depth_information};
+  }, diagnostics, refine_tracked_pose);
 }
 
 bool StereoOptimizer::TrackUsingPointLookup(
-    StereoFrame& frame, const std::function<Vector3(int)>& point_lookup,
+    StereoFrame& frame, const std::function<Landmark(int)>& point_lookup,
     PoseDiagnostics* diagnostics, bool refine_tracked_pose) const {
-  if (!point_lookup)
-    throw std::invalid_argument("Point lookup callback must be callable");
   if (frame.observations.size() < 15) {
     static const std::vector<Landmark> no_points;
     return Track(frame, no_points, diagnostics);
@@ -41,10 +56,10 @@ bool StereoOptimizer::TrackUsingPointLookup(
   std::vector<Landmark> points;
   points.reserve(point_ids.size());
   for (const int point_id : point_ids) {
-    const Vector3 world = point_lookup(point_id);
-    if (!world.allFinite())
+    const Landmark point = point_lookup(point_id);
+    if (!point.position.allFinite())
       throw std::invalid_argument("Point lookup returned a nonfinite value");
-    points.push_back({world});
+    points.push_back(point);
   }
 
   StereoFrame staged = frame;

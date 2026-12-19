@@ -81,8 +81,7 @@ bool Relocalizer::Recover(const cv::Mat& image, StereoFrame& frame,
           {snapshot.CanonicalPoint(entry.point_ids[match.queryIdx]),
            features[match.trainIdx].pt, -1});
     if (prepare) prepare(proposal);
-    if (optimizer.TrackWithPointLookup(
-            proposal, [&](int id) { return snapshot.Point(id); }) &&
+    if (optimizer.TrackWithSnapshot(proposal, snapshot) &&
         proposal.observations.size() >= 30 &&
         proposal.observations.size() >= .35 * candidate.matches.size()) {
       frame = std::move(proposal);

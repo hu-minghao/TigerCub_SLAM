@@ -26,6 +26,7 @@ class StereoModelContext;
 class ImageGeometry;
 class ObservationBinding;
 class StereoFactorFactory;
+class LocalMapSnapshot;
 using Vector3 = Eigen::Vector3d;
 using Matrix3 = Eigen::Matrix3d;
 struct Camera {
@@ -52,6 +53,8 @@ struct Observation {
 };
 struct Landmark {
   Vector3 position = Vector3::Zero();
+  // Multiplier on the robust objective, independent of patch whitening.
+  float depth_information = 1.f;
 };
 struct StereoFrame {
   int id = 0;
@@ -162,6 +165,8 @@ struct StereoConfig {
   bool monocular = false;
   // Unset enables creation in live mapping when keyframe images are retained.
   std::optional<bool> cross_keyframe_landmarks;
+  std::optional<bool> stereo_depth_filter;
+  std::optional<bool> weak_depth_rescue;
   bool cross_keyframe_association = false;
   bool model_multiview = false;
 };
@@ -319,6 +324,9 @@ class StereoOptimizer {
       TrackingBudget budget = {});
   bool Track(StereoFrame& frame, const std::vector<Landmark>& points,
              PoseDiagnostics* diagnostics = nullptr) const;
+  bool TrackWithSnapshot(StereoFrame& frame, const LocalMapSnapshot& snapshot,
+                         PoseDiagnostics* diagnostics = nullptr,
+                         bool refine_tracked_pose = false) const;
   bool TrackWithPointLookup(StereoFrame& frame,
                             const std::function<Vector3(int)>& point_lookup,
                             PoseDiagnostics* diagnostics = nullptr) const;
@@ -344,7 +352,7 @@ class StereoOptimizer {
 
  private:
   bool TrackUsingPointLookup(StereoFrame& frame,
-                             const std::function<Vector3(int)>& point_lookup,
+                             const std::function<Landmark(int)>& point_lookup,
                              PoseDiagnostics* diagnostics,
                              bool refine_tracked_pose) const;
   bool TryRefineTrackedPose(StereoFrame& frame,

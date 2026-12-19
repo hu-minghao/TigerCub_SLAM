@@ -21,6 +21,36 @@ preintegration: tangent
 
 `use_imu` 必填。将它改为 `false` 即可用同一份配置切回纯视觉。`preintegration` 可省略，默认 `tangent`，也可填 `midpoint`。配置与显式惯性选项冲突时启动报错。未提供配置文件时，保持既有命令行语义，默认纯视觉，`--vislam` 和 `--vislam-midpoint` 仍可显式启用在线融合，单独的 `--imu` 仍表示离线惯性 BA。C++ 调用方可将 `LoadBackendConfig(path, config)` 返回的配置传给 `ProcessEuroc`。
 
+## 跨关键帧建点与弱深度点
+
+在线双目 VI 在保留关键帧图像时默认开启以下三项。可用后端 YAML 或命令行单独控制，命令行优先。实际设置记录在 `run.json`。
+
+| YAML 字段 | 开启参数 | 关闭参数 | 作用 |
+|---|---|---|---|
+| `cross_keyframe_landmarks` | `--cross-keyframe-landmarks` | `--no-cross-keyframe-landmarks` | 用 LK 和 ORB 跨关键帧三角化 |
+| `stereo_depth_filter` | `--stereo-depth-filter` | `--no-stereo-depth-filter` | 按双目几何质量和深度不确定性筛选新点 |
+| `weak_depth_rescue` | `--weak-depth-rescue` | `--no-weak-depth-rescue` | 可靠观测不足时补入弱深度点并降低优化权重 |
+
+关闭跨帧建点仍然保留 VI 滑窗的跨基线关键帧。只关闭保护可复现原先的严格筛选。关闭深度筛选时默认关闭保护，显式指定开启保护会报错。要复现此前完全关闭跨帧建点和筛选的实验，需要同时传 `--no-cross-keyframe-landmarks --no-stereo-depth-filter`。纯视觉沿用旧默认值，筛选随跨帧建点启用，默认关闭保护。
+
+先检查几何有效性和重投影内点条件。深度相对标准差 `r ≥ 0.25` 的双目种子为弱深度点。已有跟踪观测与可靠新点合计不足 40，或少于 75 且不足前一帧观测数的一半时，按 `r` 从小到大补到最多 150 个观测，仍受特征和观测预算限制。首帧沿用原有初始化和权重。观测恢复后重新严格筛选新点。
+
+通过保护机制补入的弱深度点在建点时保存信息倍率 `clamp((0.25 / r)², 0.1, 0.8)`。该倍率乘在 Huber 鲁棒代价上，保留原传感器白化、图像块匹配权重和内点判据。前端位姿细化、VI 滑窗的活动和边界观测、QR 边缘化及稀疏局部 BA 共享相同倍率。PnP 初选仍使用几何一致性。倍率在当前会话按初始深度计算，后续未根据多视角观测重新估计，已有地图归档不保存该倍率。
+
+### EuRoC 回放核对
+
+在 `6cdd979` 基线上，MH_04 开启跨帧建点时在帧 1975 失跟。加入保护后，两次完整输出 2032 帧，前 1975 帧内观测少于 40 个的帧数从 71 降到 1。下表按完整时间戳评估，每列为位置 ATE 的 RMSE，单位为 cm。
+
+| 序列与设置 | 首发相机 | 最终相机 | 高频 IMU |
+|---|---:|---:|---:|
+| MH_04 保护开、跨帧关 | 23.59 | 5.55 | 16.93 |
+| MH_04 保护开、跨帧开 | 18.41 | 6.46 | 13.70 |
+| MH_04 保护开、跨帧开复跑 | 17.08 | 5.93 | 12.37 |
+| MH_01 原版跨帧开 | 6.09 | 2.85 | 5.24 |
+| MH_01 保护开、跨帧开 | 6.80 | 2.73 | 4.58 |
+
+MH_01 初始化后未触发补点。首发误差增大，最终相机和高频 IMU 误差略降。MH_04 第一次开启跨帧建点时在帧 1975 拒绝了一次 VI 视觉更新，下一帧恢复，各次 IMU 输出均为一个连续段。离线并行回放受异步调度影响，不能由单次结果确定普遍精度收益或实时性能。详见[本机回放记录](../../results/weak-depth-final/comparison.md)。
+
 ## 在线时空标定
 
 [GUI 启动脚本](../../scripts/run_vislam_gui.sh) 默认加载 [vislam-online-calibration.yaml](../../config/vislam-online-calibration.yaml)。无界面运行可通过 `--config config/vislam-online-calibration.yaml` 选择同一配置。以下字段放在后端 YAML 的顶层，修改后重新启动程序。

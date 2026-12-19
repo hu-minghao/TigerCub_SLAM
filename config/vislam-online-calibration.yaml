@@ -1,5 +1,9 @@
 # Stereo VI. The 2 Hz calibration steps run inside joint window updates.
 use_imu: true
+cross_keyframe_landmarks: true
+stereo_depth_filter: true
+# VI defaults to rescue when filtering is active. Uncomment for strict rejection.
+# weak_depth_rescue: false
 preintegration: tangent
 # Multipliers on the four densities from imu0/sensor.yaml, before squaring.
 gyro_noise_scale: 1.0

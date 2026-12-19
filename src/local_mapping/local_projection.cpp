@@ -299,8 +299,7 @@ int RecentMapTracker::Refine(
   if (added.size() < minimum_added) return finish(0);
   prepare(merged);
   PoseDiagnostics diagnostics;
-  if (!optimizer.TrackWithPointLookup(
-          merged, [&](int id) { return snapshot.Point(id); }, &diagnostics) ||
+  if (!optimizer.TrackWithSnapshot(merged, snapshot, &diagnostics) ||
       (merged.pose.Center() - current.pose.Center()).norm() >= (recovery_pose ? .3 : .1) ||
       Eigen::AngleAxisd(merged.pose.rotation *
                         current.pose.rotation.transpose())

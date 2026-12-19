@@ -40,6 +40,7 @@ struct OnlineVislam::Impl {
   struct Input {
     struct Point {
       Vector3 position;
+      float depth_information = 1.f;
       bool external = false, single = false;
     };
     LocalMapToken token;
@@ -297,6 +298,7 @@ struct OnlineVislam::Impl {
         if (inserted.second) {
           auto& track = geometry.tracks.emplace_back();
           track.point = obs.point;
+          track.depth_information = map.points.at(obs.point).depth_information;
           track.position = local_from_map.Transform(
               calibration.scale * map.points.at(obs.point).position);
         }
@@ -831,6 +833,7 @@ void OnlineVislam::Prepare(LocalMappingBackend& backend, LateBirths late) {
       if (!inserted) continue;
       auto& point = slot->second;
       point.position = map.points.at(obs.point).position;
+      point.depth_information = map.points.at(obs.point).depth_information;
       if (!v.initial_alignment) continue;
       const auto observers = backend.BoundedObservers(obs.point, 128);
       point.single = observers && observers->size() == 1;

@@ -1,3 +1,4 @@
+#include "tiger_vslam/depth_loss.h"
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
 
@@ -83,17 +84,16 @@ bool OptimizePoseImpl(const StereoFactorFactory& factory, CameraPose& pose,
                       const std::vector<Observation>& observations,
                       const std::vector<Landmark>& points, int iterations) {
   Variables variables(pose);
-  ceres::HuberLoss loss(1.0);
-  ceres::Problem::Options problem_options;
-  problem_options.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-  ceres::Problem problem(problem_options);
+  ceres::Problem problem;
   for (const auto& observation : observations) {
     if (observation.point < 0) continue;
     // Ceres holds these blocks constant; it never modifies the shared map.
     double* point =
         const_cast<double*>(points.at(observation.point).position.data());
-    problem.AddResidualBlock(factory.MakeCost(observation).release(), &loss,
-                             variables.data.data(), point);
+    problem.AddResidualBlock(
+        factory.MakeCost(observation).release(),
+        DepthWeightedHuber(1., points.at(observation.point).depth_information),
+        variables.data.data(), point);
     problem.SetParameterBlockConstant(point);
   }
   ceres::Solver::Options options;
@@ -361,6 +361,9 @@ bool StereoOptimizer::Bundle(
   for (int keyframe : keyframes) data.poses.push_back(frames[keyframe].pose);
   data.features = std::move(features);
   data.positions = std::move(positions);
+  data.depth_information.reserve(slot_points.size());
+  for (int id : slot_points)
+    data.depth_information.push_back(points[id].depth_information);
   bool any_stereo = false;
   for (size_t i = begin; i < keyframes.size() && !any_stereo; ++i)
     for (const auto& observation : frames[keyframes[i]].observations)

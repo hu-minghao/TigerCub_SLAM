@@ -99,6 +99,7 @@ LocalBundleSelection SelectLocalBundle(const std::vector<StereoFrame>& frames,
                    .first;
           s.point_ids.push_back(o.point);
           s.data.positions.push_back(points[o.point].position);
+          s.data.depth_information.push_back(points[o.point].depth_information);
         }
         s.data.features[i].emplace_back(it->second, o);
         s.observation_indices[i].push_back(observation_index);
@@ -198,7 +199,8 @@ bool OptimizeLocalBundle(const StereoFactorFactory& factory,
   if (dense) {
     std::vector<StereoFrame> compact(s.frame_ids.size());
     std::vector<Landmark> compact_points;
-    for (const auto& p : s.data.positions) compact_points.push_back({p});
+    for (size_t i = 0; i < s.data.positions.size(); ++i)
+      compact_points.push_back({s.data.positions[i], s.data.depth_information.at(i)});
     for (size_t i = 0; i < compact.size(); ++i) {
       compact[i].id = static_cast<int>(i);
       compact[i].pose = s.data.poses[i];
