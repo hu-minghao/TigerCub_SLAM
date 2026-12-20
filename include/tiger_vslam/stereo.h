@@ -81,8 +81,8 @@ struct PipelineHooks {
   std::function<void(const TrackingResult&)> tracking;
   // Offline benchmarking is opt-in and only available without subscribers.
   bool offline_imu = false;
-  // Independent packet-clock replay. Called on the
-  // odometry worker, never under the map lock. Do not block this callback.
+  // Ordered on a dedicated subscriber thread, independent of propagation
+  // and logging. A slow subscriber delays its own delivery. Stop drains it.
   ImuOdometryCallback imu_odometry;
   // Optional playback control. Negative pauses, zero runs unpaced.
   std::function<double()> imu_playback_speed;

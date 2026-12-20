@@ -174,6 +174,9 @@ void AdmissionAndAtomicPromotion() {
             backend.Read().points[0].position == original &&
             backend.Read().frames[1].pose.translation == ordinary.pose.translation,
         "Invalid VISLAM write partially changed map geometry");
+  Check(!backend.CommitVislamGeometry(token, poses, {{0, adjusted, 1.5f}}) &&
+            backend.Read().points[0].position == original,
+        "Invalid depth promotion partially installed geometry");
   Check(backend.CommitVislamGeometry(token, poses, {{0, adjusted}}) &&
             backend.Read().points[0].position == adjusted &&
             backend.Read().frames[1].from_anchor.translation == Vector3(.75, 0, 0) &&

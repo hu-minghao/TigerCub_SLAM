@@ -296,7 +296,85 @@ void PlaybackTest(const std::filesystem::path& dir) {
   paused.WaitForImage(start + 3 * tick);
   paused.Stop();
   Check(out.size() == 3, "Paused IMU step crossed the requested boundary");
+
+  out.clear();
+  ImuPlayback shifted(imu, [&](const auto& s) { out.push_back(s); },
+                      [] { return -1.; });
+  shifted.Correct(start, state, 1, start + 3 * tick - 1);
+  shifted.WaitForImage(start + 3 * tick - 1);
+  shifted.Correct(start + 3 * tick + 1, state, 1, start + 3 * tick + 1);
+  shifted.Stop();
+  Check(out.size() == 3 && out.back().timestamp_ns == start + 3 * tick &&
+            out.back().last_update_ns == start,
+        "Clock adjustment at the last image skipped a physical IMU packet");
 }
+void IndependentClock(const std::filesystem::path& dir) {
+  ImuData imu(dir);
+  constexpr int64_t start = 1000000000, tick = 5000000;
+  State state;
+  state.BiasValues().head<3>() = Vector3(.01, -.02, .04);
+  // Hold the first callback for more than 500 ms of sensor time. The other
+  // sink and the clock must make progress without any image request.
+  for (bool slow_log : {false, true}) {
+    std::promise<void> release, ready;
+    auto gate = release.get_future();
+    auto progress = ready.get_future();
+    std::vector<ImuOdometrySample> slow, fast;
+    ImuOdometryCallback blocked = [&](const auto& s) {
+      if (slow.empty()) gate.wait_for(std::chrono::seconds(3));
+      slow.push_back(s);
+    };
+    ImuOdometryCallback independent = [&](const auto& s) {
+      fast.push_back(s);
+      if (fast.size() == 120) ready.set_value();
+    };
+    ImuPlayback clock(imu, slow_log ? independent : blocked, {},
+                      slow_log ? blocked : independent);
+    clock.Correct(start, state, 1, start + 120 * tick);
+    const auto result = progress.wait_for(std::chrono::seconds(2));
+    const auto head = clock.Latest();
+    release.set_value();
+    clock.Stop();
+    Check(result == std::future_status::ready && head && head->InertialOnly() &&
+              head->timestamp_ns == start + 120 * tick && slow.size() == 120 &&
+              fast.size() == 120 && !fast[99].InertialOnly() &&
+              fast[100].InertialOnly(),
+          "Slow sink, stale anchor or 400 ms barrier blocked propagation");
+    for (size_t i = 0; i < fast.size(); ++i) {
+      const auto& s = fast[i];
+      Check(s.timestamp_ns == start + int64_t(i + 1) * tick &&
+                s.timestamp_ns == slow[i].timestamp_ns &&
+                s.published_steady_ns == slow[i].published_steady_ns &&
+                s.scheduled_steady_ns <= s.received_steady_ns &&
+                s.received_steady_ns <= s.published_steady_ns &&
+                s.published_steady_ns <= s.dispatched_steady_ns,
+            "Sink lost or reordered a packet or its timestamp");
+    }
+  }
+
+  // Replay past the live history capacity using the original file. A
+  // delayed correction must catch up without republishing the past.
+  std::vector<ImuOdometrySample> received;
+  ImuPlayback stepped(imu, [&](const auto& s) { received.push_back(s); },
+                      [] { return -1.; });
+  const auto end = start + 1300 * tick;
+  stepped.Correct(start, state, 1, end);
+  stepped.WaitForImage(start + 1200 * tick);
+  state.Velocity().x() = 1.;
+  stepped.Correct(start + 10 * tick, state, 1, end);
+  stepped.WaitForImage(start + 1201 * tick);
+  const auto delayed = stepped.Latest();
+  state.Velocity().setZero();
+  stepped.Correct(start + 1200 * tick, state, 1, end);
+  stepped.WaitForImage(start + 1202 * tick);
+  stepped.Stop();
+  Check(delayed && delayed->InertialOnly() &&
+            std::abs(delayed->odom_from_body.translation.x() - 5.955) < 1e-8 &&
+            received.size() == 1202 && !received.back().InertialOnly() &&
+            received.back().odom_from_body.translation.norm() < 1e-8,
+        "Long delay lost history, duplicated publication or failed to recover");
+}
+
 void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
   std::filesystem::create_directories(dir / "imu0");
   std::ofstream(dir / "imu0/sensor.yaml")
@@ -508,12 +586,12 @@ void OdometryRebase() {
   raw.velocity.setZero();
   raw.timestamp_ns += 60000000000LL;
   const auto settled = frame.Project(raw);
-  Check(settled.gravity_from_odom.rotation.isIdentity(2e-6) &&
+  Check(settled.gravity_from_odom.rotation.isApprox(
+            again.gravity_from_odom.rotation) &&
             settled.odom_from_body.translation.isApprox(
                 again.odom_from_body.translation),
-        "Releveling must keep the current IMU position fixed");
-  // Recover the residual offset only while moving. Even an unusually
-  // large accumulated offset must not cause a sudden position correction.
+        "Gravity refit changed the odometry axes while stationary");
+  // An origin correction must never be mistaken for physical motion.
   OdometryFrame recovery;
   const CameraPose shift{Matrix3::Identity(), Vector3(.1, 0, 0)};
   recovery.Rebase(shift, 0);
@@ -522,17 +600,17 @@ void OdometryRebase() {
   test.timestamp_ns = 1000000000;
   Check(recovery.Project(test).odom_from_body.translation.isApprox(
             stopped.odom_from_body.translation),
-        "Releveling introduced motion at rest");
+        "Rebase introduced motion at rest");
   test.velocity = Vector3::UnitX();
   test.timestamp_ns += 5000000;
   test.odom_from_body.translation.x() += .005;
   const auto moving = recovery.Project(test);
-  Check(std::abs(moving.odom_from_body.translation.x() - .00505) < 1e-10 &&
+  Check(std::abs(moving.odom_from_body.translation.x() - .005) < 1e-10 &&
             (moving.gravity_from_odom.Transform(
                  moving.odom_from_body.translation) -
              test.odom_from_body.translation)
                     .norm() < 1e-10,
-        "Distance correction exceeded the travel limit or lost its inverse");
+        "Rebase changed physical travel or lost its inverse");
 }
 void DelayedCorrection() {
   ImuOdometry odom;
@@ -559,6 +637,19 @@ void DelayedCorrection() {
   Check(!odom.Correct(packet(21), state, 1) &&
             !odom.Correct(packet(19), state, 3),
         "Reject retired segments and overlapping restarts");
+  for (int k = 21; k <= 1300; ++k)
+    Check(bool(odom.Push(packet(k))), "Stale update or history eviction stopped IMU");
+  Check(!odom.Correct(packet(30), state, 2) && odom.Push(packet(1301)) &&
+            odom.Correct(packet(1299), state, 2),
+        "Evicted correction corrupted live propagation");
+  const auto fresh = odom.Push(packet(1302));
+  Check(fresh && !fresh->InertialOnly() &&
+            std::abs(fresh->odom_from_body.translation.x() - .015) < 1e-10,
+        "Recent anchor did not recover from inertial-only mode");
+  auto bad = packet(1303);
+  bad.gyro[0] = std::numeric_limits<double>::quiet_NaN();
+  Check(!odom.Push(bad) && !odom.Push(packet(1304)),
+        "Nonfinite measurement did not invalidate propagation");
 }
 void ContinuousAccelBias(size_t recent = 0) {
   VislamWindow window;
@@ -620,6 +711,7 @@ int main(int argc, char** argv) {
     Check(argc == 2, "Expected test directory");
     CalibrationTest(argv[1], false);
     PlaybackTest(argv[1]);
+    IndependentClock(argv[1]);
     CalibrationTest(argv[1], true);
     TestVislamWindow();
     ContinuousAccelBias();

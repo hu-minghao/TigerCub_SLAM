@@ -5,6 +5,28 @@
 #include "tiger_vslam/vislam_window.h"
 
 namespace keyframe::inertial {
+// A temporal landmark can constrain depth without a right image. Require
+// a third view to check the two-view triangulation, including after pruning.
+bool WindowGeometry::HasDepth(const WindowTrack& t,
+                              const std::deque<WindowFrame>& live) const {
+  if (t.HasStereo()) return true;
+  if (t.observations.empty() || t.observations.size() + t.boundary.size() < 3)
+    return false;
+  const auto ray = [&](const State& state) -> Vector3 {
+    return (t.position - state.Position() -
+            state.Rotation() * body_from_camera.translation).normalized();
+  };
+  const auto latest = ray(live.at(t.observations.back().first).state);
+  const auto separated = [&](const State& state) {
+    return (ray(state) - latest).squaredNorm() >= .01 * .01;
+  };
+  for (const auto& view : t.observations)
+    if (separated(live.at(view.first).state)) return true;
+  for (const auto& view : t.boundary)
+    if (separated(fixed_states.at(view.first))) return true;
+  return false;
+}
+
 // Bound the leverage of correlated fixed poses. Prefer a stereo view for
 // depth, then maximize the minimum angular separation from the selected
 // bearings and the latest live bearing. Work in the metric gravity frame.
@@ -22,6 +44,13 @@ void WindowGeometry::SelectBoundary(WindowTrack& track, const State& latest,
   for (const auto& view : views)
     rays.push_back(bearing(fixed_states.at(view.first)));
   const size_t limit = std::min(views.size(), room);
+  // Suppress clusters of highly correlated fixed views in long tracks.
+  // The angular extent sets the spacing, so wide turns can keep several
+  // genuinely independent baselines. Held-out pixels still gate writeback.
+  double span2 = 0;
+  for (const auto& ray : rays)
+    span2 = std::max(span2, (live - ray).squaredNorm());
+  const double spacing2 = std::max(.005 * .005, span2 / 36.);
   size_t count = 0;
   while (count < limit) {
     size_t best = count;
@@ -31,7 +60,7 @@ void WindowGeometry::SelectBoundary(WindowTrack& track, const State& latest,
       for (size_t k = 0; k < count; ++k)
         separation = std::min(separation, (rays[j] - rays[k]).squaredNorm());
       // Preserve one anchor even at rest, suppress near-duplicate views.
-      if (count && separation < .005 * .005) continue;
+      if (count && separation < spacing2) continue;
       if (!count && views[j].second.right >= 0) separation += 5.;
       if (separation > score) {
         score = separation;

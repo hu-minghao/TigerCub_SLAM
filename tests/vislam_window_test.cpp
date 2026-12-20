@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "../src/frontend/vi_translation_recovery.h"
 #include "../src/optimization/vislam_factors.h"
 #include "../src/optimization/vislam_rig.h"
 #include "tiger_vslam/stereo_factor_factory.h"
@@ -29,6 +30,32 @@ void RestartUncertainty() {
   Check(p && std::abs((*p)(0, 0) - 5e-6) < 1e-14 &&
             std::abs((*p)(3, 3) - .0025) < 1e-14,
         "Restart must marginalize calibration, not condition it to zero");
+  prior.root(16, 16) = prior.root(17, 17) = 1000;
+  prior.reference.resize(2);
+  prior.reference[1].BiasValues()[0] = .01;
+  prior.offset = Eigen::VectorXd::Zero(28);
+  prior.offset[15] = 1.;
+  prior.offset[21] = -.5;
+  GyroHistory history;
+  history.Capture(prior, 1000000000, 1200000000);
+  prior.reference[1].BiasValues()[0] = .02;
+  history.Capture(prior, 1600000000, 1800000000);
+  VislamWindow rebuilt;
+  rebuilt.bias_center.tail<3>().setConstant(.12);
+  Check(!history.Restore(rebuilt, 1220000000, .001),
+        "Replayed IMU interval was also included in the gyro prior");
+  Check(history.Restore(rebuilt, 1800000000, .001) &&
+            std::abs(rebuilt.bias_center[0] - .008) < 1e-12 &&
+            rebuilt.bias_center.tail<3>().isConstant(.12) &&
+            std::abs((*rebuilt.restart_covariance)(0, 0) - 5.84e-6) < 1e-12 &&
+            (*rebuilt.restart_covariance)(3, 3) == .25,
+        "Refit lost marginal mean, calibration uncertainty or random walk");
+  Check(!history.Restore(rebuilt, 2000000000, .001),
+        "Duplicated a retained gyro marginal");
+  rebuilt.restart_covariance.reset();
+  rebuilt.prior = prior;
+  Check(!history.Restore(rebuilt, 2000000000, .001),
+        "Restored overlapping gyro marginal alongside the old QR");
   prior.root(18, 18) = 0;
   Check(!prior.BiasCovariance(), "Unobservable restart prior accepted");
 }
@@ -44,6 +71,11 @@ void Cadence() {
             cadence.JointDue(start + 400000000, 15) &&
             !cadence.JointDue(start + 410000000, 15),
         "A discontinuity caused catch-up solves or lost the first update");
+  WindowCadence ten;
+  for (int i = 0; i < 80; ++i)
+    Check(ten.JointDue(start + i * 50000000LL - (i % 2) * 128, 10) ==
+              (i % 2 == 0),
+          "10 Hz schedule must alternate full and conditional updates");
   for (int hz : {0, 20, 30}) {
     WindowCadence every;
     for (int i = 0; i < 20; ++i)
@@ -241,6 +273,28 @@ void PartialSchur() {
         "Mixed prior differs from dense Schur complement");
 }
 
+void TemporalDepth() {
+  VislamWindow window;
+  WindowGeometry geometry;
+  WindowTrack track;
+  track.position = Vector3(0, 0, 5);
+  Observation pixel;
+  pixel.right = -1;
+  for (size_t i = 0; i < 3; ++i) {
+    auto& frame = window.frames.emplace_back();
+    frame.state.SetPose(Matrix3::Identity(), Vector3::Zero());
+    track.observations.emplace_back(i, pixel);
+  }
+  Check(!geometry.HasDepth(track, window.frames), "Depth from a static track");
+  window.frames[0].state.SetPose(Matrix3::Identity(), {.2, 0, 0});
+  Check(geometry.HasDepth(track, window.frames), "Missed temporal baseline");
+  track.observations.erase(track.observations.begin());
+  Check(!geometry.HasDepth(track, window.frames), "Lost baseline stayed active");
+  geometry.fixed_states.push_back(window.frames[0].state);
+  track.boundary.emplace_back(0, pixel);
+  Check(geometry.HasDepth(track, window.frames), "Missed boundary baseline");
+}
+
 void FixedBoundaryAndOutliers() {
   StereoFactorFactory factory(camera);
   VislamWindow w;
@@ -306,6 +360,52 @@ void FixedBoundaryAndOutliers() {
         "Fixed poses, rejected boundary pixels or capacity violated");
 }
 
+void RebuildVelocity() {
+  State start;
+  start.SetPose(Eigen::AngleAxisd(.4, Vector3::UnitY()).toRotationMatrix(),
+                {2., 3., 4.});
+  const Vector3 speed{.6, -.4, .2};
+  start.Velocity() = speed;
+  Preintegration edge;
+  edge.dt = .35;
+  edge.position = {.01, .08, -.58};
+  const auto end = Propagate(start, edge, VislamWindow::Gravity());
+  start.Velocity().setConstant(99.);
+  Check(VislamWindow::InitialVelocity(start, end, edge).isApprox(speed, 1e-12),
+        "Refit reused stale velocity or used the wrong gravity frame");
+}
+
+void TranslationRecovery() {
+  StereoFactorFactory factory(camera);
+  StereoFrame frame;
+  frame.pose.translation.x() = .2;
+  for (int i = 0; i < 18; ++i) {
+    const float u = 320 + i;
+    frame.observations.push_back({i, {u, i < 12 ? 240.f : 260.f}, u - 10});
+  }
+  const auto inlier = [&](const CameraPose& pose, const Observation& obs) {
+    return factory.Inlier(pose, obs, {{obs.point * .01, 0, 4}}, 2.5);
+  };
+  const CameraPose predicted{};
+  auto test = frame;
+  test.observations.erase(test.observations.begin());
+  Check(!RecoverViTranslation(test, predicted, 1., inlier) &&
+            test.observations.size() == 17 && test.pose.translation.x() == .2,
+        "A rejected IMU hypothesis changed the visual result");
+  test = frame;
+  test.status = "relocalized";
+  Check(!RecoverViTranslation(test, predicted, 1., inlier),
+        "IMU prediction overrode relocalization");
+  test = frame;
+  test.pose.rotation = Eigen::AngleAxisd(.1, Vector3::UnitZ()).toRotationMatrix();
+  Check(!RecoverViTranslation(test, predicted, 1., inlier) &&
+            !RecoverViTranslation(frame, predicted, .4, inlier),
+        "Inconsistent rotation or sub-threshold metric displacement");
+  Check(RecoverViTranslation(frame, predicted, 1., inlier) &&
+            frame.observations.size() == 12 && frame.pose.translation.isZero(),
+        "Pixel-supported translation recovery failed");
+}
+
 void BoundaryConsistency() {
   WindowGeometry geometry;
   State latest;
@@ -340,6 +440,19 @@ void BoundaryConsistency() {
   geometry.SelectBoundary(spread, latest, 8);
   Check(spread.boundary.size() == 5 && spread.validation.empty(),
         "Distinct baselines should survive up to the pixel budget");
+
+  WindowTrack clustered;
+  clustered.position = t.position;
+  for (int i = 0; i < 5; ++i) {
+    geometry.fixed_states[i].SetPose(Matrix3::Identity(), {.4 + .03 * i, 0, 0});
+    clustered.boundary.emplace_back(i, Observation{});
+  }
+  geometry.fixed_states[5].SetPose(Matrix3::Identity(), {-1., 0, 0});
+  clustered.boundary.emplace_back(5, Observation{});
+  geometry.SelectBoundary(clustered, latest, 8);
+  Check(clustered.boundary.size() == 2 && clustered.validation.size() == 4 &&
+            clustered.boundary[0].first == 5 && clustered.boundary[1].first == 4,
+        "Clustered bearings crowded out the opposite baseline");
 
   StereoFactorFactory factory(camera);
   VislamWindow w;
@@ -624,7 +737,10 @@ void TestVislamWindow() {
   StoppedBaseline();
   Jacobians();
   PartialSchur();
+  TemporalDepth();
   FixedBoundaryAndOutliers();
+  RebuildVelocity();
+  TranslationRecovery();
   BoundaryConsistency();
   TemporaryWeakBias();
   MixedWindow();

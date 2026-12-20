@@ -212,8 +212,8 @@ void TrajectoryView::AppendImu(const std::vector<ImuOdometrySample>& samples,
         imu_points_.back().reference == sample.reference_frame &&
         imu_points_.back().segment == sample.segment)
       imu_points_.pop_back();
-    imu_points_.push_back(
-        {sample.reference_frame, sample.reference_from_body, sample.segment});
+    imu_points_.push_back({sample.reference_frame, sample.reference_from_body,
+                           sample.segment, sample.InertialOnly()});
     if (imu_points_.size() > 12000) imu_points_.pop_front();
   }
   QString label = "IMU";
@@ -230,6 +230,8 @@ void TrajectoryView::AppendImu(const std::vector<ImuOdometrySample>& samples,
       label += QString(" %1 Hz").arg(1e9 * (imu_arrivals_.size() - 1) / span, 0,
                                      'f', 1);
   }
+  if (!imu_points_.empty() && imu_points_.back().inertial_only)
+    label += " · 纯惯性推算";
   if (imu_visible_ && (!samples.empty() || label != imu_label_)) update();
   imu_label_ = label;
 }

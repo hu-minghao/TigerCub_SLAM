@@ -6,19 +6,31 @@
 
 namespace keyframe {
 namespace {
-// ImuOdometry refuses propagation beyond 500 ms without a valid anchor.
-// Bound file replay before this point instead of extrapolating indefinitely.
-constexpr int64_t kMaxLeadNs = 400000000;
 constexpr auto kControlPoll = std::chrono::milliseconds(5);
+
+int64_t SteadyNs(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch())
+      .count();
+}
 }  // namespace
 
 ImuPlayback::ImuPlayback(const ImuData& imu, ImuOdometryCallback publish,
-                         std::function<double()> speed)
+                         std::function<double()> speed, ImuOdometryCallback record)
     : imu_(imu),
       packets_(imu.packets()),
-      publish_(std::move(publish)),
       speed_(std::move(speed)),
-      thread_(&ImuPlayback::Run, this) {}
+      subscriber_(std::move(publish)),
+      recorder_(std::move(record)) {
+  try {
+    for (auto* sink : {&subscriber_, &recorder_})
+      if (sink->consume)
+        sink->worker = std::thread(&ImuPlayback::Drain, this, std::ref(*sink));
+    thread_ = std::thread(&ImuPlayback::Run, this);
+  } catch (...) {
+    Stop();
+    throw;
+  }
+}
 
 ImuPlayback::~ImuPlayback() {
   try {
@@ -32,6 +44,13 @@ void ImuPlayback::Check() const {
   if (error_) std::rethrow_exception(error_);
 }
 
+void ImuPlayback::Fail() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!error_) error_ = std::current_exception();
+  stopping_ = true;
+  changed_.notify_all();
+}
+
 void ImuPlayback::Stop() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -39,38 +58,99 @@ void ImuPlayback::Stop() {
     changed_.notify_all();
   }
   if (thread_.joinable()) thread_.join();
+  for (auto* sink : {&subscriber_, &recorder_})
+    if (sink->worker.joinable()) sink->worker.join();
   Check();
+  if (subscriber_.missed || recorder_.missed)
+    throw std::runtime_error("IMU output overflow: callback=" +
+                             std::to_string(subscriber_.missed) + " log=" +
+                             std::to_string(recorder_.missed));
+}
+
+void ImuPlayback::Drain(Sink& sink) {
+  try {
+    for (;;) {
+      std::unique_lock<std::mutex> lock(mutex_);
+      changed_.wait(lock, [&] { return stopping_ || sink.size; });
+      if (!sink.size) return;
+      auto sample = sink.ring[sink.head];
+      sink.head = (sink.head + 1) % sink.ring.size();
+      --sink.size;
+      lock.unlock();
+      sample.dispatched_steady_ns = SteadyNs(Clock::now());
+      sink.consume(sample);
+    }
+  } catch (...) {
+    Fail();
+  }
+}
+
+void ImuPlayback::ResetLocked() {
+  ++revision_;
+  propagation_.reset();
+  latest_.reset();
+  changed_.notify_all();
 }
 
 void ImuPlayback::Invalidate() {
   std::lock_guard<std::mutex> lock(mutex_);
-  propagation_.reset();
-  changed_.notify_all();
+  ResetLocked();
 }
 
 void ImuPlayback::Correct(int64_t time_ns, const inertial::State& state,
                           uint64_t segment, int64_t end_ns,
                           const std::optional<CameraPose>& rebase,
                           const ImuDisplayAnchor& display) {
-  const auto at = imu_.At(time_ns);
-  std::lock_guard<std::mutex> lock(mutex_);
+  ImuPropagation candidate{imu_.At(time_ns), state};
+  if (!candidate.Valid()) throw std::logic_error("Invalid IMU playback state");
+  size_t cursor = std::upper_bound(
+      packets_.begin(), packets_.end(), time_ns,
+      [](int64_t t, const ImuSample& s) { return t < s.timestamp; }) - packets_.begin();
+  std::unique_lock<std::mutex> lock(mutex_);
   Check();
   if (stopping_ || segment < segment_ ||
       (segment == segment_ && propagation_ && time_ns <= anchor_))
     return;
   if (!propagation_ || segment != segment_) {
-    propagation_ = std::make_unique<ImuOdometry>();
     frame_ = {};
+    latest_.reset();
     segment_ = segment;
-    next_ = std::upper_bound(
-                packets_.begin(), packets_.end(), time_ns,
-                [](int64_t t, const ImuSample& s) { return t < s.timestamp; }) -
-            packets_.begin();
+    next_ = cursor;
     requested_ = clock_ns_ = time_ns;
     deadline_ = Clock::now();
+  } else {
+    // Immutable input allows arbitrarily late corrections without locking
+    // the packet clock during re-integration. Catch up again if it moved.
+    const auto revision = revision_;
+    // A positive clock update at the last camera can extend the previous
+    // end of playback across a physical packet. Publish it on the old state
+    // before installing the new anchor, including in single-step mode.
+    if (cursor > next_ && time_ns > end_ && time_ns <= end_ns) {
+      end_ = end_ns;
+      requested_ = time_ns;
+      changed_.notify_all();
+      changed_.wait(lock, [&] {
+        return stopping_ || revision != revision_ || next_ >= cursor;
+      });
+      Check();
+      if (stopping_ || revision != revision_) return;
+    }
+    while (cursor < next_) {
+      const auto end = next_;
+      lock.unlock();
+      for (; cursor < end; ++cursor)
+        if (!candidate.Advance(packets_[cursor]))
+          throw std::logic_error("Invalid interval in IMU correction");
+      lock.lock();
+      Check();
+      if (stopping_ || revision != revision_) return;
+    }
+    if (cursor > next_)
+      throw std::logic_error("IMU correction ahead of packet clock");
   }
-  if (!propagation_->Correct(at, state, segment))
-    throw std::logic_error("Invalid IMU playback correction");
+  // Install navigation, gravity rebase and display anchor as one revision.
+  propagation_ = candidate;
+  ++revision_;
   if (rebase) frame_.Rebase(*rebase, std::max(time_ns, last_sent_));
   display_ = display;
   anchor_ = time_ns;
@@ -80,7 +160,12 @@ void ImuPlayback::Correct(int64_t time_ns, const inertial::State& state,
 
 bool ImuPlayback::HasReached(int64_t time_ns) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return propagation_ && !sending_ && last_sent_ >= time_ns;
+  return propagation_ && last_sent_ >= time_ns;
+}
+
+std::optional<ImuOdometrySample> ImuPlayback::Latest() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return latest_;
 }
 
 int64_t ImuPlayback::PredictionAgeNs() const {
@@ -93,11 +178,8 @@ void ImuPlayback::WaitForImage(int64_t time_ns) {
   requested_ = time_ns;
   changed_.notify_all();
   changed_.wait(lock, [&] {
-    return error_ || stopping_ || !propagation_ ||
-           (next_ < packets_.size() &&
-            packets_[next_].timestamp - anchor_ > kMaxLeadNs) ||
-           (!sending_ && (next_ == packets_.size() ||
-                          packets_[next_].timestamp > std::min(time_ns, end_)));
+    return error_ || stopping_ || !propagation_ || next_ == packets_.size() ||
+           packets_[next_].timestamp > std::min(time_ns, end_);
   });
   Check();
 }
@@ -115,16 +197,16 @@ void ImuPlayback::Run() {
       const double speed = speed_ ? speed_() : 1.;
       if (!std::isfinite(speed))
         throw std::invalid_argument("Nonfinite IMU playback rate");
-      // A single step while paused may release exactly one image interval.
-      if ((speed <= 0 && packet.timestamp > requested_) ||
-          packet.timestamp - anchor_ > kMaxLeadNs) {
+      // Only explicit pause/step or unpaced file playback is camera driven.
+      if (speed <= 0 && packet.timestamp > requested_) {
         changed_.wait_for(lock, kControlPoll);
         deadline_ = Clock::now();
         continue;
       }
+      // A file gap is known before sleeping. Do not wait out a missing
+      // interval, especially when the next valid packet is minutes away.
       if (packet.timestamp - clock_ns_ > 20000000) {
-        propagation_.reset();
-        changed_.notify_all();
+        ResetLocked();
         continue;
       }
       const auto period = std::chrono::nanoseconds(
@@ -139,10 +221,8 @@ void ImuPlayback::Run() {
       deadline_ = now - due > period ? now : due;
       clock_ns_ = packet.timestamp;
       ++next_;
-      auto raw = propagation_->Push(packet);
-      if (!raw) {
-        propagation_.reset();
-        changed_.notify_all();
+      if (!propagation_->Advance(packet)) {
+        ResetLocked();
         continue;
       }
       // A new segment can start behind the old propagation head.
@@ -150,29 +230,33 @@ void ImuPlayback::Run() {
         changed_.notify_all();
         continue;
       }
-      auto sample = frame_.Project(*raw);
-      // Before Project(), raw is T_GB. Re-express it at its own VI anchor
-      // so a later loop correction can move the displayed segment with cam0.
+      const auto raw = propagation_->Sample(anchor_, segment_);
+      auto sample = frame_.Project(raw);
       sample.reference_frame = display_.frame;
       sample.reference_from_body =
-          Compose(display_.camera_from_gravity, raw->odom_from_body);
+          Compose(display_.camera_from_gravity, raw.odom_from_body);
       sample.reference_from_body.translation /= display_.scale;
+      sample.scheduled_steady_ns = SteadyNs(due);
+      sample.received_steady_ns = SteadyNs(now);
+      sample.published_steady_ns = SteadyNs(Clock::now());
       last_sent_ = packet.timestamp;
-      sending_ = true;
-      lock.unlock();
-      sample.published_steady_ns =
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              Clock::now().time_since_epoch())
-              .count();
-      publish_(sample);
-      lock.lock();
-      sending_ = false;
+      latest_ = sample;
+      for (auto* sink : {&subscriber_, &recorder_}) {
+        if (!sink->consume) continue;
+        // Never let a stalled consumer block propagation or its peer.
+        // Report any overwritten records explicitly at shutdown.
+        if (sink->size == sink->ring.size()) {
+          ++sink->missed;
+          sink->head = (sink->head + 1) % sink->ring.size();
+          --sink->size;
+        }
+        sink->ring[(sink->head + sink->size) % sink->ring.size()] = sample;
+        ++sink->size;
+      }
       changed_.notify_all();
     }
   } catch (...) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    error_ = std::current_exception();
-    changed_.notify_all();
+    Fail();
   }
 }
 }  // namespace keyframe

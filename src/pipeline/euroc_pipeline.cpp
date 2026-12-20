@@ -816,6 +816,17 @@ static void ProcessStereo(const StereoSequence& reader,
     }
     diagnostics.new_points =
         static_cast<int>(result.point_count - result.point_count_before);
+    if (vislam) {
+      // Use the same committed extrinsics as IMU replay, including the
+      // working camera rectification. Never publish a tentative rig update.
+      const auto bc = vislam->BodyFromCamera();
+      Eigen::Matrix4d body_from_camera = Eigen::Matrix4d::Identity();
+      body_from_camera.topLeftCorner<3, 3>() = bc.rotation;
+      body_from_camera.topRightCorner<3, 1>() = bc.translation;
+      result.online_pose = MakeOnlinePoseSample(
+          result.committed, result.odometry_pose, body_from_camera,
+          result.token, result.correction.epoch);
+    }
     diagnostics.online_pose = std::move(result.online_pose);
     measure(Stage::kHooksOutput, [&] {
       if (online_log)

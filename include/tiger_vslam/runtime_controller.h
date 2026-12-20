@@ -1,5 +1,6 @@
 #ifndef TIGER_VSLAM_RUNTIME_CONTROLLER_H_
 #define TIGER_VSLAM_RUNTIME_CONTROLLER_H_
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -65,6 +66,8 @@ class RuntimeController {
   // Single UI consumer. Only the display copy may be dropped.
   std::vector<ImuOdometrySample> imu_display_;
   bool imu_started_ = false;
+  // The packet clock must not contend with GUI snapshot/display work.
+  std::atomic<double> imu_speed_{-1.};
   std::thread worker_;
 };
 }  // namespace keyframe

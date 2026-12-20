@@ -20,6 +20,16 @@ class OdometryFrame {
   std::optional<int64_t> last_ns_;
 };
 
+// A private integration cursor per live or replayed trajectory. Its owner
+// installs the whole cursor only after catching up to the propagation head.
+struct ImuPropagation {
+  ImuSample previous;
+  inertial::State state;
+  bool Valid() const;
+  bool Advance(const ImuSample& packet);
+  ImuOdometrySample Sample(int64_t anchor_ns, uint64_t segment) const;
+};
+
 // One Push per sensor packet. Correct may be called by the visual estimator
 // after a delay. Replay is internal and never republishes old timestamps.
 class ImuOdometry {
@@ -29,12 +39,10 @@ class ImuOdometry {
   std::optional<ImuOdometrySample> Push(const ImuSample& packet);
 
  private:
-  void Advance(const ImuSample& packet);
   std::mutex mutex_;
   std::deque<ImuSample> pending_;
-  std::optional<ImuSample> previous_;
-  std::optional<int64_t> restart_after_gap_ns_;
-  inertial::State state_;
+  std::optional<ImuPropagation> live_;
+  std::optional<int64_t> restart_after_gap_ns_, evicted_ns_;
   int64_t update_ns_ = 0;
   uint64_t segment_ = 0;
 };

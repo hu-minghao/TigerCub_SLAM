@@ -22,6 +22,12 @@ struct ImuOdometrySample {
   // display only. The odometry itself never depends on future map changes.
   int reference_frame = -1;
   CameraPose reference_from_body{};
+  // Wall-clock times in the same steady clock as published_steady_ns.
+  // Zero for offline operation. Each consumer sets its own dispatch time.
+  int64_t scheduled_steady_ns = 0;
+  int64_t received_steady_ns = 0;
+  int64_t dispatched_steady_ns = 0;
+  bool InertialOnly() const { return timestamp_ns - last_update_ns > 500000000; }
   Vector3 BodyVelocity() const {
     return odom_from_body.rotation.transpose() * velocity;
   }
@@ -61,15 +67,9 @@ class OnlineVislam {
   std::optional<CameraPose> Predict(const StereoFrame& reference,
                                     int64_t timestamp,
                                     const CameraPose& constant_motion);
-  // IDs appended by asynchronous matching after the tracking snapshot.
-  struct LateBirths {
-    size_t begin = 0, end = 0;
-    bool Contains(int id) const {
-      return id >= 0 && begin <= size_t(id) && size_t(id) < end;
-    }
-  };
-  void Prepare(LocalMappingBackend& backend, LateBirths late);
-  void Prepare(LocalMappingBackend& backend) { Prepare(backend, {}); }
+  // Only valid between Predict and Prepare on the same tracking snapshot.
+  bool RecoverTranslation(StereoFrame& frame, const LocalMapSnapshot& map);
+  void Prepare(LocalMappingBackend& backend);
   void Solve(const std::function<void()>& checkpoint = {});
   void Commit(LocalMappingBackend& backend);
   void Finish();

@@ -108,6 +108,18 @@ void WeakDepthRescue(bool raw) {
       Check(std::abs(weighted[i] - info * reference[i]) < 1e-10,
             "depth multiplier changed the robust kernel");
   }
+  const auto source = owner.CurrentToken();
+  const auto xyz = owner.Read().points.at(obs.point).position;
+  const auto poses = std::vector<std::pair<int, CameraPose>>{{frame.id, frame.pose}};
+  Check(!owner.CommitVislamGeometry(source, poses, {{obs.point, xyz, info}}) &&
+            owner.CurrentToken().revision == source.revision,
+        "non-increasing promotion was accepted");
+  Check(owner.CommitVislamGeometry(source, poses, {{obs.point, xyz, 1.f}}) &&
+            !owner.CommitVislamGeometry(source, poses, {{obs.point, xyz}}) &&
+            owner.CaptureSnapshot(request, {})->FindPoint(obs.point)
+                    ->depth_information == 1.f &&
+            snapshot->FindPoint(obs.point)->depth_information == info,
+        "promotion changed the old snapshot or accepted a stale solve");
   auto stable = fixture.Proposal(owner);
   stable.frame.observations.assign(frame.observations.end() - 75,
                                    frame.observations.end());

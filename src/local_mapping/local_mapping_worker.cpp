@@ -77,6 +77,20 @@ struct LocalMappingWorker::LandmarkCreation {
   std::future<Result> pending;
   std::deque<Result> ready;
   std::ofstream log;
+
+  void Collect(bool drain) {
+    if (!pending.valid() ||
+        (!drain && pending.wait_for(std::chrono::seconds(0)) !=
+                       std::future_status::ready))
+      return;
+    auto result = pending.get();
+    if (result.lk.empty() && result.orb.empty()) {
+      log << result.keyframe << ",-1,no_points," << result.elapsed_ms << ','
+          << result.lk_matches << ',' << result.orb_matches << ",0,0,0\n";
+    } else {
+      ready.push_back(std::move(result));
+    }
+  }
 };
 
 void LocalMappingWorker::LaunchLandmarkCreation(
@@ -148,18 +162,7 @@ void LocalMappingWorker::LaunchLandmarkCreation(
 void LocalMappingWorker::ApplyLandmarkCreation(bool drain) {
   if (!landmark_creation_) return;
   auto& creation = *landmark_creation_;
-  if (creation.pending.valid() &&
-      (drain || creation.pending.wait_for(std::chrono::seconds(0)) ==
-                    std::future_status::ready)) {
-    auto result = creation.pending.get();
-    if (result.lk.empty() && result.orb.empty()) {
-      creation.log << result.keyframe << ",-1,no_points," << result.elapsed_ms
-                   << ',' << result.lk_matches << ',' << result.orb_matches
-                   << ",0,0,0\n";
-    } else {
-      creation.ready.push_back(std::move(result));
-    }
-  }
+  creation.Collect(drain);
   if (creation.ready.empty()) return;
   if (!drain) {
     const auto load = local_ba_->Load();
@@ -415,9 +418,15 @@ void LocalMappingWorker::Loop() {
         if (points) result.points = map.points;
       }
       result.token = backend_->CurrentToken();
-      result.odometry_pose = odometry_bridge_.Publish(
-          map.frames, result.frame, result.token.geometry_generation);
-      if (reader_)
+      // VI refines the live state in a common gravity frame. Re-anchoring
+      // every local solve would integrate the errors of all first estimates.
+      // ApplyOnlineCorrectionAtBoundary already rebases global loop changes.
+      result.odometry_pose = config_.online_vislam
+          ? odometry_bridge_.Pose(frame.pose)
+          : odometry_bridge_.Publish(map.frames, result.frame,
+                                     result.token.geometry_generation);
+      // The VI caller can resolve the accepted rig only after Finish().
+      if (reader_ && !config_.online_vislam)
         result.online_pose = MakeOnlinePoseSample(
             frame, result.odometry_pose, reader_->model()->bodyFromLeft(),
             result.token, result.correction.epoch);
@@ -462,6 +471,8 @@ void LocalMappingWorker::Loop() {
           const auto feedback = local_ba_->ApplyFeedback(*backend_);
           if (m->on_feedback) m->on_feedback(feedback);
         }
+        // Install completed work against current poses before freezing the
+        // pixels shared by tracking and VI. Never admit it mid-transaction.
         ApplyLandmarkCreation();
         local_ba_->Flush();
         const SnapshotRequirements requirements =
@@ -493,7 +504,11 @@ void LocalMappingWorker::Loop() {
           RefreshBackendLoad(*backend_, local_ba_.get(), config_, *telemetry_,
                              frame, "before_admission");
         }
-        if (local_ba_->background()) {
+        // The previous reference still owns its history job here. After
+        // append, its ownership proof expires. Only accept a late VI job
+        // when it cannot move any tracked XYZ or active navigation pose.
+        if (local_ba_->background() &&
+            (!config_.online_vislam || local_ba_->PoseOnlyHistory())) {
           const auto feedback = local_ba_->ApplyFeedback(*backend_);
           if (m->on_feedback) m->on_feedback(feedback);
         }
@@ -787,7 +802,7 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
   // M3 maintenance changes geometry_generation. Consume any finished local BA
   // result first, otherwise the next maintenance commit makes it stale and the
   // local optimization is silently discarded.
-  if (keyframe && c.local_ba && c.local_ba->background() &&
+  if (!c.vislam && keyframe && c.local_ba && c.local_ba->background() &&
       c.landmark_maintenance) {
     const auto applied = c.telemetry.Measure(
         Stage::kLocalBa, [&] { return c.local_ba->ApplyFeedback(c.backend); });
@@ -798,12 +813,7 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
       keyframe && c.landmark_maintenance &&
       mode_ == LocalMappingWorkerMode::kDedicatedThread &&
       c.config.cross_keyframe_landmarks.value_or(false);
-  // Observe exactly the IDs appended by this poll. Keep the normal map
-  // schedule, but admit those historical pixels to VI on the next snapshot.
-  OnlineVislam::LateBirths late;
-  if (c.vislam) late.begin = c.backend.Read().points.size();
-  ApplyLandmarkCreation();
-  if (c.vislam) late.end = c.backend.Read().points.size();
+  if (!c.vislam) ApplyLandmarkCreation();
   if (keyframe && c.landmark_maintenance) {
     const auto load = c.local_ba ? c.local_ba->Load() : std::nullopt;
     // A birth also changes older keyframe observations. Leave an in-flight
@@ -826,7 +836,7 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
         });
   if (c.vislam && id > 0) {
     c.telemetry.Measure(Stage::kLocalBa,
-                        [&] { c.vislam->Prepare(c.backend, late); });
+                        [&] { c.vislam->Prepare(c.backend); });
     if (mode_ == LocalMappingWorkerMode::kDedicatedThread) return;
     // The inline owner has no message queue to resume the transaction.
     c.telemetry.Measure(Stage::kLocalBa, [&] {
@@ -856,6 +866,9 @@ void LocalMappingWorker::FinishFrame(const EurocPipelineUpdates& c,
   const bool async_creation = keyframe && c.landmark_maintenance &&
       mode_ == LocalMappingWorkerMode::kDedicatedThread &&
       c.config.cross_keyframe_landmarks.value_or(false);
+  // Free the worker slot without exposing new historical measurements
+  // between VI commit and publication. The next snapshot owns admission.
+  if (c.vislam && landmark_creation_) landmark_creation_->Collect(false);
   if (c.local_ba && !c.local_ba->scheduled() &&
       !config_.reclaim_retired_payloads)
     c.local_ba->ScheduleKeyframe(c.backend, c.tracker.optimizer(),

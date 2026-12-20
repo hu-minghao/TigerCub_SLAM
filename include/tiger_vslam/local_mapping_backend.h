@@ -47,6 +47,11 @@ struct LocalMapReadView {
   const std::vector<Landmark>& points;
   const std::vector<int>& keyframes;
 };
+struct VislamPointUpdate {
+  int id;
+  Vector3 position;
+  std::optional<float> promoted_information = std::nullopt;
+};
 struct LocalMapWriteView {
   std::vector<StereoFrame>& frames;
   std::vector<Landmark>& points;
@@ -176,7 +181,7 @@ class LocalMappingBackend {
   bool CommitVislamGeometry(
       const LocalMapToken& source,
       const std::vector<std::pair<int, CameraPose>>& poses,
-      const std::vector<std::pair<int, Vector3>>& points);
+      const std::vector<VislamPointUpdate>& points);
   bool CommitGlobalGeometry(const LocalMapToken& source,
                             const StereoGraphGeometry& geometry);
   bool SynchronizeLandmarkAliases(const StereoMapFusion& fusion);

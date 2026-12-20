@@ -490,6 +490,9 @@ FrameTrackingOutput FrameTracker::Process(
       return local_map_.Refine(stereo_flow, frame, *snapshot, frontend_, optimizer_,
                                stamp, &work, drifted_points);
     });
+  if (callbacks.vislam && id > 0 &&
+      callbacks.vislam->RecoverTranslation(frame, *snapshot))
+    diagnostics.pose.refined_inliers = static_cast<int>(frame.observations.size());
   const bool track_candidates = mono || config_.cross_keyframe_landmarks.value_or(false);
   if (id > 0 && (track_candidates || config_.temporal_orb_check)) {
     const int target = EffectiveFeatureTarget(config_);

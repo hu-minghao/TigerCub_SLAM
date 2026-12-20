@@ -1,6 +1,7 @@
 #ifndef TIGER_VSLAM_LANDMARK_QUALITY_H_
 #define TIGER_VSLAM_LANDMARK_QUALITY_H_
 
+#include <array>
 #include <limits>
 
 #include "tiger_vslam/euroc.h"
@@ -40,6 +41,19 @@ struct LandmarkQuality {
 LandmarkQuality EvaluateLandmarkQuality(const StereoFactorFactory& factory,
                                         const Observation& observation,
                                         const Vector3& point_left);
+// One accepted joint solution only. Add at most one pixel per keyframe.
+// Repeated observations at rest cannot establish temporal depth.
+class DepthEvidence {
+ public:
+  void Add(const StereoFactorFactory& factory, const CameraPose& camera,
+           const Observation& observation, const Vector3& point);
+  float Information(float previous) const;
+ private:
+  std::array<Vector3, 4> rays_;
+  size_t views_ = 0;
+  double range_ = 0;
+  Matrix3 information_ = Matrix3::Zero();
+};
 const char* LandmarkQualityReasonName(LandmarkQualityReason reason);
 }  // namespace keyframe
 #endif

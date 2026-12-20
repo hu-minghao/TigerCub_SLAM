@@ -66,6 +66,61 @@ def body_errors(dataset, stamps, positions, rotations, segment, refits=None):
     return result
 
 
+def common_body_errors(dataset, poses, states, stamps, positions, segments):
+    """Compare first publications at the same IMU origin and sensor times."""
+    if len(stamps) < 2:
+        return {}
+    offsets = {int(s["timestamp_ns"]): int(s["offset_ns"]) for s in states
+               if s["status"] in ("initialized", "fused")}
+    samples = [p for p in poses if int(p["timestamp_ns"]) in offsets]
+    if not samples:
+        return {}
+    camera = np.array([int(p["timestamp_ns"]) for p in samples], dtype=np.int64)
+    query = camera + np.array([offsets[t] for t in camera], dtype=np.int64)
+    if (np.diff(query) <= 0).any():
+        raise ValueError("Non-monotonic calibrated image clock")
+    hi = np.searchsorted(stamps, query).clip(0, len(stamps) - 1)
+    lo = np.where(stamps[hi] == query, hi, np.maximum(0, hi - 1))
+    span = stamps[hi] - stamps[lo]
+    # Do not bridge restarts, missing packets or extrapolate beyond a stream.
+    valid = ((query >= stamps[lo]) & (query <= stamps[hi]) &
+             (segments[lo] == segments[hi]) & (span <= 10_000_000))
+    if not valid.any():
+        return {}
+    vi = np.array([[float(p["odom_from_body_t" + axis]) for axis in "xyz"]
+                   for p in samples])[valid]
+    fraction = ((query[valid] - stamps[lo[valid]]) /
+                np.maximum(1, span[valid]))[:, None]
+    imu = positions[lo[valid]] + fraction * (positions[hi[valid]] - positions[lo[valid]])
+    mask, truth, _ = evaluate_euroc.read_truth(dataset, query[valid], body=True)
+    result = dict(vi_samples=len(samples), paired_samples=int(valid.sum()),
+                  truth_samples=len(truth))
+    def errors(select):
+        metrics = {}
+        for name, path in (("vi", vi), ("imu", imu)):
+            aligned, _ = evaluate_euroc.trajectory_alignment(
+                path[mask][select], truth[select], False)
+            metrics[name + "_ate_cm"] = float(100 * np.sqrt(
+                np.mean(np.sum((aligned - truth[select]) ** 2, axis=1))))
+        metrics["imu_minus_vi_cm"] = metrics["imu_ate_cm"] - metrics["vi_ate_cm"]
+        return metrics
+
+    labels = segments[lo[valid]][mask]
+    if len(np.unique(segments)) > 1:
+        # Independent origins cannot be stitched into a single ATE. Keep
+        # diagnostics for each segment, never average them for acceptance.
+        result["by_segment"] = []
+        for label in np.unique(labels):
+            select = labels == label
+            part = dict(segment=int(label), truth_samples=int(select.sum()))
+            if select.sum() >= 3:
+                part.update(errors(select))
+            result["by_segment"].append(part)
+    elif len(truth) >= 3:
+        result.update(errors(slice(None)))
+    return result
+
+
 def bias_errors(dataset, fused):
     """Compare body-axis biases to EuRoC reference estimates on the IMU clock."""
     if not fused:
@@ -154,6 +209,18 @@ def inertial_summary(dataset, directory, frontend):
             summary["window"].update(
                 median_held_out=float(np.median([int(s["held_out"]) for s in fused])),
                 blocked_point_updates=sum(int(s["blocked_points"]) for s in fused))
+        if "gyro_restored" in fused[0]:
+            summary["window"]["gyro_restores"] = sum(
+                int(s["gyro_restored"]) for s in fused)
+        if "translation_recovered" in fused[0]:
+            summary["window"]["translation_recoveries"] = sum(
+                int(s["translation_recovered"]) for s in fused)
+        if "promoted_points" in fused[0]:
+            if any(not 0 <= int(s["promoted_points"]) <= int(s["optimized_points"])
+                   for s in fused):
+                raise ValueError("Invalid depth promotion count")
+            summary["window"]["depth_promotions"] = sum(
+                int(s["promoted_points"]) for s in fused)
         if "imu_reused" in fused[0]:
             for s in fused:
                 if (int(s["imu_reused"]) < 1 or int(s["imu_integrated"]) < 0
@@ -221,6 +288,13 @@ def inertial_summary(dataset, directory, frontend):
     if not (np.isin(stamps, sensor).all() and (np.diff(stamps) > 0).all()
             and (updates < stamps).all() and (np.diff(segment) >= 0).all()):
         raise ValueError("Invalid IMU sequence or correction timestamps")
+    # Include missing prefixes and tails. Initial and final camera times are
+    # mapped into the IMU clock with their own committed offsets.
+    accepted = [int(s["timestamp_ns"]) + int(s["offset_ns"]) for s in states
+                if s["status"] in ("initialized", "fused")]
+    if len(accepted) >= 2:
+        expected = sensor[(sensor > accepted[0]) & (sensor <= accepted[-1])]
+        summary["packet_gaps"] = int(len(np.setdiff1d(expected, stamps)))
     intervals = np.diff(stamps)[np.diff(segment) == 0]
     values = np.array([[float(s[k]) for k in ("px", "py", "pz", "qx", "qy", "qz", "qw")]
                        for s in odometry])
@@ -235,6 +309,11 @@ def inertial_summary(dataset, directory, frontend):
         body = np.einsum("nji,nj->ni", rotations, velocities[:, :3])
         if not np.isfinite(velocities).all() or not np.allclose(body, velocities[:, 3:]):
             raise ValueError("Inconsistent IMU body velocity")
+    if "inertial_only" in odometry[0]:
+        degraded = np.array([int(s["inertial_only"]) for s in odometry])
+        if not np.array_equal(degraded, stamps - updates > 500_000_000):
+            raise ValueError("Inconsistent inertial-only status")
+        summary["inertial_only_packets"] = int(degraded.sum())
     if "published_steady_ns" in odometry[0]:
         published = np.array([int(row["published_steady_ns"]) for row in odometry],
                              dtype=np.int64)
@@ -243,11 +322,32 @@ def inertial_summary(dataset, directory, frontend):
                 raise ValueError("Invalid IMU publication clock")
             elapsed = np.diff(published)[np.diff(segment) == 0] * 1e-6
             if len(elapsed):
-                summary["publication"] = dict(
+                def distribution(ms):
+                    return dict(zip(("p50", "p95", "p99", "max"),
+                                    np.percentile(ms, [50, 95, 99, 100]).tolist()))
+
+                publication = summary["publication"] = dict(
                     mean_hz=1000. / float(elapsed.mean()),
-                    interval_ms=dict(zip(("p50", "p95", "p99", "max"),
-                                         np.percentile(elapsed, [50, 95, 99, 100]).tolist())),
+                    interval_ms=distribution(elapsed),
+                    intervals_over_10_ms=int((elapsed > 10.).sum()),
                     prediction_age_p95_ms=float(np.percentile(stamps - updates, 95)) * 1e-6)
+                if "scheduled_steady_ns" in odometry[0]:
+                    scheduled, received, record = (
+                        np.array([int(s[key]) for s in odometry], dtype=np.int64)
+                        for key in ("scheduled_steady_ns", "received_steady_ns",
+                                    "record_steady_ns"))
+                    if not ((scheduled > 0) & (scheduled <= received) &
+                            (received <= published) & (published <= record)).all():
+                        raise ValueError("Invalid IMU propagation or recording timestamps")
+                    # The callback and recorder consume independently. Recorder
+                    # dispatch includes queueing, but excludes file I/O itself.
+                    publication.update(
+                        wakeup_lag_ms=distribution((received - scheduled) * 1e-6),
+                        propagation_ms=distribution((published - received) * 1e-6),
+                        scheduled_to_publish_ms=distribution((published - scheduled) * 1e-6),
+                        record_queue_ms=distribution((record - published) * 1e-6),
+                        record_interval_ms=distribution(
+                            np.diff(record)[np.diff(segment) == 0] * 1e-6))
     refits = None
     if "refined_at" in states[0]:
         by_time = {int(s["timestamp_ns"]) + int(s["offset_ns"]): int(s["refined_at"])
@@ -264,6 +364,13 @@ def inertial_summary(dataset, directory, frontend):
         gravity_xyz = np.einsum("nij,nj->ni", go, values[:, :3]) + transform[:, :3]
         summary["gravity_odometry"] = body_errors(
             dataset, stamps, gravity_xyz, go @ rotations, segment, refits)
+    first = directory / "online_poses.csv"
+    if first.exists():
+        poses = read_rows(first)
+        if [p["timestamp_ns"] for p in poses[1:]] != [s["timestamp_ns"] for s in states]:
+            raise ValueError("Online body poses do not cover the VI state timeline")
+        summary["common_body"] = common_body_errors(
+            dataset, poses, states, stamps, values[:, :3], segment)
     summary.update(imu_samples=len(stamps), segments=len(set(segment)),
                    imu_median_hz=1e9 / float(np.median(intervals)) if len(intervals) else None,
                    max_prediction_age_ms=float((stamps - updates).max()) * 1e-6,
@@ -441,6 +548,23 @@ def compare(dataset, directory, frontend, max_frames=None, online=False):
     return result
 
 
+def accuracy_checks(visual, vi):
+    """Strict position ATE checks for full stereo runs, with no margin."""
+    if "inertial" in visual or "inertial" not in vi:
+        raise ValueError("Expected a visual baseline followed by a VI run")
+    inertial = vi["inertial"]
+    common = inertial.get("common_body", {})
+    return {
+        "full_stereo": all(r["run_completed"] and r["stereo_coverage"]
+                           for r in (visual, vi)),
+        "continuous_imu": (inertial.get("segments") == 1 and
+                           inertial.get("packet_gaps") == 0),
+        "vi_ate_le_visual": vi["ate_cm"] <= visual["ate_cm"],
+        "imu_ate_le_vi_same_times": ("imu_minus_vi_cm" in common and
+                                     common["imu_minus_vi_cm"] <= 0),
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
@@ -452,6 +576,19 @@ if __name__ == "__main__":
                         help="Score the snapshot before final loop processing")
     parser.add_argument("--max-frames", type=int,
                         help="Match an explicit --max-frames input prefix")
+    parser.add_argument("--require-parity", action="store_true",
+                        help="Check full runs against the first visual run, including "
+                             "common-time IMU vs VI. Exit 1 on any regression.")
     args = parser.parse_args()
-    print(json.dumps([compare(args.dataset, d, args.frontend, args.max_frames, args.online) for d in args.runs],
-                     indent=2, allow_nan=False))
+    if args.require_parity and (len(args.runs) < 2 or args.max_frames is not None):
+        parser.error("--require-parity requires a full visual run and at least one full VI run")
+    results = [compare(args.dataset, d, args.frontend, args.max_frames, args.online)
+               for d in args.runs]
+    passed = True
+    if args.require_parity:
+        for vi in results[1:]:
+            vi["accuracy_checks"] = accuracy_checks(results[0], vi)
+            passed &= all(vi["accuracy_checks"].values())
+    print(json.dumps(results, indent=2, allow_nan=False))
+    if not passed:
+        raise SystemExit(1)

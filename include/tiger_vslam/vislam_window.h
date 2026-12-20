@@ -65,7 +65,7 @@ struct RigState {
 using BiasMatrix = Eigen::Matrix<double, 6, 6>;
 struct WindowPrior {
   // Marginal at the oldest full navigation state, without live factors.
-  std::optional<BiasMatrix> BiasCovariance() const;
+  std::optional<BiasMatrix> BiasCovariance(Bias* mean = nullptr) const;
   std::optional<RigVector> rig;
   std::vector<int> ids;
   std::vector<State> reference;
@@ -94,7 +94,7 @@ struct WindowTrack {
   // Inliers from the original map snapshot held out of the objective.
   std::vector<std::pair<size_t, Observation>> validation;
   float depth_information = 1.f;
-  bool HasDepth() const {
+  bool HasStereo() const {
     const auto stereo = [](const auto& view) { return view.second.right >= 0; };
     return std::any_of(observations.begin(), observations.end(), stereo) ||
            std::any_of(boundary.begin(), boundary.end(), stereo);
@@ -107,6 +107,8 @@ struct WindowGeometry {
   std::vector<WindowTrack> tracks;
   std::vector<State> fixed_states;  // Same indices as VislamWindow::boundary.
   size_t rejected = 0, held_out = 0, blocked_points = 0;
+  bool HasDepth(const WindowTrack& track,
+                const std::deque<WindowFrame>& live) const;
   void SelectBoundary(WindowTrack& track, const State& latest, size_t room);
   std::vector<State> solved;  // includes the departing frame for writeback
 };
@@ -162,6 +164,13 @@ struct VislamWindow {
   std::optional<Vector3> restart_velocity;
   double restart_speed_sigma = 0;
   static Vector3 Gravity() { return {0, 0, 9.81}; }
+  // Invert the propagation position equation on a freshly integrated edge.
+  // Used only when the initial velocity has not survived marginalization.
+  static Vector3 InitialVelocity(const State& start, const State& end,
+                                 const Preintegration& edge) {
+    return (end.Position() - start.Position() - start.Rotation() * edge.position -
+            .5 * Gravity() * edge.dt * edge.dt) / edge.dt;
+  }
   std::optional<WindowPrior> prior;
   std::optional<RigState> rig;
   int dropped_id = -1;
@@ -182,7 +191,25 @@ struct VislamWindow {
              WindowGeometry* geometry = nullptr, int iterations = 8,
              double time_budget_ms = 0,
              const std::function<void()>& checkpoint = {},
-             WindowUpdate update = WindowUpdate::kJoint);
+             WindowUpdate update = WindowUpdate::kJoint,
+             int backend_threads = 1);
+};
+
+// Keep alternative checkpoints for a gravity refit. Each one summarizes
+// retired rows only, with an upper bound on their measurement timestamps.
+class GyroHistory {
+ public:
+  void Capture(const WindowPrior& prior, int64_t epoch_ns, int64_t through_ns);
+  bool Restore(VislamWindow& rebuilt, int64_t begin_ns, double walk) const;
+
+ private:
+  struct Sample {
+    int64_t epoch_ns, through_ns;
+    Vector3 mean;
+    Matrix3 covariance;
+  };
+  std::optional<int64_t> last_attempt_ns_;
+  std::deque<Sample> samples_;
 };
 
 Eigen::MatrixXd Eliminate(const Eigen::MatrixXd& augmented, int drop);

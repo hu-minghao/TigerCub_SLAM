@@ -163,6 +163,7 @@ void RuntimeController::Run() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     state_.paused = false;
+    imu_speed_.store(speed_);
     steps_ = 0;
     last_start_ = {};
   }
@@ -172,6 +173,7 @@ void RuntimeController::Pause() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     state_.paused = true;
+    imu_speed_.store(-1.);
     steps_ = 0;
   }
   wake_.notify_all();
@@ -180,6 +182,7 @@ void RuntimeController::Step() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     state_.paused = true;
+    imu_speed_.store(-1.);
     ++steps_;
   }
   wake_.notify_all();
@@ -193,6 +196,7 @@ void RuntimeController::Restart() {
     latest_.reset();
     imu_display_.clear();
     imu_started_ = false;
+    imu_speed_.store(-1.);
     map_bundle_.reset();
     frame_pause_ = false;
     map_capture_request_ = false;
@@ -241,6 +245,7 @@ void RuntimeController::SetSpeed(double multiplier) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     speed_ = multiplier;
+    if (!state_.paused) imu_speed_.store(speed_);
     last_start_ = {};
   }
   wake_.notify_all();
@@ -344,11 +349,7 @@ void RuntimeController::Worker() {
       DisplayWorker display(dataset_, config_.monocular);
       PipelineHooks hooks;
       if (vislam()) {
-        hooks.imu_playback_speed = [this, generation] {
-          std::lock_guard<std::mutex> lock(mutex_);
-          if (stop_ || state_.generation != generation) return 0.;
-          return state_.paused ? -1. : speed_;
-        };
+        hooks.imu_playback_speed = [this] { return imu_speed_.load(); };
         hooks.imu_odometry = [this, generation](const ImuOdometrySample& sample) {
           std::lock_guard<std::mutex> lock(mutex_);
           if (stop_ || state_.generation != generation) return;

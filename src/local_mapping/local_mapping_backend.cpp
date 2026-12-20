@@ -300,7 +300,7 @@ bool LocalMappingBackend::CommitGlobalCorrection(
 bool LocalMappingBackend::CommitVislamGeometry(
     const LocalMapToken& source,
     const std::vector<std::pair<int, CameraPose>>& poses,
-    const std::vector<std::pair<int, Vector3>>& points) {
+    const std::vector<VislamPointUpdate>& points) {
   CheckAvailable();
   if (pending_ || !SameToken(source, token_) || poses.empty() ||
       poses.back().first != token_.reference_frame) return false;
@@ -312,9 +312,13 @@ bool LocalMappingBackend::CommitVislamGeometry(
         pose.rotation.determinant() <= 0) return false;
     previous = id;
   }
-  for (const auto& [id, p] : points)
+  for (const auto& [id, p, promotion] : points) {
     if (id < 0 || static_cast<size_t>(id) >= points_.size() || !p.allFinite())
       return false;
+    if (promotion && !(*promotion > points_[id].depth_information &&
+                       *promotion <= 1.f))
+      return false;
+  }
   // All validation precedes mutation. Ordinary frames outside the live
   // window follow their anchor. Active ones get new relative transforms.
   for (const auto& [id, pose] : poses) {
@@ -328,7 +332,10 @@ bool LocalMappingBackend::CommitVislamGeometry(
           frames_[j].pose = Compose(frames_[j].from_anchor, pose);
     }
   }
-  for (const auto& [id, position] : points) points_[id].position = position;
+  for (const auto& [id, position, promotion] : points) {
+    points_[id].position = position;
+    if (promotion) points_[id].depth_information = *promotion;
+  }
   Advance(true);
   return true;
 }

@@ -6,9 +6,55 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from evaluate_vislam import handoff_summary, replay_summary
+from evaluate_vislam import (accuracy_checks, common_body_errors,
+                             handoff_summary, replay_summary)
+
+
+def test_accuracy_checks():
+    visual = dict(ate_cm=1., run_completed=True, stereo_coverage=True)
+    vi = dict(visual, inertial=dict(segments=1, packet_gaps=0,
+                                   common_body=dict(imu_minus_vi_cm=0.)))
+    assert all(accuracy_checks(visual, vi).values())
+    vi["inertial"]["common_body"]["imu_minus_vi_cm"] = .00001
+    assert not accuracy_checks(visual, vi)["imu_ate_le_vi_same_times"]
+    vi["inertial"]["packet_gaps"] = 1
+    assert not accuracy_checks(visual, vi)["continuous_imu"]
+    vi["ate_cm"] = 1.0001
+    assert not accuracy_checks(visual, vi)["vi_ate_le_visual"]
+
+
+def test_common_clock():
+    # Exact packet, interpolated packet, a gap, a restart and an endpoint.
+    stamps = np.array([0, 5, 10, 30, 35, 40], dtype=np.int64) * 1_000_000
+    segments = np.array([1, 1, 1, 1, 2, 2])
+    xyz = np.column_stack((stamps * 1e-9, np.zeros((6, 2))))
+    poses, states = [], []
+    for ms in (0, 7, 10, 18, 32, 40, 45):
+        t = ms * 1_000_000 - 100_000
+        poses.append(dict(timestamp_ns=t, odom_from_body_tx=ms * .001,
+                          odom_from_body_ty=0, odom_from_body_tz=0))
+        states.append(dict(timestamp_ns=t, status="fused", offset_ns=100_000))
+
+    def reference(dataset, times, body):
+        assert body and list(times) == [0, 7_000_000, 10_000_000, 40_000_000]
+        values = np.column_stack((times * 1e-9, np.zeros((4, 2))))
+        return np.ones(4, dtype=bool), values, None
+
+    with patch("evaluate_euroc.read_truth", reference):
+        split = common_body_errors(None, poses, states, stamps, xyz, segments)
+        assert split["paired_samples"] == 4 and "imu_ate_cm" not in split
+        left, right = split["by_segment"]
+        assert left["truth_samples"] == 3 and left["vi_ate_cm"] < 1e-10
+        assert right["truth_samples"] == 1 and "vi_ate_cm" not in right
+        states[4]["status"] = "visual_rejected"
+        single = common_body_errors(None, poses, states, stamps, xyz, segments * 0)
+        assert single["vi_samples"] == 6 and single["paired_samples"] == 4
+        assert single["imu_ate_cm"] < 1e-10 and single["vi_ate_cm"] < 1e-10
 
 
 def rows(file):
@@ -73,13 +119,21 @@ def run(exe, demo, root):
     subprocess.run([exe, "--euroc-dir", root, "--output", output, "--no-gui", "--offline-imu",
                     "--config", configs / "vislam.yaml", "--ba-window", "3",
                     "--imu-offset-s", ".001", "--fixed-imu-offset",
-                    "--estimate-imu-extrinsics"], check=True)
+                    "--estimate-imu-extrinsics", "--record-online-odometry"], check=True)
     manifest = json.loads((output / "run.json").read_text())
     assert manifest["online_vislam"] and manifest["online_preintegration"] == "tangent"
     assert manifest["vislam_window_hz"] == 0
     assert not manifest["local_ba_schedule"]["enabled"]
     assert manifest["local_ba_schedule"]["submitted"] == 0
     states = rows(output / "vislam.csv")
+    first = rows(output / "online_poses.csv")
+    assert [int(s["timestamp_ns"]) for s in first] == stamps
+    assert all(int(s["promoted_points"]) == int(s["deferred_pixels"]) == 0
+               for s in states)
+    for pose in first:
+        assert int(pose["global_epoch"]) == 0
+        assert all(abs(float(pose["map_from_odom_t" + axis])) < 1e-8
+                   for axis in "xyz")
     initial = next(s for s in states if s["status"] == "initialized")
     initial_frame = (int(initial["timestamp_ns"]) - start) // 50_000_000
     assert initial_frame < 20
@@ -224,17 +278,18 @@ def run(exe, demo, root):
                     "--ba-window", "9", "--imu-offset-s", ".001",
                     "--profile-frontend", "--fixed-imu-offset"], check=True)
     settings = json.loads((throttled / "run.json").read_text())
-    assert settings["vislam_window_hz"] == 15 and settings["online_calibration"]
+    assert settings["vislam_window_hz"] == 10 and settings["online_calibration"]
     assert settings["cross_keyframe_landmarks"] and settings["stereo_depth_filter"]
     assert settings["weak_depth_rescue"]
     assert settings["estimate_extrinsic_rotation"] and not settings["estimate_extrinsic_translation"]
     assert not settings["estimate_time_offset"] and settings["camera_imu_offset_s"] == .001
     updates = handoff_summary(throttled, stamps)["updates"]
     assert updates["joint_retries"] == updates["accepted_retries"] == 0
-    assert 14.5 <= updates["joint"]["sensor_hz"] <= 16
+    assert 9.5 <= updates["joint"]["sensor_hz"] <= 11
     assert updates["latest"]["frames"] > 0 and updates["latest"]["replay_hz"] > 0
     assert updates["joint"]["frames"] + updates["latest"]["frames"] == len(fused)
     slow = rows(throttled / "vislam.csv")
+    assert all(row["translation_recovered"] == "0" for row in slow)
     assert all(row["calibration_revision"] == row["rotation_active"] ==
                row["translation_active"] == row["offset_active"] == "0" for row in slow)
     assert all(row["calibration_dims"] == "7" and row["offset_ns"] == "1000000"
@@ -251,6 +306,11 @@ def run(exe, demo, root):
     sent = [int(s["published_steady_ns"]) for s in packets]
     assert sent[0] > 0 and sent == sorted(set(sent))
     assert sent[-1] - sent[0] > 2_500_000_000
+    for row in packets:
+        assert (0 < int(row["scheduled_steady_ns"]) <= int(row["received_steady_ns"])
+                <= int(row["published_steady_ns"]) <= int(row["record_steady_ns"]))
+        assert int(row["inertial_only"]) == (
+            int(row["timestamp_ns"]) - int(row["last_update_ns"]) > 500_000_000)
     assert all(math.isfinite(float(s[k])) for s in packets
                for k in ("vbx", "vby", "vbz"))
 
@@ -385,5 +445,7 @@ def run(exe, demo, root):
 
 
 if __name__ == "__main__":
+    test_common_clock()
+    test_accuracy_checks()
     with tempfile.TemporaryDirectory() as directory:
         run(sys.argv[1], Path(sys.argv[2]).resolve(), Path(directory))

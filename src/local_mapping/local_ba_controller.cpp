@@ -104,9 +104,15 @@ void LocalBaController::ScheduleHistory(LocalMappingBackend& backend,
     auto selection =
         SelectHistoricalBundle(backend, released_, vi.ActiveFrames(),
                                config.local_ba_budget, has_aliases);
-    return worker_->SubmitHistorical(
+    const auto& fixed = selection.data.fixed_points;
+    const bool pose_only = std::all_of(fixed.begin(), fixed.end(),
+                                       [](bool value) { return value; });
+    auto submitted = worker_->SubmitHistorical(
         std::move(selection),
         {token, token.reference_frame, token.reference_timestamp}, std::move(lease));
+    // A skipped submission must not overwrite the outstanding job's policy.
+    if (submitted.submitted) history_pose_only_ = pose_only;
+    return submitted;
   });
   telemetry.RecordLocalBundle(token.reference_frame, "history_submit", metrics);
 }

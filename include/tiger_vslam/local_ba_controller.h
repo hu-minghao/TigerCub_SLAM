@@ -39,6 +39,9 @@ class LocalBaController {
   bool background() const { return worker_ != nullptr; }
   bool scheduled() const { return scheduler_ != nullptr; }
   std::optional<BundleLoadSnapshot> Load() const;
+  // Only poses of released keyframes can change after tracking. The next
+  // VI snapshot will read their updated fixed boundary poses.
+  bool PoseOnlyHistory() const { return historical_ && history_pose_only_; }
   void WaitUntilIdle();
   BundleSubmitMetrics ApplyFeedback(LocalMappingBackend& backend,
                                     bool finish = false);
@@ -63,6 +66,7 @@ class LocalBaController {
  private:
   std::shared_ptr<BackgroundBudget> budget_;
   bool historical_ = false;
+  bool history_pose_only_ = false;
   std::vector<int> released_;
   std::unique_ptr<BundleWorker> owned_worker_;
   std::unique_ptr<LocalBaScheduler> owned_scheduler_;

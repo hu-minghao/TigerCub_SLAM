@@ -319,6 +319,28 @@ void MissingAndInvalid() {
                                       rectified.Measure(point), -point),
               LandmarkQualityReason::kNonpositiveRange);
 }
+void TemporalEvidence() {
+  Fixture f(Pinhole(), false);
+  const Vector3 point(0., 0., 20.);
+  DepthEvidence evidence;
+  auto add = [&](double x, bool bad = false) {
+    CameraPose pose;
+    pose.translation.x() = -x;
+    auto pixel = f.Measure(pose.Transform(point));
+    if (bad) pixel.pixel.x += 20;
+    evidence.Add(f.factory, pose, pixel, point);
+  };
+  for (int i = 0; i < 20; ++i) add(0.);
+  add(.5);
+  add(1., true);
+  Check(evidence.Information(.2f) == .2f,
+        "Repeated or outlying pixels promoted a weak point");
+  add(1.);
+  Check(evidence.Information(.2f) == 1.f,
+        "Three independent inlier bearings failed to mature depth");
+  Check(DepthEvidence{}.Information(.8f) == .8f,
+        "Empty window demoted an earlier solution");
+}
 void Reasons() {
   using Reason = LandmarkQualityReason;
   const std::pair<Reason, const char*> reasons[] = {
@@ -341,7 +363,7 @@ void Reasons() {
 int main() {
   int failures = 0;
   for (auto test : {RectifiedDisparityAndScaling, RawNoiseAndModels,
-                    MissingAndInvalid, Reasons}) {
+                    MissingAndInvalid, TemporalEvidence, Reasons}) {
     try {
       test();
     } catch (const std::exception& error) {

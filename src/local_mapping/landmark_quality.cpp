@@ -9,9 +9,9 @@
 #include "tiger_vslam/stereo_factor_factory.h"
 
 namespace keyframe {
-LandmarkQuality EvaluateLandmarkQuality(const StereoFactorFactory& factory,
-                                        const Observation& observation,
-                                        const Vector3& point_left) {
+static LandmarkQuality Evaluate(const StereoFactorFactory& factory,
+                                const Observation& observation,
+                                const Vector3& point_left, Matrix3* normal) {
   LandmarkQuality result;
   const auto fail = [&](LandmarkQualityReason reason) {
     result.reason = reason;
@@ -75,6 +75,7 @@ LandmarkQuality EvaluateLandmarkQuality(const StereoFactorFactory& factory,
   if (!std::isfinite(result.squared_error))
     return fail(LandmarkQualityReason::kNonfinite);
   result.inlier = result.squared_error < result.chi_square_threshold;
+  if (normal) *normal = jacobian.transpose() * jacobian;
   if (!stereo) return fail(LandmarkQualityReason::kMonocular);
 
   // The factory supplies both patch information and sensor whitening exactly
@@ -106,6 +107,46 @@ LandmarkQuality EvaluateLandmarkQuality(const StereoFactorFactory& factory,
   result.reason = LandmarkQualityReason::kAvailable;
   return result;
 }
+LandmarkQuality EvaluateLandmarkQuality(const StereoFactorFactory& factory,
+                                        const Observation& observation,
+                                        const Vector3& point_left) {
+  return Evaluate(factory, observation, point_left, nullptr);
+}
+
+void DepthEvidence::Add(const StereoFactorFactory& factory,
+                        const CameraPose& camera,
+                        const Observation& observation, const Vector3& point) {
+  if (views_ == rays_.size()) return;
+  const Vector3 delta = point - camera.Center();
+  const double range = delta.norm();
+  if (!(range > 0)) return;
+  const Vector3 ray = delta / range;
+  for (size_t i = 0; i < views_; ++i)
+    if ((ray - rays_[i]).squaredNorm() < .005 * .005) return;
+  Matrix3 normal;
+  const auto quality = Evaluate(factory, observation, camera.Transform(point),
+                                &normal);
+  if (!quality.inlier || (!quality.available() &&
+                          quality.reason != LandmarkQualityReason::kMonocular))
+    return;
+  if (!views_) range_ = range;
+  rays_[views_++] = ray;
+  information_ += camera.rotation.transpose() * normal * camera.rotation;
+}
+
+float DepthEvidence::Information(float previous) const {
+  if (views_ < 3 || !information_.allFinite()) return previous;
+  const Eigen::LDLT<Matrix3> factor(information_);
+  if (factor.info() != Eigen::Success || !factor.isPositive() ||
+      factor.vectorD().minCoeff() <= 1e-12 * factor.vectorD().maxCoeff())
+    return previous;
+  const double variance = rays_[0].dot(factor.solve(rays_[0]));
+  if (!(variance > 0)) return previous;
+  const double target = kWeakDepthRelativeSigma * range_;
+  // Absolute information from this window, never accumulated across windows.
+  return std::max(previous, float(std::min(1., target * target / variance)));
+}
+
 const char* LandmarkQualityReasonName(LandmarkQualityReason reason) {
   switch (reason) {
     case LandmarkQualityReason::kAvailable:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Play an entire EuRoC stereo/IMU sequence with the 15 Hz joint window.
+# Play an entire EuRoC stereo/IMU sequence with the 10 Hz joint window.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)

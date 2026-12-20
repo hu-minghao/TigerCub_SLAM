@@ -5,7 +5,7 @@
 #include "vislam_factors.h"
 
 namespace keyframe::inertial {
-std::optional<BiasMatrix> WindowPrior::BiasCovariance() const {
+std::optional<BiasMatrix> WindowPrior::BiasCovariance(Bias* mean) const {
   if (pose_only >= ids.size()) return std::nullopt;
   const int first = Column(pose_only) + 9;
   const int n = root.cols();
@@ -16,13 +16,63 @@ std::optional<BiasMatrix> WindowPrior::BiasCovariance() const {
   system.leftCols(first) = root.leftCols(first);
   system.middleCols(first, n - first - 6) = root.rightCols(n - first - 6);
   system.middleCols(n - 6, 6) = root.middleCols(first, 6);
-  system.col(n).setZero();
-  const BiasMatrix r = Eliminate(system, n - 6).leftCols(6);
+  if (mean) {
+    if (reference.size() <= pose_only || offset.size() != root.rows())
+      return std::nullopt;
+    system.col(n) = offset;
+  } else {
+    system.col(n).setZero();
+  }
+  const auto reduced = Eliminate(system, n - 6);
+  const BiasMatrix r = reduced.leftCols(6);
   if (!r.allFinite() || r.diagonal().cwiseAbs().minCoeff() < 1e-8)
     return std::nullopt;
   const BiasMatrix inverse =
       r.triangularView<Eigen::Upper>().solve(BiasMatrix::Identity());
+  if (mean) {
+    *mean = reference[pose_only].BiasValues() - inverse * reduced.col(6);
+    if (!mean->allFinite()) return std::nullopt;
+  }
   return inverse * inverse.transpose();
+}
+
+void GyroHistory::Capture(const WindowPrior& prior, int64_t epoch_ns,
+                          int64_t through_ns) {
+  if (epoch_ns > through_ns ||
+      (last_attempt_ns_ && through_ns - *last_attempt_ns_ < 500000000))
+    return;
+  last_attempt_ns_ = through_ns;
+  Bias mean;
+  const auto covariance = prior.BiasCovariance(&mean);
+  if (!covariance || !covariance->allFinite() || mean.head<3>().norm() > .3)
+    return;
+  samples_.push_back({epoch_ns, through_ns, mean.head<3>(),
+                      covariance->topLeftCorner<3, 3>()});
+  if (samples_.size() > 48) samples_.pop_front();
+}
+
+bool GyroHistory::Restore(VislamWindow& rebuilt, int64_t begin_ns,
+                          double walk) const {
+  if (rebuilt.prior || rebuilt.restart_covariance) return false;
+  for (auto it = samples_.rbegin(); it != samples_.rend(); ++it) {
+    // Exclude all replayed intervals, including up to +/-10 ms of clock
+    // recalibration between the retained QR and the new integration.
+    if (begin_ns - it->through_ns <= 20000000) continue;
+    const double dt = (begin_ns - it->epoch_ns) * 1e-9;
+    Matrix3 covariance = it->covariance;
+    // Model uncertainty floor of 0.2 mrad/s in addition to random walk.
+    covariance.diagonal().array() += walk * walk * dt + 4e-8;
+    if (covariance.trace() >= 3 * .02 * .02) return false;
+    // Gravity and accelerometer bias are coupled. Retain only the gyro
+    // marginal in body coordinates, preserving the normal loose Ba prior.
+    rebuilt.bias_center.head<3>() = it->mean;
+    auto& seed = rebuilt.restart_covariance.emplace();
+    seed.setZero();
+    seed.topLeftCorner<3, 3>() = covariance;
+    seed.bottomRightCorner<3, 3>().diagonal().setConstant(.25);
+    return true;
+  }
+  return false;
 }
 
 bool Marginalize(ceres::Problem& problem, VislamWindow& window,

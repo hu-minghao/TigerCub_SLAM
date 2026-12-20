@@ -1,10 +1,13 @@
 #include "tiger_vslam/imu_odometry.h"
 
+#include <algorithm>
+#include <array>
+
 #include "tiger_vslam/vislam_window.h"
 
 namespace keyframe {
 namespace {
-bool Valid(const ImuSample& s) {
+bool Finite(const ImuSample& s) {
   return s.gyro.allFinite() && s.acceleration.allFinite();
 }
 constexpr int64_t kMaxGapNs = 20000000;
@@ -19,98 +22,110 @@ void OdometryFrame::Rebase(const CameraPose& new_from_old,
 
 ImuOdometrySample OdometryFrame::Project(ImuOdometrySample sample) {
   if (!last_ns_) return sample;
-  const double dt = (sample.timestamp_ns - *last_ns_) * 1e-9;
-  if (dt < 0) throw std::logic_error("Non-monotonic odometry projection");
+  if (sample.timestamp_ns < *last_ns_)
+    throw std::logic_error("Non-monotonic odometry projection");
   last_ns_ = sample.timestamp_ns;
-  auto& transform = odom_from_gravity_;
-  const auto& pivot = sample.odom_from_body.translation;
-  const Vector3 position = transform.Transform(pivot);
-  // Relax only the coordinate correction. A moving pivot keeps position
-  // continuous, and actual IMU angular motion passes through immediately.
-  constexpr double kLevelTimeSeconds = 6.;
-  const Eigen::Quaterniond q(transform.rotation);
-  transform.rotation =
-      Eigen::Quaterniond::Identity()
-          .slerp(std::exp(-dt / kLevelTimeSeconds), q.normalized())
-          .toRotationMatrix();
-  // Rotating increments during releveling leaves an accumulated origin
-  // offset. Release it over distance, never over time at rest. Limit the
-  // resulting correction to one percent of each packet's travel.
-  constexpr double kRecoveryDistance = 3.;
-  const double speed = sample.velocity.norm();
-  const double distance = speed > .02 ? speed * dt : 0.;
-  const Vector3 offset = position - pivot;
-  const double gain = std::min(-std::expm1(-distance / kRecoveryDistance),
-                               .01 * distance / std::max(1e-12, offset.norm()));
-  transform.translation = position - gain * offset - transform.rotation * pivot;
+  // O stays fixed for the entire segment. A gravity refit changes T_GO,
+  // not the path travelled in O. Relaxing this transform at packet rate
+  // would introduce an apparent velocity absent from IMU propagation.
+  const auto& transform = odom_from_gravity_;
   sample.odom_from_body = Compose(transform, sample.odom_from_body);
   sample.velocity = (transform.rotation * sample.velocity).eval();
   sample.gravity_from_odom = Inverse(transform);
   return sample;
 }
 
-void ImuOdometry::Advance(const ImuSample& packet) {
-  const auto& a = *previous_;
+bool ImuPropagation::Valid() const {
+  return Finite(previous) &&
+         Eigen::Map<const Eigen::VectorXd>(state.pose.data(), 15).allFinite();
+}
+
+bool ImuPropagation::Advance(const ImuSample& packet) {
+  const auto& a = previous;
+  if (!Finite(packet) || packet.interpolated || packet.timestamp <= a.timestamp ||
+      packet.timestamp - a.timestamp > kMaxGapNs)
+    return false;
   const double dt = (packet.timestamp - a.timestamp) * 1e-9;
-  const Vector3 w = .5 * (a.gyro + packet.gyro) - state_.BiasValues().head<3>();
+  const Vector3 w = .5 * (a.gyro + packet.gyro) - state.BiasValues().head<3>();
   const Vector3 acc = .5 * (a.acceleration + packet.acceleration) -
-                      state_.BiasValues().tail<3>();
+                      state.BiasValues().tail<3>();
   Matrix3 half = Matrix3::Identity();
   if (w.norm() > 1e-12)
     half = Eigen::AngleAxisd(.5 * dt * w.norm(), w.normalized())
                .toRotationMatrix();
-  const Matrix3 mid = state_.Rotation() * half;
+  const Matrix3 mid = state.Rotation() * half;
   const Vector3 world = mid * acc + inertial::VislamWindow::Gravity();
-  state_.SetPose(mid * half, state_.Position() + state_.Velocity() * dt +
+  state.SetPose(mid * half, state.Position() + state.Velocity() * dt +
                                  .5 * world * dt * dt);
-  state_.Velocity() += world * dt;
-  previous_ = packet;
+  state.Velocity() += world * dt;
+  previous = packet;
+  return Valid();
+}
+
+ImuOdometrySample ImuPropagation::Sample(int64_t anchor_ns,
+                                         uint64_t segment) const {
+  return {previous.timestamp, {state.Rotation(), state.Position()},
+          state.Velocity(), anchor_ns, segment};
 }
 
 bool ImuOdometry::Correct(const ImuSample& at, const inertial::State& state,
                           uint64_t segment) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!Valid(at) ||
-      !Eigen::Map<const Eigen::VectorXd>(state.pose.data(), 15).allFinite() ||
-      segment < segment_ ||
-      (restart_after_gap_ns_ && at.timestamp < *restart_after_gap_ns_) ||
-      (segment != segment_ && previous_ &&
-       at.timestamp < previous_->timestamp) ||
-      (segment == segment_ && previous_ && at.timestamp <= update_ns_))
-    return false;
-  if (segment != segment_) pending_.clear();
-  while (!pending_.empty() && pending_.front().timestamp <= at.timestamp)
-    pending_.pop_front();
-  if (!pending_.empty() &&
-      pending_.front().timestamp - at.timestamp > kMaxGapNs)
-    return false;
-  previous_ = at;
+  ImuPropagation candidate{at, state};
+  if (!candidate.Valid()) return false;
+  std::unique_lock<std::mutex> lock(mutex_);
+  for (;;) {
+    if (segment < segment_ ||
+        (restart_after_gap_ns_ && at.timestamp < *restart_after_gap_ns_) ||
+        (segment != segment_ && live_ && at.timestamp < live_->previous.timestamp) ||
+        (segment == segment_ && live_ && at.timestamp <= update_ns_))
+      return false;
+    if (segment != segment_ || !live_) {
+      pending_.clear();
+      evicted_ns_.reset();
+      break;
+    }
+    // A late correction must never jump over an evicted physical packet.
+    // The live estimate remains usable until a newer correction arrives.
+    const auto cursor = candidate.previous.timestamp;
+    if (evicted_ns_ && cursor < *evicted_ns_) return false;
+    if (live_->previous.timestamp <= cursor) break;
+    auto next = std::upper_bound(
+        pending_.begin(), pending_.end(), cursor,
+        [](int64_t t, const ImuSample& packet) { return t < packet.timestamp; });
+    if (next == pending_.end()) return false;
+    std::array<ImuSample, 32> batch;
+    const auto n = std::min<size_t>(batch.size(), pending_.end() - next);
+    std::copy_n(next, n, batch.begin());
+    lock.unlock();
+    for (size_t i = 0; i < n; ++i)
+      if (!candidate.Advance(batch[i])) return false;
+    lock.lock();
+  }
+  live_ = candidate;
   restart_after_gap_ns_.reset();
-  state_ = state;
   segment_ = segment;
   update_ns_ = at.timestamp;
-  for (const auto& packet : pending_) Advance(packet);
   return true;
 }
 
 std::optional<ImuOdometrySample> ImuOdometry::Push(const ImuSample& packet) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!previous_ || packet.interpolated ||
-      packet.timestamp <= previous_->timestamp)
+  if (!live_ || packet.interpolated ||
+      packet.timestamp <= live_->previous.timestamp)
     return std::nullopt;
-  if (!Valid(packet) || packet.timestamp - previous_->timestamp > kMaxGapNs ||
-      packet.timestamp - update_ns_ > 500000000 || pending_.size() >= 1024) {
+  if (!live_->Advance(packet)) {
     restart_after_gap_ns_ = packet.timestamp;
-    previous_.reset();
+    live_.reset();
     pending_.clear();
+    evicted_ns_.reset();
     return std::nullopt;
   }
+  // Bound replay memory, never the duration of continuous propagation.
+  if (pending_.size() == 1024) {
+    evicted_ns_ = pending_.front().timestamp;
+    pending_.pop_front();
+  }
   pending_.push_back(packet);
-  Advance(packet);
-  return ImuOdometrySample{packet.timestamp,
-                           {state_.Rotation(), state_.Position()},
-                           state_.Velocity(),
-                           update_ns_,
-                           segment_};
+  return live_->Sample(update_ns_, segment_);
 }
 }  // namespace keyframe

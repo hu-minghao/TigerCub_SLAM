@@ -291,9 +291,11 @@ void RejectPixels(ceres::Problem& problem, VislamWindow& window,
                                            {t.position / geometry.scale}, 2.5);
         });
     if (lost_anchor || inconsistent) ++geometry.blocked_points;
-    if (!lost_anchor && !inconsistent && before == geometry.rejected) continue;
+    if (!lost_anchor && !inconsistent && before == geometry.rejected &&
+        t.HasStereo()) continue;
     if (lost_anchor || inconsistent || t.observations.empty() ||
-        t.observations.size() + t.boundary.size() < 2 || !t.HasDepth()) {
+        t.observations.size() + t.boundary.size() < 2 ||
+        !geometry.HasDepth(t, window.frames)) {
       // Never publish a point supported only by a rejected stereo pair.
       for (auto block : checks[k].fixed_rows)
         problem.RemoveResidualBlock(block);
@@ -338,8 +340,9 @@ class IterationControl final : public ceres::IterationCallback {
                        : ceres::SOLVER_ABORT;
     }
     if (stats_.warm && !stats_.polished && accepted_ >= 2 &&
-        accepted_ == step.iteration && step.step_norm < .005 &&
-        step.cost_change >= 0 && step.cost_change <= 1e-5 * step.cost) {
+        accepted_ == step.iteration && step.relative_decrease > .75 &&
+        step.step_norm < .025 && step.cost_change >= 0 &&
+        step.cost_change <= 1e-4 * step.cost) {
       stats_.early_stop = true;
       return ceres::SOLVER_TERMINATE_SUCCESSFULLY;
     }
@@ -358,7 +361,7 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
                          WindowGeometry* geometry, int iterations,
                          double time_budget_ms,
                          const std::function<void()>& checkpoint,
-                         WindowUpdate update) {
+                         WindowUpdate update, int backend_threads) {
   if (frames.size() < 2 || keyframe_capacity < 2 || recent_full_states == 1 ||
       frames.size() > keyframe_capacity + kRecentOrdinary + 1 || iterations < 1)
     return false;
@@ -596,6 +599,10 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
   } else if (has_points) {
     // The mixed window has a small, densely coupled reduced system. Bound
     // dense storage by the navigation dimension, excluding fixed cameras.
+    // Bound parallelism to one helper for large joint solves. Small and
+    // conditional problems finish faster without creating a worker.
+    if (backend_threads > 1 && problem.NumResidualBlocks() >= 1500)
+      options.num_threads = 2;
     const size_t nav = compact * 6 + (frames.size() - compact) * 15;
     options.linear_solver_type =
         nav <= 162 ? ceres::DENSE_SCHUR : ceres::SPARSE_SCHUR;

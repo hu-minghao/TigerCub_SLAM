@@ -73,6 +73,7 @@ class TrajectoryView : public QWidget {
     int reference;
     CameraPose reference_from_body;
     uint64_t segment;
+    bool inertial_only;
   };
   std::deque<ImuPoint> imu_points_;
   std::deque<int64_t> imu_arrivals_;
