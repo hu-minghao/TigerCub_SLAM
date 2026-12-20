@@ -502,7 +502,17 @@ FrameTrackingOutput FrameTracker::Process(
                                   &drifted, config_.temporal_orb_max_hamming);
     work.orb_corners_redetected = frontend_.RedetectDriftedCorners(
         images.left, frame.observations, drifted, capacity);
-    if (track_candidates && (mono || frame.observations.size() < kWeakTrackingObservations))
+    // Continue tracking every candidate. On raw VI, amortize the second
+    // full-image corner/CLAHE pass instead of rerunning it for a few slots.
+    const bool fisheye_vi = callbacks.vislam && callbacks.vislam->RealtimeFisheye();
+    // When lagging, keep measured tracks and leave new detection to
+    // stereo seed preparation. It includes its own weak-frame CLAHE pass.
+    const bool refill = !fisheye_vi ||
+        (!callbacks.vislam->Behind() &&
+         (frame.observations.size() < 40 ||
+          frontend_.monoCandidates().size() < static_cast<size_t>(capacity / 2)));
+    if (track_candidates && refill &&
+        (mono || frame.observations.size() < kWeakTrackingObservations))
       frontend_.RefillTemporalCandidates(images.left, frame.observations, capacity);
   }
   stamp(frame);

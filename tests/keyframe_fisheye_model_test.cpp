@@ -127,6 +127,16 @@ int main() {
   p.k2 = 0.2;
   KannalaBrandt4 tangent(p);
   Check(std::abs(tangent.theta_max() - 1.0) < 1e-7);
+  for (const auto* model : {&c, &bounded, &tangent}) {
+    for (double fraction : {1e-7, .2, .6, .9, .99, .999}) {
+      const double theta = fraction * model->theta_max();
+      const Eigen::Vector3d expected(.6 * std::sin(theta), .8 * std::sin(theta),
+                                     std::cos(theta));
+      Check(model->project(expected, uv2) && model->unproject(uv2, ray) &&
+                (expected - ray).norm() < 1e-9,
+            "Off-axis KB4 inversion left the monotonic branch");
+    }
+  }
   Check(
       !tangent.project(Eigen::Vector3d(std::sin(1.1), 0, std::cos(1.1)), uv2));
   p.fx = std::numeric_limits<double>::infinity();

@@ -184,11 +184,17 @@ void RunLoggedStereo(const StereoSequence* sequence,
                      const std::filesystem::path& output,
                      const StereoConfig& config, LogLevel log_level,
                      int pose_every, PipelineHooks hooks) {
-  if (log_level == LogLevel::kOff) {
+  const auto run = [&] {
+    // GUI sequences may also carry a dataset directory for ground truth.
+    // Only the VI backend consumes it as an IMU source.
     if (sequence)
-      RunStereo(*sequence, output, config, hooks);
+      RunStereo(*sequence, output, config, hooks,
+                config.online_vislam ? euroc_dataset : std::filesystem::path{});
     else
       ProcessEuroc(euroc_dataset, output, config, hooks);
+  };
+  if (log_level == LogLevel::kOff) {
+    run();
     return;
   }
   RunLogger logger(output, log_level);
@@ -234,10 +240,7 @@ void RunLoggedStereo(const StereoSequence* sequence,
     if (next) next(phase, progress, total);
   };
   try {
-    if (sequence)
-      RunStereo(*sequence, output, config, hooks);
-    else
-      ProcessEuroc(euroc_dataset, output, config, hooks);
+    run();
     logger.Write(LogLevel::kInfo, "completed");
   } catch (const Cancelled&) {
     logger.Write(LogLevel::kInfo, "cancelled");

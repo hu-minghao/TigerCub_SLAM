@@ -4,6 +4,8 @@
 #include "tiger_vslam/euroc.h"
 
 namespace keyframe {
+StereoImageMode DetectEurocImageMode(const std::filesystem::path& directory,
+                                    bool monocular);
 StereoRigCalibration LoadStereoCalibration(const std::filesystem::path& yaml);
 
 struct StereoFolderInput {

@@ -14,6 +14,7 @@
 #include "tiger_vslam/euroc.h"
 #include "tiger_vslam/image_geometry.h"
 #include "tiger_vslam/raw_stereo_input.h"
+#include "tiger_vslam/stereo_input.h"
 #include "tiger_vslam/stereo_model_context.h"
 
 namespace keyframe {
@@ -55,9 +56,9 @@ Calibration ReadCalibration(const std::filesystem::path& path) {
     std::istringstream model(text.substr(model_key + 17));
     std::string name;
     model >> name;
-    if (name != "radial-tangential" && name != "equidistant")
+    if (name != "radial-tangential" && name != "equidistant" && name != "kb4")
       throw std::runtime_error("Unsupported camera distortion model: " + name);
-    result.equidistant = name == "equidistant";
+    result.equidistant = name == "equidistant" || name == "kb4";
   }
   result.matrix = (cv::Mat_<double>(3, 3) << intrinsics[0], 0, intrinsics[2], 0,
                    intrinsics[1], intrinsics[3], 0, 0, 1);
@@ -115,6 +116,15 @@ std::vector<std::pair<int64_t, std::string>> ImageList(
   return result;
 }
 }  // namespace
+StereoImageMode DetectEurocImageMode(const std::filesystem::path& directory,
+                                     bool monocular) {
+  const bool fisheye =
+      ReadCalibration(directory / "cam0/sensor.yaml").equidistant ||
+      (!monocular &&
+       ReadCalibration(directory / "cam1/sensor.yaml").equidistant);
+  return fisheye ? StereoImageMode::kRawModel : StereoImageMode::kRectified;
+}
+
 cv::Mat Camera::Matrix() const {
   return (cv::Mat_<double>(3, 3) << fx, 0, cx, 0, fy, cy, 0, 0, 1);
 }

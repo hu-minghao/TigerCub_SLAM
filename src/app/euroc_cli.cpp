@@ -54,8 +54,8 @@ int RunEuroc(int argc, char** argv) {
   std::optional<std::filesystem::path> backend_config;
   std::optional<bool> gui;
   StereoFolderInput folders;
-  std::filesystem::path calibration;
-  bool mode_explicit = false;
+  std::filesystem::path calibration, imu_root;
+  bool mode_explicit = false, auto_mode = false;
   bool autoplay = false, offline_imu = false;
   std::optional<double> offset_override;
   bool live_preview = false;
@@ -75,13 +75,14 @@ int RunEuroc(int argc, char** argv) {
              "  --config FILE  Backend YAML with use_imu and optional preintegration\n"
              "  --calibration FILE --left-dir DIR --right-dir DIR "
              "(--timestamps CSV | --fps FPS) --output DIR\n"
+             "  --imu-root DIR  Folder VISLAM with --timestamps and DIR/imu0/{sensor.yaml,data.csv}\n"
              "  --log-level debug|info|warning|error|off\n"
              "  --pose-every N  Log a pose every N frames (default 20, "
              "0 disables)\n"
              "  --autoplay  Start playback when the --gui window opens\n"
              "  --live-preview  Save live images and tracks (folder input "
              "with --fps and --no-gui)\n"
-             "Options: --image-mode rectified|raw "
+             "Options: --image-mode auto|rectified|raw "
              "--left-pixel-noise SU SV RHO "
              "--right-pixel-noise SU SV RHO --inlier-confidence P "
              "--features N --keyframe-gap N --ba-window N "
@@ -167,6 +168,8 @@ int RunEuroc(int argc, char** argv) {
       backend_config = value();
     } else if (arg == "--euroc-dir")
       dataset = value();
+    else if (arg == "--imu-root")
+      imu_root = value();
     else if (arg == "--left-dir")
       folders.left = value();
     else if (arg == "--right-dir")
@@ -187,13 +190,14 @@ int RunEuroc(int argc, char** argv) {
         throw std::invalid_argument(
             "--pose-every expects a non-negative integer");
     } else if (arg == "--image-mode") {
-      mode_explicit = true;
       const auto mode = value();
+      auto_mode = mode == "auto";
+      mode_explicit = !auto_mode;
       if (mode == "rectified")
         config.image_mode = StereoImageMode::kRectified;
       else if (mode == "raw")
         config.image_mode = StereoImageMode::kRawModel;
-      else
+      else if (!auto_mode)
         throw std::invalid_argument("Invalid --image-mode: " + mode);
     } else if (arg == "--left-pixel-noise" || arg == "--right-pixel-noise") {
       auto& noise = arg == "--left-pixel-noise" ? config.pixel_noise.left
@@ -403,6 +407,8 @@ int RunEuroc(int argc, char** argv) {
   const bool folder_mode = !calibration.empty() || !folders.left.empty() ||
                            !folders.right.empty() ||
                            !folders.timestamps.empty() || folders.fps != 0;
+  if (!imu_root.empty() && !folder_mode)
+    throw std::invalid_argument("--imu-root is for stereo folders only");
   if (live_preview &&
       (!folder_mode || !std::isfinite(folders.fps) || folders.fps < 1 ||
        gui != false || !config.map_input.empty()))
@@ -428,6 +434,18 @@ int RunEuroc(int argc, char** argv) {
     config.monocular = true;
   }
   if (backend_config) config = LoadBackendConfig(*backend_config, config);
+  if (folder_mode) {
+    if (!imu_root.empty() && !config.online_vislam)
+      throw std::invalid_argument("--imu-root requires online VISLAM");
+    if (config.online_vislam &&
+        (imu_root.empty() || folders.timestamps.empty() || folders.fps != 0))
+      throw std::invalid_argument(
+          "Folder VISLAM requires --imu-root and --timestamps without --fps");
+    dataset = imu_root;
+  } else if (!dataset.empty() && !mode_explicit &&
+             (auto_mode || (config.online_vislam && !monocular))) {
+    config.image_mode = DetectEurocImageMode(dataset, monocular);
+  }
   if (accel_noise_override) config.imu_noise_scale = *accel_noise_override;
   if (offset_override) config.camera_imu_offset_s = *offset_override;
   config = ValidateStereoPipelineConfig(config);

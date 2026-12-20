@@ -91,7 +91,7 @@ static void ProcessStereo(const StereoSequence& reader,
   // their cleanup failure instead of deleting their contents.
   for (const auto* name :
        {"landmark_quality.json", "landmark_quality.json.pending",
-        "landmark_quality.csv", "landmark_maintenance.csv"})
+        "landmark_quality.csv", "landmark_maintenance.csv", "landmark_creation.csv"})
     std::filesystem::remove(output / name);
   const auto started = std::chrono::steady_clock::now();
   std::unique_ptr<StereoSupportLog> support_log;
@@ -197,7 +197,7 @@ static void ProcessStereo(const StereoSequence& reader,
                  : (config.realtime_priority.value_or(false) ? feature_target
                                                               : 1200));
   KeyframePolicy keyframe_policy(reader.camera(), raw_context, policy_target,
-                                 config.monocular);
+                                 config.monocular, vislam && vislam->RealtimeFisheye());
   std::unique_ptr<CrossKeyframeTracker> cross_keyframe;
   if (config.cross_keyframe_landmarks.value_or(false) ||
       config.cross_keyframe_association)
@@ -242,6 +242,9 @@ static void ProcessStereo(const StereoSequence& reader,
   StereoImages previous;
   int count = static_cast<int>(reader.timestamps().size());
   if (config.max_frames > 0) count = std::min(count, config.max_frames);
+  if (vislam && count)
+    vislam->CheckClockOverlap(reader.timestamps().front(),
+                              reader.timestamps()[count - 1]);
   const bool clocked_vi = vislam && (!hooks.offline_imu || hooks.imu_odometry);
   if (clocked_vi && count)
     vislam->StartPlayback(reader.timestamps()[count - 1], hooks.imu_playback_speed);
@@ -963,16 +966,21 @@ void ProcessEuroc(const std::filesystem::path& dataset,
 
 void RunStereo(const StereoSequence& sequence,
                const std::filesystem::path& output,
-               const StereoConfig& requested, const PipelineHooks& hooks) {
+               const StereoConfig& requested, const PipelineHooks& hooks,
+               const std::filesystem::path& imu_root) {
   auto config = requested;
   config.image_mode = sequence.imageMode();
   if (config.monocular && !sequence.monocular())
     throw std::invalid_argument("A monocular run requires a monocular sequence");
   config.monocular = sequence.monocular();
-  if (config.online_vislam || config.inertial_adjustment ||
-      config.inertial_initialization || config.inertial_stationary)
-    throw std::invalid_argument("Inertial input requires the EuRoC adapter");
-  ProcessStereo(sequence, {}, output, ValidateStereoPipelineConfig(config),
-                hooks);
+  if (config.online_vislam && imu_root.empty())
+    throw std::invalid_argument(
+        "Online VISLAM needs an IMU root with imu0 data");
+  if (!config.online_vislam &&
+      (!imu_root.empty() || config.inertial_adjustment ||
+       config.inertial_initialization || config.inertial_stationary))
+    throw std::invalid_argument("Folder IMU input requires online VISLAM");
+  ProcessStereo(sequence, imu_root, output,
+                ValidateStereoPipelineConfig(config), hooks);
 }
 }  // namespace keyframe

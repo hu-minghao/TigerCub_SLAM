@@ -92,9 +92,12 @@ struct PipelineHooks {
                      const std::vector<StereoFrame>&)>
       final_loop_comparison;
 };
+// For online VI, imu_root contains imu0/{sensor.yaml,data.csv}. Image
+// timestamps must share the IMU clock up to the configured time offset.
 void RunStereo(const StereoSequence& sequence,
                const std::filesystem::path& output, const StereoConfig& config,
-               const PipelineHooks& hooks = {});
+               const PipelineHooks& hooks = {},
+               const std::filesystem::path& imu_root = {});
 void ProcessEuroc(const std::filesystem::path& dataset,
                   const std::filesystem::path& output,
                   const StereoConfig& config, const PipelineHooks& hooks = {});

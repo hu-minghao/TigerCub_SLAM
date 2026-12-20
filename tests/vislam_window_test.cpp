@@ -5,6 +5,7 @@
 
 #include "../src/frontend/vi_translation_recovery.h"
 #include "../src/optimization/vislam_factors.h"
+#include "../src/optimization/vislam_load.h"
 #include "../src/optimization/vislam_rig.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 
@@ -60,6 +61,25 @@ void RestartUncertainty() {
   Check(!prior.BiasCovariance(), "Unobservable restart prior accepted");
 }
 void Cadence() {
+  FisheyeLoad load;
+  load.Observe(250000000, 250000000);
+  Check(!load.behind && load.Joint(true, false) && !load.Joint(false, false),
+        "Normal camera spacing must not trigger catch-up");
+  load.Observe(160000000, 50000000);
+  Check(load.behind && !load.Joint(true, false) && load.Joint(false, true),
+        "Catch-up must respect mandatory joint corrections");
+  load.Accepted(true, true);
+  load.Observe(110000000, 50000000);
+  Check(load.behind && !load.Joint(false, false), "Missing load hysteresis");
+  load.Accepted(true, false);
+  Check(load.Joint(false, false), "Catch-up starved the joint solver");
+  load.Accepted(false, false);
+  load.Accepted(true, false);
+  load.Accepted(true, false);
+  Check(!load.Joint(false, false) && load.Joint(true, false),
+        "No pending solve on a faster camera must preserve nominal cadence");
+  load.Observe(60000000, 50000000);
+  Check(!load.behind && load.Joint(true, false), "Failed to restore cadence");
   WindowCadence cadence;
   constexpr int64_t start = 1403636579813555456;
   for (int i = 0; i < 80; ++i)
@@ -164,6 +184,67 @@ void CheckJacobian(ceres::CostFunction* raw, std::vector<double*> params) {
     }
   }
 }
+void FisheyeJacobians() {
+  CameraCalibration kb{CameraProjection::kKannalaBrandt4,
+                       512,
+                       512,
+                       {190., 192., 255., 257.},
+                       {.003, .001, -.002, .0002}};
+  Eigen::Matrix4d left = Eigen::Matrix4d::Identity();
+  left.topLeftCorner<3, 3>() =
+      Eigen::AngleAxisd(.4, Vector3::UnitX()).toRotationMatrix();
+  left.topRightCorner<3, 1>() = Vector3(.04, -.07, -.04);
+  Eigen::Matrix4d right = left;
+  right.topRightCorner<3, 1>() +=
+      left.topLeftCorner<3, 3>() * Vector3(.1, .04, 0);
+  StereoSequence seq({kb, kb, left, right, StereoImageMode::kRawModel}, {1},
+                     [](int) { return StereoImages{}; });
+  auto geometry = std::make_shared<const StereoObservationGeometry>(
+      seq.camera(), seq.physicalModel(), seq.model(), seq.leftGeometry(),
+      seq.rightGeometry());
+  const auto session = NewObservationSession();
+  auto noise = DefaultObservationNoise(true);
+  StereoFactorFactory factory(seq.camera(), geometry, session, noise);
+  // Off-axis ray with vertical disparity. Both raw rows enter the factor.
+  const Vector3 pc(1.6, .3, 1.2);
+  Eigen::Vector2d l, r;
+  Check(seq.model()->rig().ProjectLeft(pc, l) &&
+            seq.model()->rig().ProjectRight(pc, r) &&
+            std::abs(l.y() - r.y()) > 1.,
+        "Invalid KB4 fixture");
+  StereoFrame frame;
+  frame.timestamp = 1;
+  frame.observations.push_back(
+      {0, {float(l.x()), float(l.y())}, float(r.x()), float(r.y())});
+  ObservationPublisher(session, geometry, noise).Stamp(frame);
+  const auto& obs = frame.observations.front();
+  WindowGeometry window;
+  window.factory = &factory;
+  window.body_from_camera = {left.topLeftCorner<3, 3>(),
+                             left.topRightCorner<3, 1>()};
+  window.scale = 1.03;
+  State state;
+  const Vector3 position(.2, .1, -.3);
+  state.SetPose(Eigen::AngleAxisd(.21, Vector3::UnitY()).toRotationMatrix(),
+                position);
+  Vector3 point =
+      position +
+      state.Rotation() * window.body_from_camera.Transform(window.scale * pc);
+  std::unique_ptr<ceres::CostFunction> cost(PixelCost(window, obs));
+  const double* params[] = {state.pose.data(), point.data()};
+  Eigen::Vector4d error;
+  Check(cost->num_residuals() == 4 &&
+            cost->Evaluate(params, error.data(), nullptr) &&
+            error.norm() < 5e-5,
+        "KB4 stereo projection must use the physical IMU-to-camera transform");
+  CheckJacobian(cost.release(), {state.pose.data(), point.data()});
+  RigState rig;
+  rig.nominal = window.body_from_camera;
+  rig.x << .01, -.02, .005, .02, .01, -.025, .002;
+  CheckJacobian(PixelCost(window, obs, &rig), {state.pose.data(), point.data(),
+                                               rig.x.data(), rig.x.data() + 3});
+}
+
 void Jacobians() {
   StereoFactorFactory factory(camera);
   WindowGeometry geometry;
@@ -736,6 +817,7 @@ void TestVislamWindow() {
   Cadence();
   StoppedBaseline();
   Jacobians();
+  FisheyeJacobians();
   PartialSchur();
   TemporalDepth();
   FixedBoundaryAndOutliers();

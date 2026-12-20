@@ -430,6 +430,10 @@ def window_update_summary(times, timeline, stages, states, timing):
                     p95=float(np.percentile(a, 95)))
 
     summary = {}
+    if "catch_up" in states[0]:
+        summary["deferred_joint_updates"] = sum(
+            states[i]["catch_up"] == "1" and states[i]["latest_only"] == "1"
+            for i in fused)
     if "joint_retry" in states[0]:
         retries = [row for row in states if row["joint_retry"] == "1"]
         if any(row["latest_only"] != "0" for row in retries):
@@ -477,6 +481,23 @@ def handoff_summary(directory, times):
         return dict(zip(("p50", "p95", "p99"), np.percentile(a, [50, 95, 99]).tolist()))
 
     summary = {"transactions": len(timing)}
+    events = directory / "keyframe_events.csv"
+    if events.exists():
+        ids = sorted({int(row["frame"]) for row in read_rows(events)
+                      if row["stage"] == "processed"})
+        summary["keyframes"] = dict(
+            count=len(ids), adjacent=sum(b == a + 1 for a, b in zip(ids, ids[1:])))
+    creation = directory / "landmark_creation.csv"
+    if creation.exists():
+        rows = read_rows(creation)
+        jobs = [row for row in rows if row["status"] in ("applied", "no_points")]
+        elapsed = [float(row["compute_ms"]) for row in jobs]
+        summary["cross_keyframe"] = dict(
+            jobs=len(jobs), statuses=dict(Counter(row["status"] for row in rows)),
+            worker_total_ms=sum(elapsed),
+            worker_ms=percentiles(elapsed) if jobs else {},
+            lk_created=sum(int(row["lk_created"]) for row in jobs),
+            orb_created=sum(int(row["orb_created"]) for row in jobs))
     if timing:
         for key in ("prepare_wait_ms", "solve_ms", "install_wait_ms", "finish_ms"):
             summary[key] = percentiles([r[key] for r in timing])

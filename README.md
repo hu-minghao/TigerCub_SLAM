@@ -194,6 +194,12 @@ MH01="$PWD/results/datasets/MH_01_easy/mav0"
 
 `--image-mode raw` 使用原始鱼眼图像。标定中的 `distortion_model: equidistant` 和四个畸变系数用于 KB4 投影与反投影。
 
+**双目鱼眼 VISLAM** 可用下方命令启动。脚本自动识别 KB4 标定，启用 10 Hz 视觉惯性联合滑窗，三维视图同步显示 IMU 机体系里程计。另见[无界面命令与实测](docs/design/online-vislam.md#原始双目鱼眼)和[自有双目与 IMU 数据](docs/getting-started/own-stereo-data.md#4-接入双目视觉惯性估计)。
+
+```bash
+./scripts/run_vislam_gui.sh data/adapters/tumvi_corridor4/mav0
+```
+
 **无界面批处理**
 
 ```bash

@@ -93,3 +93,23 @@ DATA=/path/to/my_stereo
 ```
 
 常规双目建图需要 FBoW 回环词典。按以上方式从仓库根目录运行时会读取默认词典。从其他工作目录启动时，用 `--loop-vocabulary /absolute/path/orb_vocab.fbow` 指定词典路径。图像文件夹模式所需输入是双目图像、相机标定和时间基准。
+
+## 4. 接入双目视觉惯性估计
+
+使用真实配对时间戳和带 `use_imu: true` 的后端配置。把 `--imu-root` 指向包含 `imu0/` 的目录。双目文件夹模式下，`--fps` 生成的相对时间不适用于 VI。使用 `--euroc-dir` 时程序直接读取该目录中的 `imu0/`。
+
+- `imu0/data.csv` 每行依次填写纳秒时间戳、三轴角速度（rad/s）、三轴加速度计读数（m/s²）。时间严格递增，表头以 `#` 开始。时间对应关系为 `t_imu = t_camera + time_offset`，配置文件中时差以秒计。
+- `imu0/sensor.yaml` 使用[标定文件格式](../../data/adapters/tumvi_corridor4/mav0/imu0/sensor.yaml)，填写陀螺仪、加速度计白噪声密度及偏置随机游走。机体坐标系与 IMU 重合，`T_BS` 为单位阵。双目标定中的两个 `T_body_from_camN` 要将相机光学坐标变换到该 IMU 坐标系。
+- 原始鱼眼选择 `image_mode: auto` 和 `model: kb4` 或 `equidistant`。参见[双目鱼眼标定示例](../../config/corridor4_stereo.yaml)。脚本中的后端配置允许在线调整时差和外参旋转，固定外参平移。请核对其中的噪声倍率。
+
+```bash
+DATA=/path/to/my_stereo
+./build/extras/tiger_vslam \
+  --calibration "$DATA/stereo.yaml" --left-dir "$DATA/left" --right-dir "$DATA/right" \
+  --timestamps "$DATA/stereo.csv" --imu-root "$DATA" \
+  --config config/vislam-online-calibration.yaml --stereo-cycle \
+  --ba-window 8 --ba-iterations 4 --record-online-odometry \
+  --output results/my_stereo_vi --gui --autoplay
+```
+
+检查 `vislam.csv` 中的 `initialized`、`fused` 以及 `imu_odometry.csv` 中的包间隔和 `inertial_only`。相机与 IMU 时间范围完全不相交时会报错。局部缺包仍按[在线 VI 的恢复逻辑](../design/online-vislam.md)处理。

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 
@@ -15,6 +16,7 @@
 #include "tiger_vslam/stereo_factor_factory.h"
 #include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/vislam_calibration.h"
+#include "vislam_load.h"
 #include "vislam_rig.h"
 
 namespace keyframe {
@@ -78,6 +80,8 @@ struct OnlineVislam::Impl {
   int64_t last_camera_ns = 0;
   std::optional<CameraPose> rebase;
   bool catch_up = false;
+  bool realtime_fisheye = false;
+  inertial::FisheyeLoad load;
   std::optional<CameraPose> short_prediction;
   bool translation_recovered = false;
   std::unique_ptr<ImuPlayback> playback;
@@ -128,6 +132,11 @@ struct OnlineVislam::Impl {
         odometry(output / "imu_odometry.csv"),
         callback(std::move(publish)) {
     imu.ScaleNoise(config);
+    const auto& cameras = factory->geometry()->workingModel()->rig();
+    realtime_fisheye = config.realtime_priority.value_or(false) &&
+        config.image_mode == StereoImageMode::kRawModel &&
+        (cameras.left().calibration().projection == CameraProjection::kKannalaBrandt4 ||
+         cameras.right().calibration().projection == CameraProjection::kKannalaBrandt4);
     odometry
         << "timestamp_ns,segment,last_update_ns,px,py,pz,qx,qy,qz,qw,vx,vy,vz,"
            "go_tx,go_ty,go_tz,go_qx,go_qy,go_qz,go_qw,published_steady_ns,vbx,vby,vbz,"
@@ -611,6 +620,7 @@ struct OnlineVislam::Impl {
     bias_epoch_ns = anchor_ns = reference.timestamp;
     window = {};
     cadence = {};
+    load = {};
     gyro_history = {};
     schedule = {};
     window.rig = committed_rig;
@@ -673,6 +683,19 @@ OnlineVislam::OnlineVislam(const std::filesystem::path& dataset,
                                    std::move(callback))) {}
 OnlineVislam::~OnlineVislam() = default;
 
+void OnlineVislam::CheckClockOverlap(int64_t first, int64_t last) const {
+  const auto& packets = impl_->imu.packets();
+  const auto offset = impl_->calibration.offset_ns;
+  if ((offset > 0 && last > std::numeric_limits<int64_t>::max() - offset) ||
+      (offset < 0 && first < std::numeric_limits<int64_t>::min() - offset))
+    throw std::invalid_argument("Camera to IMU timestamp overflow");
+  // Allow partial coverage and let the normal IMU gap logic handle it.
+  if (last + offset < packets.front().timestamp ||
+      first + offset > packets.back().timestamp)
+    throw std::invalid_argument(
+        "Camera and IMU times do not overlap. Check nanosecond timestamps and time_offset");
+}
+
 void OnlineVislam::StartPlayback(int64_t last_camera_ns,
                                  std::function<double()> speed) {
   auto& v = *impl_;
@@ -688,6 +711,8 @@ void OnlineVislam::WaitForImage(int64_t camera_ns) {
 void OnlineVislam::StopPlayback() {
   if (impl_->playback) impl_->playback->Stop();
 }
+bool OnlineVislam::RealtimeFisheye() const { return impl_->realtime_fisheye; }
+bool OnlineVislam::Behind() const { return impl_->load.behind; }
 
 const inertial::BatchSeed* OnlineVislam::FinalSeed() const {
   return impl_->batch_seed ? &*impl_->batch_seed : nullptr;
@@ -710,6 +735,8 @@ std::optional<CameraPose> OnlineVislam::Predict(
   if (v.window.frames.empty() || reference.timestamp != v.timestamp)
     v.Start(reference);
   v.timestamp = timestamp;
+  if (v.realtime_fisheye && v.playback && v.velocity_ready)
+    v.load.Observe(v.playback->PredictionAgeNs(), timestamp - v.anchor_ns);
   v.gate = "ok";
   v.promoted_points = v.observation_hash = 0;
   v.solve_stats = {};
@@ -970,12 +997,18 @@ void OnlineVislam::Solve(const std::function<void()>& checkpoint) {
         v.cadence.JointDue(frame.timestamp, v.config.vislam_window_hz);
     // Do not let a slow joint solve starve the IMU of fresh anchors. At
     // most two consecutive conditional updates, never skip a ZUPT transition.
-    v.catch_up = due && v.playback && v.config.vislam_window_hz &&
-                 v.playback->PredictionAgeNs() > 100000000 &&
-                 !window.stats.latest_only;
-    const bool joint = v.rejections || (due && !v.catch_up) ||
-                       !v.velocity_ready ||
-                       current.stationary != was_stationary;
+    const bool required = v.rejections || !v.velocity_ready ||
+                          current.stationary != was_stationary;
+    bool joint = due || required;
+    if (v.realtime_fisheye) {
+      if (v.config.vislam_window_hz >= 10 && span < .08)
+        joint = v.load.Joint(due, required);
+    } else if (!required && v.playback && v.config.vislam_window_hz &&
+               !window.stats.latest_only &&
+               v.playback->PredictionAgeNs() > 100000000) {
+      joint = false;
+    }
+    v.catch_up = due && !joint;
     // A conditional solve may retire rows and move the prior before the
     // visual gate runs. Retry from the original window and map snapshot,
     // without consuming the IMU interval or the stationary sample twice.
@@ -1257,6 +1290,7 @@ void OnlineVislam::Finish() {
     observation.begin = observation.end = v.timestamp;
   }
   v.velocity_ready = true;
+  v.load.Accepted(v.solve_stats.latest_only, v.catch_up);
   v.rejections = 0;
   v.anchor_ns = v.timestamp;
   v.calibration.bias = latest.state.BiasValues();

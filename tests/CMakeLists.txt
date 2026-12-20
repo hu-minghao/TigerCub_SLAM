@@ -292,6 +292,8 @@ if(VSLAM_ENABLE_FBOW)
   add_test(NAME extra_online_vislam COMMAND ${Python3_EXECUTABLE}
     "${PROJECT_SOURCE_DIR}/tests/online_vislam_test.py"
     $<TARGET_FILE:tiger_vslam> "${PROJECT_SOURCE_DIR}/data/demo/euroc_mh01/mav0")
+  add_test(NAME extra_fisheye_vislam COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/fisheye_vislam_test.py" $<TARGET_FILE:tiger_vslam>)
 endif()
 vslam_test(extra_direct_test keyframe_direct_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_photometric_bundle COMMAND extra_direct_test)

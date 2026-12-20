@@ -283,12 +283,19 @@ def run(exe, demo, root):
     assert settings["weak_depth_rescue"]
     assert settings["estimate_extrinsic_rotation"] and not settings["estimate_extrinsic_translation"]
     assert not settings["estimate_time_offset"] and settings["camera_imu_offset_s"] == .001
-    updates = handoff_summary(throttled, stamps)["updates"]
+    handoff = handoff_summary(throttled, stamps)
+    updates = handoff["updates"]
+    assert handoff["keyframes"]["count"] == settings["keyframes"]
+    slow = rows(throttled / "vislam.csv")
+    assert updates["deferred_joint_updates"] == sum(
+        s["status"] == "fused" and s["catch_up"] == s["latest_only"] == "1" for s in slow)
+    creation = handoff["cross_keyframe"]
+    assert creation["jobs"] <= settings["keyframes"]
+    assert creation["worker_total_ms"] >= 0
     assert updates["joint_retries"] == updates["accepted_retries"] == 0
     assert 9.5 <= updates["joint"]["sensor_hz"] <= 11
     assert updates["latest"]["frames"] > 0 and updates["latest"]["replay_hz"] > 0
     assert updates["joint"]["frames"] + updates["latest"]["frames"] == len(fused)
-    slow = rows(throttled / "vislam.csv")
     assert all(row["translation_recovered"] == "0" for row in slow)
     assert all(row["calibration_revision"] == row["rotation_active"] ==
                row["translation_active"] == row["offset_active"] == "0" for row in slow)

@@ -76,6 +76,7 @@ struct LocalMappingWorker::LandmarkCreation {
   };
   std::future<Result> pending;
   std::deque<Result> ready;
+  std::optional<int64_t> last_launch_ns;
   std::ofstream log;
 
   void Collect(bool drain) {
@@ -94,7 +95,8 @@ struct LocalMappingWorker::LandmarkCreation {
 };
 
 void LocalMappingWorker::LaunchLandmarkCreation(
-    const CrossKeyframeTracker& tracker, const cv::Mat& image) {
+    const CrossKeyframeTracker& tracker, const cv::Mat& image,
+    const OnlineVislam* vi) {
   if (!landmark_creation_) {
     landmark_creation_ = std::make_unique<LandmarkCreation>();
     auto& log = landmark_creation_->log;
@@ -106,6 +108,17 @@ void LocalMappingWorker::LaunchLandmarkCreation(
   auto& creation = *landmark_creation_;
   const auto map = backend_->Read();
   const int frame = map.frames.back().id;
+  const bool fisheye_vi = vi && vi->RealtimeFisheye();
+  const bool behind = fisheye_vi && vi->Behind();
+  const auto timestamp = map.frames.back().timestamp;
+  // Remember() already retained this host. Limit only new searches while
+  // catching up. Existing delayed results still go through normal validation.
+  if (behind && creation.last_launch_ns &&
+      timestamp - *creation.last_launch_ns < 150000000 &&
+      map.frames.back().observations.size() >= 40) {
+    creation.log << frame << ",-1,catch_up,0,0,0,0,0,0\n";
+    return;
+  }
   if (creation.pending.valid() || creation.ready.size() >= 2) {
     creation.log << frame << ",-1,busy,0,0,0,0,0,0\n";
     return;
@@ -117,11 +130,15 @@ void LocalMappingWorker::LaunchLandmarkCreation(
   }
   auto work = tracker.CaptureWork(map.frames.back(), map.frames, map.points);
   if (work.frames.size() < 3) return;
+  creation.last_launch_ns = timestamp;
+  // ORB is a fallback on KB4. Never read the live VI state on the worker.
+  const size_t orb_threshold = !fisheye_vi ? kCrossKeyframeBirthLimit
+                                           : (behind ? 1 : 3);
   creation.pending = std::async(
       std::launch::async,
       [work = std::move(work), gray = image.clone(), frame, factory = factory_,
        deferred = backend_->DeferredStereoPixels(),
-       reservation = std::move(lease)]() mutable {
+       orb_threshold, reservation = std::move(lease)]() mutable {
         // A future can retain its callable past completion.
         auto active = std::move(reservation);
         const auto started = std::chrono::steady_clock::now();
@@ -136,7 +153,7 @@ void LocalMappingWorker::LaunchLandmarkCreation(
           current.observations.push_back({-1, match.current_pixel});
         }
         std::vector<CrossKeyframeMatch> orb;
-        if (lk.size() < kCrossKeyframeBirthLimit)
+        if (lk.size() < orb_threshold)
           orb = work.tracker.ProposeOrb(
               gray, current, work.frames, work.points, *factory,
               kCrossKeyframeBirthLimit - lk.size(), deferred);
@@ -924,7 +941,8 @@ void LocalMappingWorker::FinishFrame(const EurocPipelineUpdates& c,
   const bool creation_first = async_creation && budget_ &&
                               config_.historical_ba &&
                               c.backend.Read().keyframes.size() % 2 == 0;
-  if (creation_first) LaunchLandmarkCreation(*c.cross_keyframe, images.left);
+  if (creation_first)
+    LaunchLandmarkCreation(*c.cross_keyframe, images.left, c.vislam);
   if (c.vislam && c.local_ba && config_.historical_ba)
     c.local_ba->ScheduleHistory(
         c.backend, *c.vislam, c.config, c.telemetry,
@@ -941,6 +959,6 @@ void LocalMappingWorker::FinishFrame(const EurocPipelineUpdates& c,
     });
   }
   if (async_creation && !creation_first)
-    LaunchLandmarkCreation(*c.cross_keyframe, images.left);
+    LaunchLandmarkCreation(*c.cross_keyframe, images.left, c.vislam);
 }
 }  // namespace keyframe

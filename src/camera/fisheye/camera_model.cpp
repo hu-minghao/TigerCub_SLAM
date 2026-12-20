@@ -68,16 +68,39 @@ bool KannalaBrandt4::unproject(const Eigen::Vector2d& pixel,
     bearing = Eigen::Vector3d::UnitZ();
     return true;
   }
+  // The first stationary point bounds the invertible KB4 branch. In the
+  // common case theta ~= radius. Keep a bracket for steep distortion and
+  // flat derivatives near the edge of the field of view.
   double lo = 0, hi = theta_max_;
+  double theta = radius < hi ? radius : .5 * hi;
   for (int i = 0; i < 100; ++i) {
-    double mid = (lo + hi) / 2;
-    if (Polynomial(mid) < radius)
-      lo = mid;
+    const double residual = Polynomial(theta) - radius;
+    if (residual == 0) break;
+    if (residual < 0)
+      lo = theta;
     else
-      hi = mid;
+      hi = theta;
+    double next = .5 * (lo + hi);
+    if (i < 8) {
+      const double s = theta * theta;
+      const double slope =
+          1 + s * (3 * params_.k1 +
+                   s * (5 * params_.k2 +
+                        s * (7 * params_.k3 + s * 9 * params_.k4)));
+      if (slope > 1e-8) {
+        const double step = residual / slope;
+        if (std::abs(step) <= std::numeric_limits<double>::epsilon() * theta)
+          break;
+        const double candidate = theta - step;
+        if (candidate > lo && candidate < hi) next = candidate;
+      }
+    }
+    if (next == theta) break;
+    theta = next;
   }
-  double theta = (lo + hi) / 2;
-  if (std::abs(Polynomial(theta) - radius) > 1e-12 * (1 + radius)) return false;
+  if (!(theta < theta_max_) ||
+      std::abs(Polynomial(theta) - radius) > 1e-12 * (1 + radius))
+    return false;
   double scale = std::sin(theta) / radius;
   bearing = Eigen::Vector3d(x * scale, y * scale, std::cos(theta));
   return bearing.allFinite();

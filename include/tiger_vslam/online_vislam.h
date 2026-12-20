@@ -56,9 +56,12 @@ class OnlineVislam {
                std::shared_ptr<const StereoFactorFactory> factory,
                const StereoConfig& config, ImuOdometryCallback callback = {});
   ~OnlineVislam();
+  void CheckClockOverlap(int64_t first_camera_ns, int64_t last_camera_ns) const;
   void StartPlayback(int64_t last_camera_ns, std::function<double()> speed);
   void WaitForImage(int64_t camera_ns);
   void StopPlayback();
+  bool RealtimeFisheye() const;
+  bool Behind() const;
   std::optional<ViFlow> PredictNextFlow(int target, int64_t timestamp);
   const inertial::BatchSeed* FinalSeed() const;
   double Scale() const;

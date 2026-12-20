@@ -294,6 +294,49 @@ void NearSupplyAndResources() {
   Check(policy.CountNear(seeds) == 1,
         "rectified seeds use positive left depth and strict boundary");
 }
+void FisheyeViSpacing() {
+  CameraCalibration kb{CameraProjection::kKannalaBrandt4, 640, 480,
+                       {350, 350, 320, 240}, {0, 0, 0, 0}};
+  Eigen::Matrix4d left = Eigen::Matrix4d::Identity(), right = left;
+  right(0, 3) = .1;
+  auto context = std::make_shared<StereoModelContext>(kb, kb, left, right);
+  KeyframePolicy vi({}, context, 100, false, true);
+  KeyframePolicy visual({}, context, 100);
+  auto last = Healthy(0).frame;
+  auto tracked = Healthy(1);
+  tracked.frame.timestamp = last.timestamp + 50000000;
+  tracked.frame.observations.resize(55);
+  tracked.quality.final_observations = 55;
+  tracked.quality.stereo_observations = 45;
+  tracked.quality.inlier_ratio = .8;
+  tracked.quality.normalized_rmse = 1.;
+  tracked.quality.mahalanobis_p95 = 2.;
+  tracked.state = TrackingState::kDegraded;
+  tracked.work.truncated = true;
+  const auto demand = [&] {
+    return vi.Evaluate(tracked, &last, 5, {}, false, {});
+  };
+  Check(!demand().requested && !vi.NeedsNearProbe(tracked, &last, demand(), 160),
+        "Adjacent budget-only degradation must not launch a seed search");
+  Check(visual.Evaluate(tracked, &last, 5, {}, false, {}).urgent,
+        "VI spacing must not affect visual keyframe promotion");
+  tracked.frame.timestamp += 50000000;
+  Check(Has(demand(), KeyframeReason::kLowSupport),
+        "A slower camera must still replenish moderate support");
+  tracked.frame.timestamp -= 50000000;
+  tracked.quality.inlier_ratio = .3;
+  Check(Has(demand(), KeyframeReason::kDegraded),
+        "Snapshot truncation must not hide true degradation");
+  tracked.quality.inlier_ratio = .8;
+  tracked.relocalized = true;
+  Check(Has(demand(), KeyframeReason::kRelocalized),
+        "Relocalization must bypass the spacing rule");
+  tracked.relocalized = false;
+  tracked.frame.observations.resize(39);
+  Check(Has(demand(), KeyframeReason::kLowSupport) && demand().urgent,
+        "Weak stereo must retain immediate promotion");
+}
+
 void RawNearUsesPhysicalRange() {
   CameraCalibration c{
       CameraProjection::kPinhole, 640, 480, {350, 350, 320, 240}, {}};
@@ -333,6 +376,7 @@ int main() {
     MatchedGlobalIdParallax();
     MonocularAdaptiveInterval();
     NearSupplyAndResources();
+    FisheyeViSpacing();
     RawNearUsesPhysicalRange();
     KeyframePolicy mono({350, 350, 320, 240, 0}, {}, 250, true);
     auto current = Healthy(18);
