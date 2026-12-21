@@ -220,6 +220,8 @@ StereoSequence::StereoSequence(const std::filesystem::path& directory,
                            mode,
                            false,
                            std::nullopt};
+  rig.mask_left = directory / "mask0.png";
+  rig.mask_right = directory / "mask1.png";
   if (rolling_shutter.enabled) {
     RollingShutterSpec spec;
     const double left_delay = rolling_shutter.row_delay_s.value_or(
@@ -312,6 +314,27 @@ void StereoSequence::Configure(const StereoRigCalibration& calibration) {
         "--image-mode raw");
   physical_model_is_mono_ = calibration.monocular;
   body_from_camera_ = calibration.body_from_left;
+  const auto load_mask = [](const std::filesystem::path& mask_path,
+                            int width, int height) {
+    if (mask_path.empty() || !std::filesystem::exists(mask_path))
+      return cv::Mat();
+    cv::Mat mask = cv::imread(mask_path.string(), cv::IMREAD_GRAYSCALE);
+    if (mask.empty()) return cv::Mat();
+    if (mask.cols != width || mask.rows != height)
+      cv::resize(mask, mask, cv::Size(width, height), 0, 0,
+                 cv::INTER_NEAREST);
+    cv::threshold(mask, mask, 127, 255, cv::THRESH_BINARY);
+    return mask;
+  };
+  left_mask_ = load_mask(calibration.mask_left, a.width, a.height);
+  right_mask_ = calibration.monocular
+                    ? cv::Mat()
+                    : load_mask(calibration.mask_right, b.width, b.height);
+  if (!left_mask_.empty() || !right_mask_.empty())
+    std::fprintf(stderr,
+                 "[TigerVSLAM INFO] camera masks loaded: left=%s right=%s\n",
+                 left_mask_.empty() ? "none" : "yes",
+                 right_mask_.empty() ? "none" : "yes");
   physical_model_ =
       calibration.monocular
           ? std::make_shared<StereoModelContext>(a, body_from_camera_)
@@ -457,6 +480,8 @@ StereoImages StereoSequence::Read(int index) const {
   const cv::Size size(physical_model_->width(), physical_model_->height());
   input.left = NormalizeSensorImage(input.left, size);
   if (!monocular()) input.right = NormalizeSensorImage(input.right, size);
+  input.left_mask = left_mask_;
+  input.right_mask = right_mask_;
   if (rolling_shutter_) {
     cv::Mat corrected_left, corrected_right;
     if (rolling_shutter_->CorrectImage(0, timestamp, input.left,
@@ -473,6 +498,8 @@ StereoImages StereoSequence::Read(int index) const {
     cv::remap(input.right, result.right, right_x_, right_y_, cv::INTER_LINEAR);
   result.left_exposure_seconds = input.left_exposure_seconds;
   result.right_exposure_seconds = input.right_exposure_seconds;
+  result.left_mask = left_mask_;
+  result.right_mask = right_mask_;
   return result;
 }
 }  // namespace keyframe

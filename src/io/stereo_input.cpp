@@ -180,6 +180,16 @@ StereoRigCalibration LoadStereoCalibration(const std::filesystem::path& path) {
                               false,
                               std::nullopt};
   result.rolling_shutter = ReadRollingShutter(yaml["rolling_shutter"], path);
+  if (const auto mask = yaml["mask0"]) {
+    result.mask_left = mask.as<std::string>();
+    if (result.mask_left.is_relative())
+      result.mask_left = path.parent_path() / result.mask_left;
+  }
+  if (const auto mask = yaml["mask1"]) {
+    result.mask_right = mask.as<std::string>();
+    if (result.mask_right.is_relative())
+      result.mask_right = path.parent_path() / result.mask_right;
+  }
   return result;
 }
 

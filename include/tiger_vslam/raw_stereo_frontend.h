@@ -5,10 +5,12 @@ namespace keyframe {
 constexpr size_t kWeakTrackingObservations = 75;
 
 void AppendContrastCorners(const cv::Mat& image, const StereoFrame& reserved,
-                           int limit, std::vector<cv::Point2f>& corners);
+                           int limit, std::vector<cv::Point2f>& corners,
+                           const cv::Mat* allowed_mask = nullptr);
 std::vector<cv::Point2f> DetectStereoSeedCorners(
     const cv::Mat& image, const StereoFrame& frame, int needed,
-    const std::vector<MonoCandidate>& priority);
+    const std::vector<MonoCandidate>& priority,
+    const cv::Mat* allowed_mask = nullptr);
 // Geometry authority for explicitly selected raw sensor pixels.
 class RawStereoFrontend {
  public:
@@ -17,11 +19,12 @@ class RawStereoFrontend {
       : context_(std::move(context)),
         photometric_stereo_(photometric_stereo),
         parallel_(parallel) {}
-  std::vector<Observation> Track(const cv::Mat& previous,
-                                 const cv::Mat& current,
-                                 const std::vector<Observation>& features,
-                                 double previous_over_current_gain,
-                                 const std::vector<cv::Point2f>& predictions = {}) const;
+  std::vector<Observation> Track(
+      const cv::Mat& previous, const cv::Mat& current,
+      const std::vector<Observation>& features,
+      double previous_over_current_gain,
+      const std::vector<cv::Point2f>& predictions = {},
+      const cv::Mat& allowed_mask = {}) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;

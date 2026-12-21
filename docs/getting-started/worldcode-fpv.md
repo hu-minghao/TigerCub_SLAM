@@ -150,3 +150,11 @@ ATE 0.395→0.367 cm；左手平均跟踪帧数 292→299（仍会跟丢），�
 口径同发版评测（30 Hz 网格、SE(3) Umeyama 不估尺度、2 s RPE）。
 需要手腕全程轨迹时，应按设备配置把手腕相机作为刚体组挂到同侧 tracker 相机，
 由 FPV/tracker 轨迹经标定外参投影，而不是让手腕双目各自建图。
+
+## 7. 左右手鱼眼 mask
+
+`--pair left-hand|right-hand` 数据准备时默认从 `config/fisheye_masks/ISuit-V3/`
+加载对应腕部相机的鱼眼有效区域 mask（遮挡自身夹爪/腕部结构与镜头暗角），写出
+`mask0.png`/`mask1.png` 并在 `stereo.yaml` / `mav0` 中引用；前端特征检测、KLT 跟踪、
+双目匹配及跨关键帧建点都会避开 mask 外像素。详见 [`docs/fisheye-mask.md`](../fisheye-mask.md)；
+`--no-mask` 可关闭。

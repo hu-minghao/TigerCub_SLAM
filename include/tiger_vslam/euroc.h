@@ -164,6 +164,11 @@ struct BundleTiming {
 struct StereoImages {
   cv::Mat left, right;
   double left_exposure_seconds = 0, right_exposure_seconds = 0;
+  // Optional CV_8UC1 camera valid-area masks (255 = usable pixel), same size
+  // as the images. Loaded from `mask0.png`/`mask1.png` (mav0) or the
+  // `mask0`/`mask1` entries of stereo.yaml. Empty means the whole image is
+  // usable.
+  cv::Mat left_mask, right_mask;
 };
 // Lazily builds stereo LK pyramids for one immutable pair of frame images.
 class StereoLkPyramids {
@@ -192,6 +197,8 @@ struct StereoRigCalibration {
   StereoImageMode image_mode = StereoImageMode::kRectified;
   bool monocular = false;
   std::optional<RollingShutterSpec> rolling_shutter;
+  // Optional per-camera valid-area masks (see StereoImages).
+  std::filesystem::path mask_left, mask_right;
 };
 
 // An indexed, read-only source. Loader calls can overlap between tracking and
@@ -240,6 +247,7 @@ class StereoSequence {
   std::shared_ptr<const ImageGeometry> left_geometry_, right_geometry_;
   // Null when rolling-shutter correction is disabled.
   std::shared_ptr<const RollingShutterModel> rolling_shutter_;
+  cv::Mat left_mask_, right_mask_;
 };
 using EurocReader = StereoSequence;
 
@@ -256,7 +264,8 @@ class StereoFrontend {
   std::vector<Observation> Track(
       const cv::Mat& previous, const cv::Mat& current,
       const std::vector<Observation>& features, double exposure_gain = 1,
-      const std::vector<cv::Point2f>& predictions = {}) const;
+      const std::vector<cv::Point2f>& predictions = {},
+      const cv::Mat& allowed_mask = {}) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;
@@ -281,12 +290,15 @@ class StereoFrontend {
   size_t RedetectDriftedCorners(const cv::Mat& image,
                                 const std::vector<Observation>& mapped,
                                 const std::vector<cv::Point2f>& drifted,
-                                size_t candidate_limit);
+                                size_t candidate_limit,
+                                const cv::Mat& allowed_mask = {});
   void RefillMonoCandidates(const cv::Mat& image,
-                            const std::vector<Observation>& mapped, int target);
+                            const std::vector<Observation>& mapped, int target,
+                            const cv::Mat& allowed_mask = {});
   void RefillTemporalCandidates(const cv::Mat& image,
                                 const std::vector<Observation>& mapped,
-                                int capacity);
+                                int capacity,
+                                const cv::Mat& allowed_mask = {});
   const std::vector<MonoCandidate>& monoCandidates() const {
     return mono_candidates_;
   }

@@ -79,7 +79,8 @@ class LocalMappingWorker {
   void Loop();
   void PushResult(LocalMappingResult result);
   void LaunchLandmarkCreation(const CrossKeyframeTracker& tracker,
-                              const cv::Mat& image);
+                              const cv::Mat& image,
+                              const cv::Mat& mask = {});
   void ApplyLandmarkCreation(bool drain = false);
   struct LandmarkCreation;
   const LocalMappingWorkerMode mode_;

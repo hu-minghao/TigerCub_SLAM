@@ -171,7 +171,7 @@ FrameTrackingOutput FrameTracker::Process(
       }
       auto tracked = frontend_.Track(
           previous.left, images.left, previous_observations,
-          1., predictions);
+          1., predictions, images.left_mask);
       if (config_.temporal_orb_check) {
         std::unordered_map<int, cv::Point2f> before;
         before.reserve(previous_observations.size());
@@ -492,9 +492,10 @@ FrameTrackingOutput FrameTracker::Process(
                                   config_.temporal_orb_check ? &appearance : nullptr,
                                   &drifted, config_.temporal_orb_max_hamming);
     work.orb_corners_redetected = frontend_.RedetectDriftedCorners(
-        images.left, frame.observations, drifted, capacity);
+        images.left, frame.observations, drifted, capacity, images.left_mask);
     if (track_candidates && (mono || frame.observations.size() < kWeakTrackingObservations))
-      frontend_.RefillTemporalCandidates(images.left, frame.observations, capacity);
+      frontend_.RefillTemporalCandidates(images.left, frame.observations,
+                                         capacity, images.left_mask);
   }
   stamp(frame);
   if (config_.track_ray_check && factory_->geometry() && !expired() &&

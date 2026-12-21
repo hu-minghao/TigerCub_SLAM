@@ -49,6 +49,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
+import cv2
 import numpy as np
 import yaml
 
@@ -62,6 +63,14 @@ PAIRS = {
     "left-hand": ("camera-rtsp-ll-hand", "camera-rtsp-lr-hand"),
     "right-hand": ("camera-rtsp-rl-hand", "camera-rtsp-rr-hand"),
 }
+
+# Per-channel fisheye valid-area masks (full-resolution PNG, 255 = usable).
+# The wrist cameras see their own gripper/wrist structure and lens vignetting
+# at the image border; masking those regions keeps feature detection/tracking
+# on scene texture. Shipped under config/fisheye_masks/ISuit-V3.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MASK_DIR = REPO_ROOT / "config" / "fisheye_masks" / "ISuit-V3"
+HAND_PAIRS = {"left-hand", "right-hand"}
 
 # per-pair IMU: (record basename, calibration imu name, gyro scale, accel scale).
 # fpv uses rk_fpv_imu raw counts (16.4 LSB/(deg/s), 4096 LSB/g); hand IMUs are SI.
@@ -435,6 +444,38 @@ def pair_frames_by_timestamp(left_frames, right_frames, max_frames=0,
     return pairs
 
 
+def prepare_hand_masks(args, left_channel: str, right_channel: str,
+                       width: int, height: int):
+    """Load and resize the per-camera fisheye masks for a hand pair.
+
+    Returns (left_mask, right_mask) as CV_8UC1 0/255 images at the prepared
+    resolution, or None when masks are disabled/unavailable.
+    """
+    if args.pair not in HAND_PAIRS or args.no_mask:
+        return None
+    mask_dir = args.mask_dir or Path(
+        os.environ.get("WORLDCODE_MASK_DIR", str(DEFAULT_MASK_DIR)))
+    masks = []
+    for channel in (left_channel, right_channel):
+        path = mask_dir / f"{channel}.png"
+        if not path.exists():
+            print(f"[mask] {path} missing; continuing without fisheye mask")
+            return None
+        mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if mask is None:
+            print(f"[mask] cannot read {path}; continuing without mask")
+            return None
+        if mask.shape != (height, width):
+            mask = cv2.resize(mask, (width, height),
+                              interpolation=cv2.INTER_NEAREST)
+        mask = cv2.threshold(mask, 127, 255, cv2.THRESH_BINARY)[1]
+        masks.append(mask)
+    print(f"[mask] fisheye masks from {mask_dir}: "
+          f"{left_channel}={masks[0].mean() / 255:.2f} valid, "
+          f"{right_channel}={masks[1].mean() / 255:.2f} valid")
+    return masks
+
+
 def write_mav0(out: Path, stereo: dict, timestamps, gt_tum, rolling_shutter=None):
     """Write a EuRoC-style mav0/ layout so `--euroc-dir` runs show truth.
 
@@ -618,6 +659,14 @@ def main():
     parser.add_argument("--rs-time-offset-ms", type=float, default=-17.1,
                         help="offset from frame timestamp to optical center / "
                              "center-row exposure time (ms, default -17.1)")
+    parser.add_argument(
+        "--mask-dir", type=Path,
+        help="directory with per-channel fisheye masks (<channel>.png, "
+             "e.g. camera-rtsp-ll-hand.png); default config/fisheye_masks/"
+             "ISuit-V3. Applied to left-hand/right-hand pairs only.",
+    )
+    parser.add_argument("--no-mask", action="store_true",
+                        help="do not write fisheye masks for hand pairs")
     args = parser.parse_args()
 
     datacore = args.worldcode / "datacore_data"
@@ -750,6 +799,12 @@ def main():
         for index, stamp in enumerate(timestamps):
             stream.write(f"{stamp},{index:06d}.png\n")
 
+    hand_masks = prepare_hand_masks(args, left_channel, right_channel,
+                                    width, height)
+    if hand_masks is not None:
+        cv2.imwrite(str(args.out / "mask0.png"), hand_masks[0])
+        cv2.imwrite(str(args.out / "mask1.png"), hand_masks[1])
+
     def camera_entry(channel):
         calibration_entry = cameras[channel]
         matrix = np.array(calibration_entry["IntMat"]).reshape(3, 3) * scale
@@ -782,6 +837,9 @@ def main():
             "T_body_from_imu": np.asarray(rs["body_from_imu"]).tolist(),
             "gyro_bias": [0.0, 0.0, 0.0],
         }
+    if hand_masks is not None:
+        stereo["mask0"] = "mask0.png"
+        stereo["mask1"] = "mask1.png"
     with open(args.out / "stereo.yaml", "w") as stream:
         yaml.safe_dump(stereo, stream, sort_keys=False)
 
@@ -790,6 +848,10 @@ def main():
             yaml.safe_dump(calibration, stream, sort_keys=False)
 
     mav0 = write_mav0(args.out, stereo, timestamps, args.gt_tum, rs)
+    mav0_dir = mav0 if mav0 is not None else args.out / "mav0"
+    if hand_masks is not None and mav0_dir.is_dir():
+        cv2.imwrite(str(mav0_dir / "mask0.png"), hand_masks[0])
+        cv2.imwrite(str(mav0_dir / "mask1.png"), hand_masks[1])
 
     print(f"[calib] baseline {baseline * 1000:.1f} mm, image {width}x{height}")
     print(f"[done] dataset ready: {args.out}")
