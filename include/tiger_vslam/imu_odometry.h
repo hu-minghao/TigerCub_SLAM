@@ -25,8 +25,14 @@ class OdometryFrame {
 struct ImuPropagation {
   ImuSample previous;
   inertial::State state;
+  // Each anchor owns its response. Delayed corrections replay raw packets
+  // with the new model, while the previous cursor keeps its own model.
+  Matrix3 gyro_response = Matrix3::Identity();
   bool Valid() const;
   bool Advance(const ImuSample& packet);
+  // Match a rebuilt solution to the old prediction at the same IMU time.
+  // A fractional camera endpoint is used only internally, never published.
+  bool AlignOutput(const ImuPropagation& old, OdometryFrame& frame) const;
   ImuOdometrySample Sample(int64_t anchor_ns, uint64_t segment) const;
 };
 
@@ -35,7 +41,8 @@ struct ImuPropagation {
 class ImuOdometry {
  public:
   bool Correct(const ImuSample& at, const inertial::State& state,
-               uint64_t segment);
+               uint64_t segment, OdometryFrame* continuing_output = nullptr,
+               const Matrix3& gyro_response = Matrix3::Identity());
   std::optional<ImuOdometrySample> Push(const ImuSample& packet);
 
  private:

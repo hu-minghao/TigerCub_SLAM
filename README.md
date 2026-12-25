@@ -23,6 +23,10 @@ TigerCub SLAM 是一个基于传统多视图几何的视觉 SLAM 框架，支持
 
 双目建图通过 YAML 中的 `use_imu` 选择后端。`--config config/visual.yaml` 使用原有视觉优化，即使数据集包含 IMU。`--config config/vislam.yaml` 在带原始 IMU 的 EuRoC 双目输入上启用[视觉惯性联合滑窗](docs/design/online-vislam.md)和高频里程计。未传配置或惯性参数时默认纯视觉。随附短序列仅含图像和参考轨迹。
 
+针孔与原始 KB4 鱼眼的单目、双目均可选择[多视图 VISLAM 精度配置](docs/design/vislam-multiview.md)。运行 `scripts/run_vislam_accuracy.sh --monocular --gui MAV0_DIR OUTPUT_DIR` 查看单目回放，双目去掉 `--monocular`。加上 `--online-only` 只运行在线估计。无界面整段评测去掉 `--gui`。两种方式默认按 IMU 时钟回放，异步更新历史图。查看[在线回环与实时性评测](docs/design/vislam-online-loops.md)了解纯视觉 Sim(3) / SE(3)、VI 重力对齐 4DoF 和 SE(3) 的选择及对照命令。
+
+单目 VISLAM 的[前端、局部 BA 与遮挡恢复](docs/design/vi-frontend-coupling.md)介绍了窗口选帧、零速更新和相对位姿协方差诊断。
+
 ## 快速开始
 
 观看 [TigerCub SLAM 项目解说视频（哔哩哔哩）](https://www.bilibili.com/video/BV1MXkYzNEXS/?vd_source=2fef83441356049d855bb45b76cbf3a4)。
@@ -118,7 +122,7 @@ cmake --build build-headless --target tiger_vslam -j2
 
 ## 数据集与 GUI
 
-以下命令从本工程根目录运行。EuRoC 直接读取解压后的 `mav0`。KITTI 00 和 TUM VI corridor4 使用仓库内的适配元数据，需先按[数据准备说明](data/README.md)接入图像目录。
+以下命令从本工程根目录运行。EuRoC 直接读取解压后的 `mav0`。KITTI 00 和 TUM VI corridor4 使用仓库内的适配元数据，需先按[数据准备说明](data/README.md)接入图像目录。TARS worldcode（ISuit-V3 的 FPV / 手腕原始鱼眼）可用 [`scripts/prepare_worldcode.py`](scripts/prepare_worldcode.py) 转换为带 IMU、mask 与动捕真值的 `mav0`，单目鱼眼、双目鱼眼视觉和 VISLAM 命令见[worldcode 数据指南](docs/getting-started/worldcode.md)。
 
 `--monocular` 只读取 `cam0` 的图像与标定，双目命令同时读取 `cam0` 和 `cam1`。算法结果写入各命令的 `--output` 目录，轨迹文件为 `trajectory.tum` 和 `trajectory.csv`。示例使用同一个[桌面构建](#桌面构建)运行两种界面模式。使用[无界面构建](#无界面构建)时，把无界面命令中的 `./build/extras/tiger_vslam` 改成 `./build-headless/extras/tiger_vslam`。
 
@@ -200,7 +204,25 @@ MH01="$PWD/results/datasets/MH_01_easy/mav0"
 ./scripts/run_vislam_gui.sh data/adapters/tumvi_corridor4/mav0
 ```
 
-**无界面批处理**
+**鱼眼单目与双目多视图 VISLAM** 共用短窗 VIBA、局部 BA 的像素关联、历史图和逐包 IMU 里程计。精度配置默认在序列结束后再做全程联合优化，使用 `--online-only` 可跳过这一步。去掉 `--gui` 即可无界面运行。[鱼眼相机模型与重访约束](docs/design/vislam-multiview.md#原始鱼眼模型)
+
+```bash
+MAV0=data/adapters/tumvi_corridor4/mav0
+scripts/run_vislam_accuracy.sh --monocular --gui "$MAV0" results/corridor4-vi-mono
+scripts/run_vislam_accuracy.sh --gui "$MAV0" results/corridor4-vi-stereo
+```
+
+也可直接适配已解压的 [TUM VI 标定版](https://cvg.cit.tum.de/data/datasets/visual-inertial-dataset) `512_16` 序列。以 Room1 为例，目标目录需尚未创建，原始图像保留在下载目录中。
+
+```bash
+SRC="$HOME/data/dataset-room1_512_16/mav0"
+MAV0=results/room1-adapter/mav0
+python3 scripts/prepare_tumvi_mav0.py "$SRC" "$MAV0"
+scripts/run_vislam_accuracy.sh --monocular "$MAV0" results/room1-vi-mono
+scripts/run_vislam_accuracy.sh "$MAV0" results/room1-vi-stereo
+```
+
+**纯视觉无界面批处理**
 
 ```bash
 # 单目
@@ -254,7 +276,7 @@ python3 scripts/evaluate_euroc.py "$MH01" results/mh01_mono/trajectory.csv --mon
   --max-frames 120 --stereo-cycle --gui --autoplay
 ```
 
-无界面运行使用 `build-headless/extras/tiger_vslam`，把 `--gui --autoplay` 换成 `--no-gui`。[自有双目数据指南](docs/getting-started/own-stereo-data.md)有目录示例、时间戳 CSV、标定 YAML 模板，以及针孔与鱼眼的运行设置。
+无界面运行使用 `build-headless/extras/tiger_vslam`，把 `--gui --autoplay` 换成 `--no-gui`。[自有双目数据指南](docs/getting-started/own-stereo-data.md)有目录示例、时间戳 CSV、标定 YAML 模板，以及针孔与鱼眼的运行设置。若数据来自 TARS `worldcode_*` 采集（可直接读取 mp4、CyberRT IMU record 与官方标定接口），使用 `scripts/prepare_worldcode.py` 一键生成上述标定、时间戳、`mav0` 和鱼眼 mask，见 [worldcode 指南](docs/getting-started/worldcode.md)。
 
 ## ROS1 双目 bag 与 RViz
 

@@ -46,6 +46,14 @@ Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
                                   const ImuNoise& noise,
                                   const Eigen::Matrix<double, 6, 1>& bias =
                                       Eigen::Matrix<double, 6, 1>::Zero());
+// After the fixed sensor-axis rotations, omega = M (gyro - bg).
+// Rows are right rotation, velocity and position. Columns are M in row
+// order. Bias and density units remain those of the input IMU stream.
+using GyroResponseJacobian = Eigen::Matrix<double, 9, 9>;
+Preintegration PreintegrateWithGyroResponse(
+    const std::vector<ImuSample>& samples, const ImuNoise& noise,
+    const Eigen::Matrix<double, 6, 1>& bias, PreintegrationMethod method,
+    const Matrix3& response, GyroResponseJacobian* jacobian = nullptr);
 bool OptimizeStereoInertial(const EurocReader& reader,
                             const std::filesystem::path& dataset,
                             const std::filesystem::path& output,

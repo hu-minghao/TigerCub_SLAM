@@ -14,6 +14,10 @@ std::optional<std::chrono::steady_clock::time_point> MakeFrontendDeadline(
 inline bool IsLiveStereoMapping(const StereoConfig& config) {
   return config.map_input.empty() && config.long_term_map_input.empty();
 }
+LoopModel ParseLoopModel(const std::string& name);
+const char* LoopModelName(LoopModel model);
+LoopModel ResolveLoopModel(const StereoConfig& config);
+
 // Apply the sensor selection before validation and local BA scheduling.
 // The presence of IMU files does not select a backend.
 StereoConfig LoadBackendConfig(const std::filesystem::path& path,

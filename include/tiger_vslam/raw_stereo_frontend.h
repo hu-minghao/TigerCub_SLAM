@@ -5,10 +5,12 @@ namespace keyframe {
 constexpr size_t kWeakTrackingObservations = 75;
 
 void AppendContrastCorners(const cv::Mat& image, const StereoFrame& reserved,
-                           int limit, std::vector<cv::Point2f>& corners);
+                           int limit, std::vector<cv::Point2f>& corners,
+                           const cv::Mat* allowed_mask = nullptr);
 std::vector<cv::Point2f> DetectStereoSeedCorners(
     const cv::Mat& image, const StereoFrame& frame, int needed,
-    const std::vector<MonoCandidate>& priority);
+    const std::vector<MonoCandidate>& priority,
+    const cv::Mat* allowed_mask = nullptr, bool fast = false);
 // Geometry authority for explicitly selected raw sensor pixels.
 class RawStereoFrontend {
  public:
@@ -21,7 +23,9 @@ class RawStereoFrontend {
                                  const cv::Mat& current,
                                  const std::vector<Observation>& features,
                                  double previous_over_current_gain,
-                                 const std::vector<cv::Point2f>& predictions = {}) const;
+                                 const std::vector<cv::Point2f>& predictions = {},
+                                 TemporalPyramids* pyramids = nullptr,
+                                 const cv::Mat& allowed_mask = {}) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;

@@ -26,6 +26,22 @@ struct TrackingWorkStatistics {
   size_t orb_appearance_compared = 0, orb_appearance_rejected = 0;
   size_t orb_corners_redetected = 0;
   size_t orb_anchor_changes = 0, orb_geometry_retained = 0;
+  size_t track_ray_checked = 0, track_ray_rejected = 0;
+  size_t track_ray_right_cleared = 0, track_ray_bypassed = 0;
+  size_t track_prefilter_checked = 0, track_prefilter_rejected = 0;
+  size_t track_prefilter_fixed = 0, track_prefilter_bypassed = 0;
+  size_t flow_reference = 0, flow_tracked = 0, rotated_flow_added = 0;
+  // Track one reference cohort through the stages. A monocular point
+  // cannot be assigned a range in metres until VI scale is available.
+  size_t range_known = 0, near_reference = 0, near_flow = 0;
+  size_t near_after_prefilter = 0, near_tracked = 0;
+  size_t temporal_corners = 0, temporal_forward = 0;
+  size_t temporal_triangulated = 0, temporal_verified = 0;
+  // Untriangulated left tracks, separate from landmark observations.
+  size_t candidates_before = 0, candidates_carried = 0, candidates_after = 0;
+  size_t history_added = 0, candidates_recovered = 0;
+  bool near_dominated = false, background_refit = false;
+  bool temporal_combined = false;
   bool truncated = false, soft_time_exceeded = false;
 };
 struct TrackingResult {
@@ -38,6 +54,7 @@ struct TrackingResult {
   std::optional<LocalMapToken> source_token;
   TrackingWorkStatistics work;
   std::string reason, calibration_version, noise_version;
+  std::vector<CrossKeyframeMatch> temporal_matches = {};
 };
 // Rejects missing, invalid or stale bindings in a nonempty frame.
 std::vector<ObservationGroupId> CaptureTrackingCohort(const StereoFrame& frame);
@@ -54,6 +71,7 @@ TrackingResult DescribeTrackingWithPointLookup(
     const std::vector<ObservationGroupId>& input_groups,
     const std::function<Vector3(int)>& point_lookup,
     const StereoFactorFactory& factory, bool success, bool initializing = false,
-    const std::string& failure_reason = {});
+    const std::string& failure_reason = {},
+    const std::vector<CrossKeyframeMatch>& temporal_matches = {});
 }  // namespace keyframe
 #endif

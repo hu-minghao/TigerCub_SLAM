@@ -198,7 +198,7 @@ MonoInitialization InitializeModelPixels(
     const Eigen::Vector2d a(points0[i].x, points0[i].y);
     const Eigen::Vector2d b(points1[i].x, points1[i].y);
     Eigen::Vector3d point;
-    if (!views.Triangulate(a, b, .3, 65, point)) continue;
+    if (!views.Triangulate(a, b, config.min_landmark_range, 65, point)) continue;
     Eigen::Vector2d projected;
     if (!views.ProjectRight(point, projected) ||
         (projected - b).norm() > config.reproj_threshold_px)
@@ -390,7 +390,9 @@ MonoInitialization InitializeFromCorrespondences(
 MonoInitialization InitializeMonocular(const cv::Mat& image0,
                                        const cv::Mat& image1,
                                        const CameraCalibration& calibration,
-                                       const MonoInitializerConfig& config) {
+                                       const MonoInitializerConfig& config,
+                                       const cv::Mat& mask0,
+                                       const cv::Mat& mask1) {
   MonoInitialization result;
   if (image0.empty() || image1.empty()) return result;
   cv::Mat g0 = image0.channels() == 1 ? image0 : cv::Mat();
@@ -400,8 +402,8 @@ MonoInitialization InitializeMonocular(const cv::Mat& image0,
   cv::Ptr<cv::ORB> orb = cv::ORB::create(config.orb_features);
   std::vector<cv::KeyPoint> k0, k1;
   cv::Mat d0, d1;
-  orb->detectAndCompute(g0, cv::noArray(), k0, d0);
-  orb->detectAndCompute(g1, cv::noArray(), k1, d1);
+  orb->detectAndCompute(g0, mask0, k0, d0);
+  orb->detectAndCompute(g1, mask1, k1, d1);
   if (d0.empty() || d1.empty()) {
     result.model = "failure";
     return result;

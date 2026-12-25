@@ -11,6 +11,7 @@
 #include "tiger_vslam/imu.h"
 #include "tiger_vslam/landmark_quality_report.h"
 #include "tiger_vslam/local_ba_controller.h"
+#include "tiger_vslam/local_mapping_worker.h"
 #include "tiger_vslam/long_term_map.h"
 #include "tiger_vslam/map_export.h"
 #include "tiger_vslam/stereo.h"
@@ -97,14 +98,16 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
     for (auto& point : points)
       point.position = c.gravity_from_map->Transform(point.position);
     changed = true;
+    std::vector<StereoFrame> startup_frames;
     if (c.batch_seed) {
       if (hooks.stage)
         hooks.stage("inertial_ba", 0,
                     config.global_iterations * config.inertial_rounds);
-      SolveInertialBatch(reader, dataset, output, frames, points, config,
-                         c.batch_seed->stationary,
-                         hooks.optimization_checkpoint,
-                         &c.batch_seed->calibration);
+      auto solution = SolveInertialBatch(reader, dataset, output, frames, points, config,
+                                         c.batch_seed->stationary,
+                                         hooks.optimization_checkpoint,
+                                         &c.batch_seed->calibration);
+      startup_frames = std::move(solution.startup_frames);
       for (auto& frame : frames)
         if (!frame.keyframe)
           frame.from_anchor =
@@ -114,12 +117,25 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
       capture_stage("post_inertial");
     }
     auto rows = CaptureTrajectoryPoseRows(frames);
+    for (const auto& earlier : startup_frames)
+      rows.at(earlier.id) = CaptureTrajectoryPoseRow(earlier);
     for (auto& row : rows) {
       row.pose.translation *= c.metric_scale;
       row.pose = Compose(c.body_from_camera, row.pose);
     }
+    if (config.monocular) {
+      // Change units only after the last visual/loop update. The body
+      // trajectory above already includes the physical, unscaled lever arm.
+      for (auto& frame : frames) {
+        frame.pose.translation *= c.metric_scale;
+        frame.from_anchor.translation *= c.metric_scale;
+      }
+      for (auto& point : points) point.position *= c.metric_scale;
+    }
     WriteTrajectoryFiles(output, "trajectory_imu.csv", "trajectory_imu.tum",
                          rows, Matrix3::Identity());
+  } else if (config.online_vislam && config.monocular) {
+    throw std::runtime_error("Monocular VI could not establish observable metric scale and gravity");
   } else if (config.online_vislam && config.inertial_adjustment) {
     throw std::runtime_error("Final VISLAM BA requires gravity initialization");
   } else if (config.online_vislam) {
@@ -196,7 +212,8 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
       ordinary_refine_ms,
       final_loop_committed,
       c.gravity_from_map.has_value(),
-      c.metric_scale};
+      c.metric_scale,
+      SynchronizeReplayMapping(config, hooks), c.metric_loops};
   WriteStereoRunSummary(output, summary);
   std::cout << "Completed " << frames.size() << " frames in " << seconds
             << " seconds; " << output << std::endl;

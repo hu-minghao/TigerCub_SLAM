@@ -34,6 +34,8 @@ class FeatureView : public QWidget {
   void SetSnapshot(std::shared_ptr<const RuntimeSnapshot> snapshot);
   void SetAgeMaximum(double seconds);
   void SetTailsVisible(bool visible);
+  using PaintObserver = std::function<void(const RuntimeSnapshot&, double)>;
+  void SetPaintObserver(PaintObserver observer) { painted_ = std::move(observer); }
 
  protected:
   void paintEvent(QPaintEvent*) override;
@@ -42,7 +44,7 @@ class FeatureView : public QWidget {
   bool stereo_;
   bool tails_visible_ = true;
   double maximum_ = 5;
-  QImage left_, right_;
+  PaintObserver painted_;
   std::shared_ptr<const RuntimeSnapshot> snapshot_;
 };
 class TrajectoryView : public QWidget {
@@ -82,7 +84,6 @@ class TrajectoryView : public QWidget {
   bool imu_visible_;
   enum class ViewMode { kFit, kFollow, kManual };
   QRect SceneRect() const;
-  QPointF Project(const Vector3& point) const;
   void FitBounds();
   void UpdateViewport();
   QPushButton* fit_button_;

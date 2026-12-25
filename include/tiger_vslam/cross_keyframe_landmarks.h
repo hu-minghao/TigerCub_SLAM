@@ -13,6 +13,8 @@ class StereoFactorFactory;
 
 inline constexpr int64_t kCrossKeyframeMaxHostAgeNs = 4000000000LL;
 inline constexpr size_t kCrossKeyframeBirthLimit = 8;
+inline constexpr size_t kMinTemporalRecovery = 15;
+inline constexpr size_t kMaxTemporalRecovery = 80;
 
 struct CrossKeyframeMatch {
   int host = -1;
@@ -36,13 +38,14 @@ struct CrossKeyframeGeometry {
 std::optional<CrossKeyframeGeometry> TriangulateCrossKeyframe(
     const StereoFactorFactory& factory, const CameraPose& host,
     const CameraPose& current, cv::Point2f host_pixel,
-    cv::Point2f current_pixel);
+    cv::Point2f current_pixel, double meters_per_unit = 0.);
 
 bool CheckCrossKeyframeSupport(const StereoFactorFactory& factory,
                                const CameraPose& host,
                                const CameraPose& current,
                                const CameraPose& support, const Vector3& world,
-                               cv::Point2f support_pixel);
+                               cv::Point2f support_pixel,
+                               double meters_per_unit = 0.);
 
 struct CrossKeyframeStatistics {
   size_t candidate_hosts = 0, neighborhood_scans = 0;
@@ -58,19 +61,22 @@ class CrossKeyframeTracker {
   void Remember(const cv::Mat& gray, const StereoFrame& committed,
                 const std::vector<cv::Point2f>& deferred = {},
                 bool defer_detection = false,
-                const std::vector<MonoCandidate>& candidates = {});
+                const std::vector<MonoCandidate>& candidates = {},
+                const cv::Mat& mask = {});
   std::vector<CrossKeyframeMatch> Propose(
       const cv::Mat& current_gray, const StereoFrame& current,
       const std::vector<StereoFrame>& frames,
       const std::vector<Landmark>& points, const StereoFactorFactory& factory,
       const std::vector<cv::Point2f>& deferred = {},
-      const std::vector<MonoCandidate>& candidates = {});
+      const std::vector<MonoCandidate>& candidates = {},
+      const cv::Mat& current_mask = {});
   const CrossKeyframeStatistics& statistics() const { return statistics_; }
   std::vector<CrossKeyframeMatch> ProposeOrb(
       const cv::Mat& current_gray, const StereoFrame& current,
       const std::vector<StereoFrame>& frames,
       const std::vector<Landmark>& points, const StereoFactorFactory& factory,
-      size_t limit, const std::vector<cv::Point2f>& deferred = {});
+      size_t limit, const std::vector<cv::Point2f>& deferred = {},
+      const cv::Mat& current_mask = {});
   const CrossKeyframeStatistics& orb_statistics() const {
     return orb_statistics_;
   }
@@ -80,7 +86,8 @@ class CrossKeyframeTracker {
   std::vector<CrossKeyframeLink> ProposeLinks(
       const cv::Mat& current_gray, const StereoFrame& current,
       const std::vector<StereoFrame>& frames,
-      const std::vector<Landmark>& points, const StereoFactorFactory& factory);
+      const std::vector<Landmark>& points, const StereoFactorFactory& factory,
+      const cv::Mat& current_mask = {});
   const CrossKeyframeStatistics& link_statistics() const {
     return link_statistics_;
   }
@@ -95,6 +102,7 @@ class CrossKeyframeTracker {
     cv::Mat gray;
     std::shared_ptr<CachedCorners> corners;
     std::vector<MonoCandidate> candidates;
+    cv::Mat mask;
   };
   static const std::vector<cv::Point2f>& Corners(const CachedKeyframe& cached,
                                                  const StereoFrame& frame);

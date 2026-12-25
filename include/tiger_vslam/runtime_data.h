@@ -1,6 +1,7 @@
 #ifndef TIGER_VSLAM_RUNTIME_DATA_H_
 #define TIGER_VSLAM_RUNTIME_DATA_H_
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -106,9 +107,14 @@ struct RuntimeSnapshot {
   std::vector<RuntimeLandmark> map;
   FinalLoopComparison final_loop_comparison;
   RuntimeMetrics metrics;
+  // Independent of the map snapshot and terminal trajectory.
+  std::shared_ptr<const RuntimeMetrics> online_metrics;
   RuntimeMotion motion;
   std::vector<PlotSample> frame_times, inlier_rates;
   StereoImageMode image_mode = StereoImageMode::kRectified;
+  // Delivery timestamps are on the host steady clock, never the sensor clock.
+  std::chrono::steady_clock::time_point display_posted{}, display_started{}, display_ready{};
+  double display_sample_ms = 0.;
 };
 class RuntimeEvaluator;
 class RuntimeRecorder {
@@ -117,6 +123,8 @@ class RuntimeRecorder {
                            bool scale_align = false);
   ~RuntimeRecorder();
   void Start(const EurocReader& reader, int count);
+  // VI image-time publications survive coalescing of intermediate images.
+  void RecordOdometry(int64_t stamp, const CameraPose& odom_from_body);
   std::shared_ptr<RuntimeSnapshot> Frame(DisplayFrame frame);
   std::shared_ptr<RuntimeSnapshot> Frame(
       const StereoImages& images, const std::vector<StereoFrame>& frames,
@@ -153,7 +161,8 @@ class RuntimeRecorder {
   int64_t first_ = 0;
   double compute_ms_ = 0;
   std::vector<PlotSample> frame_times_, inlier_rates_;
-  std::vector<PlotSample> ate_history_;
+  std::vector<PlotSample> ate_history_, online_ate_history_;
+  std::vector<RuntimePose> online_;
   std::vector<std::pair<int, int>> loop_edges_;
   LoopEvent latest_loop_;
   std::vector<LoopEvent> loop_history_;

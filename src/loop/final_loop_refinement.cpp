@@ -325,7 +325,9 @@ bool RefineFinalLoopMap(const EurocPipelineFinishContext& c) {
   if (c.config.monocular) {
     const char* requested = std::getenv("VSLAM_ENABLE_MONO_SIM3_LOOP");
     const bool enabled = requested && std::string(requested) == "1";
-    if (enabled) return RefineMonoFinalLoopMap(c);
+    if (enabled && !c.config.online_vislam &&
+        ResolveLoopModel(c.config) == LoopModel::kSim3)
+      return RefineMonoFinalLoopMap(c);
     if (c.hooks.final_loop_comparison)
       c.hooks.final_loop_comparison(FinalLoopStatus::kUnavailable, {}, {});
     return false;

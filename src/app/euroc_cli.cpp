@@ -52,11 +52,13 @@ int RunEuroc(int argc, char** argv) {
   StereoConfig config;
   std::optional<double> accel_noise_override;
   std::optional<std::filesystem::path> backend_config;
-  std::optional<bool> gui;
+  std::optional<bool> gui, async_history, track_outliers;
+  std::optional<double> image_rate_hz;
   StereoFolderInput folders;
   std::filesystem::path calibration, imu_root;
   bool mode_explicit = false, auto_mode = false;
-  bool autoplay = false, offline_imu = false;
+  bool autoplay = false, offline_imu = false, exit_on_finish = false;
+  bool check_config = false;
   std::optional<double> offset_override;
   bool live_preview = false;
   bool monocular = false;
@@ -73,6 +75,7 @@ int RunEuroc(int argc, char** argv) {
           << "TigerVSLAM stereo inputs\n"
              "  --euroc-dir MAV0_DIR --output DIR [--config FILE]\n"
              "  --config FILE  Backend YAML with use_imu and optional preintegration\n"
+             "  --check-config  Validate options and backend YAML without starting playback\n"
              "  --calibration FILE --left-dir DIR --right-dir DIR "
              "(--timestamps CSV | --fps FPS) --output DIR\n"
              "  --imu-root DIR  Folder VISLAM with --timestamps and DIR/imu0/{sensor.yaml,data.csv}\n"
@@ -80,6 +83,7 @@ int RunEuroc(int argc, char** argv) {
              "  --pose-every N  Log a pose every N frames (default 20, "
              "0 disables)\n"
              "  --autoplay  Start playback when the --gui window opens\n"
+             "  --exit-on-finish  Close the --gui window when playback finishes\n"
              "  --live-preview  Save live images and tracks (folder input "
              "with --fps and --no-gui)\n"
              "Options: --image-mode auto|rectified|raw "
@@ -98,7 +102,14 @@ int RunEuroc(int argc, char** argv) {
              "--no-ba --defer-local-ba --realtime-priority "
              "--no-realtime-priority "
              "--gui --no-gui "
-             "--monocular  Monocular frontend (EuRoC cam0, arbitrary scale)\n"
+             "--monocular  Monocular frontend (EuRoC cam0, metric with VI)\n"
+             "  --rolling-shutter | --no-rolling-shutter  Gyro row correction\n"
+             "  --rs-row-delay-us US --rs-time-offset-ms MS  Prepared image timing\n"
+             "  --track-ray-check | --no-track-ray-check  Temporal ray filter\n"
+             "  --track-ray-imu | --no-track-ray-imu  Gyro or visual rotation\n"
+             "  --track-ray-threshold-deg DEG --track-ray-window-s SEC\n"
+             "  --image-rate-hz HZ  Limit camera inputs on sensor time (0 keeps all)\n"
+             "  --track-outliers | --no-track-outliers  Screen gyro-compensated tracks before PnP\n"
              "  --baseline --dense-local-ba "
              "--anchor-tracking --lk-orb-check --no-lk-orb-check --lk-orb-threshold BITS "
              "--multiview --model-multiview --photometric-stereo "
@@ -108,6 +119,8 @@ int RunEuroc(int argc, char** argv) {
              "--stereo-depth-filter --no-stereo-depth-filter "
              "--weak-depth-rescue --no-weak-depth-rescue "
              "--cross-keyframe-association "
+             "--loop-model auto|off|sim3|se3|4dof --compare-loop-models "
+             "--history-mode async|sync "
              "--async-loop-keyframe-stride N "
              "--async-loop-max-queue-wait-ms MS --async-pgo-time-ms MS "
              "--no-landmark-quality "
@@ -125,17 +138,19 @@ int RunEuroc(int argc, char** argv) {
              "--record-online-odometry --record-optimization-stages "
              "--loop-vocabulary FILE "
              "--save-map --save-long-term-map --refine-map FILE --vislam|--vislam-midpoint "
-             "--vislam-solve-budget-ms MS --offline-imu "
+             "--vislam-solve-budget-ms MS --offline-imu --vi-relative-covariance "
              "--imu-offset-s SEC --fixed-imu-offset --estimate-imu-extrinsics --imu "
              "--imu-constant-bias "
              "--visual-sigma PIXELS --imu-stride N --gravity-sigma M_S2 "
              "--imu-noise-scale FACTOR "
              "--imu-init --imu-stationary --imu-rounds N "
-             "--imu-solver auto|sparse|jacobi|cluster "
+             "--imu-solver auto|sparse|jacobi|cluster|staged|multiview "
              "--support-diagnostics\n";
       return 0;
     }
     if (arg == "--baseline") {
+      config.rolling_shutter = false;
+      config.track_ray_check = false;
       config.realtime_priority = false;
       config.anchor_tracking = false;
       config.multiview_triangulation = false;
@@ -158,6 +173,7 @@ int RunEuroc(int argc, char** argv) {
       config.backend_threads = 2;
       config.loop_features = 2000;
       config.profile_frontend = false;
+      config.vi_relative_covariance = false;
       config.record_online_odometry = false;
       config.map_vocabulary.clear();
       config.stereo_temporal_cycle = false;
@@ -166,7 +182,9 @@ int RunEuroc(int argc, char** argv) {
       if (backend_config)
         throw std::invalid_argument("Specify --config only once");
       backend_config = value();
-    } else if (arg == "--euroc-dir")
+    } else if (arg == "--check-config")
+      check_config = true;
+    else if (arg == "--euroc-dir")
       dataset = value();
     else if (arg == "--imu-root")
       imu_root = value();
@@ -281,7 +299,16 @@ int RunEuroc(int argc, char** argv) {
       config.photometric_stereo = true;
     else if (arg == "--photometric-ba")
       config.photometric_bundle = true;
-    else if (arg == "--async-loop-keyframe-stride")
+    else if (arg == "--loop-model")
+      config.loop_model = ParseLoopModel(value());
+    else if (arg == "--compare-loop-models")
+      config.compare_loop_models = true;
+    else if (arg == "--history-mode") {
+      const auto mode = value();
+      if (mode != "async" && mode != "sync")
+        throw std::invalid_argument("Expected --history-mode async or sync");
+      async_history = mode == "async";
+    } else if (arg == "--async-loop-keyframe-stride")
       config.async_loop_keyframe_stride = std::stoi(value());
     else if (arg == "--async-loop-max-queue-wait-ms")
       config.async_loop_max_queue_wait_ms = std::stod(value());
@@ -305,6 +332,8 @@ int RunEuroc(int argc, char** argv) {
       config.loop_features = std::stoi(value());
     else if (arg == "--profile-frontend")
       config.profile_frontend = true;
+    else if (arg == "--vi-relative-covariance")
+      config.vi_relative_covariance = true;
     else if (arg == "--record-optimization-stages")
       config.record_optimization_stages = true;
     else if (arg == "--record-online-odometry")
@@ -354,6 +383,28 @@ int RunEuroc(int argc, char** argv) {
       config.online_vislam = PreintegrationMethod::kTangent;
     else if (arg == "--vislam-midpoint")
       config.online_vislam = PreintegrationMethod::kMidpoint;
+    else if (arg == "--image-rate-hz") {
+      const auto rate = value();
+      size_t used = 0;
+      image_rate_hz = std::stod(rate, &used);
+      if (used != rate.size()) throw std::invalid_argument("Invalid --image-rate-hz");
+    }
+    else if (arg == "--track-outliers" || arg == "--no-track-outliers")
+      track_outliers = arg == "--track-outliers";
+    else if (arg == "--rolling-shutter" || arg == "--no-rolling-shutter")
+      config.rolling_shutter = arg == "--rolling-shutter";
+    else if (arg == "--rs-row-delay-us")
+      config.rolling_shutter_row_delay_s = std::stod(value()) * 1e-6;
+    else if (arg == "--rs-time-offset-ms")
+      config.rolling_shutter_time_offset_s = std::stod(value()) * 1e-3;
+    else if (arg == "--track-ray-check" || arg == "--no-track-ray-check")
+      config.track_ray_check = arg == "--track-ray-check";
+    else if (arg == "--track-ray-imu" || arg == "--no-track-ray-imu")
+      config.track_ray_use_imu = arg == "--track-ray-imu";
+    else if (arg == "--track-ray-threshold-deg")
+      config.track_ray_threshold_deg = std::stod(value());
+    else if (arg == "--track-ray-window-s")
+      config.track_ray_window_s = std::stod(value());
     else if (arg == "--offline-imu")
       offline_imu = true;
     else if (arg == "--vislam-solve-budget-ms")
@@ -395,6 +446,8 @@ int RunEuroc(int argc, char** argv) {
       gui = false;
     else if (arg == "--autoplay")
       autoplay = true;
+    else if (arg == "--exit-on-finish")
+      exit_on_finish = true;
     else if (arg == "--live-preview")
       live_preview = true;
     else if (arg == "--monocular")
@@ -404,6 +457,8 @@ int RunEuroc(int argc, char** argv) {
   }
   if (autoplay && !gui.value_or(false))
     throw std::invalid_argument("--autoplay requires --gui");
+  if (exit_on_finish && !gui.value_or(false))
+    throw std::invalid_argument("--exit-on-finish requires --gui");
   const bool folder_mode = !calibration.empty() || !folders.left.empty() ||
                            !folders.right.empty() ||
                            !folders.timestamps.empty() || folders.fps != 0;
@@ -443,9 +498,12 @@ int RunEuroc(int argc, char** argv) {
           "Folder VISLAM requires --imu-root and --timestamps without --fps");
     dataset = imu_root;
   } else if (!dataset.empty() && !mode_explicit &&
-             (auto_mode || (config.online_vislam && !monocular))) {
+             (auto_mode || config.online_vislam)) {
     config.image_mode = DetectEurocImageMode(dataset, monocular);
   }
+  if (async_history) config.async_history = *async_history;
+  if (image_rate_hz) config.image_rate_hz = *image_rate_hz;
+  if (track_outliers) config.track_outliers = *track_outliers;
   if (accel_noise_override) config.imu_noise_scale = *accel_noise_override;
   if (offset_override) config.camera_imu_offset_s = *offset_override;
   config = ValidateStereoPipelineConfig(config);
@@ -467,6 +525,8 @@ int RunEuroc(int argc, char** argv) {
       config.gravity_sigma < 0 || config.gravity_sigma > .2 ||
       config.inertial_rounds < 1 || config.inertial_rounds > 20 ||
       (config.inertial_solver != "auto" && config.inertial_solver != "sparse" &&
+       config.inertial_solver != "staged" &&
+       config.inertial_solver != "multiview" &&
        config.inertial_solver != "jacobi" &&
        config.inertial_solver != "cluster"))
     throw std::runtime_error("Invalid EuRoC configuration");
@@ -478,13 +538,34 @@ int RunEuroc(int argc, char** argv) {
   if (config.record_online_odometry && !config.map_input.empty())
     throw std::runtime_error(
         "Online odometry is unavailable with --refine-map");
+#ifndef VSLAM_WITH_QT_GUI
+  if (gui.value_or(false))
+    throw std::runtime_error("TigerVSLAM was built without Qt. Use --no-gui.");
+#endif
+  if (check_config) {
+    std::cout << "Configuration OK"
+              << " camera=" << (config.monocular ? "mono" : "stereo")
+              << " image_mode="
+              << (config.image_mode == StereoImageMode::kRawModel ? "raw"
+                                                                 : "rectified")
+              << " rolling_shutter=" << (*config.rolling_shutter ? "true" : "false")
+              << " track_ray_check=" << (*config.track_ray_check ? "true" : "false")
+              << " image_rate_hz=" << config.image_rate_hz
+              << " track_outliers=" << (config.track_outliers ? "true" : "false")
+              << " multiview_odometry="
+              << (config.multiview_odometry ? "true" : "false")
+              << " imu_solver="
+              << (config.inertial_adjustment ? config.inertial_solver : "off")
+              << " loop_model=" << LoopModelName(*config.loop_model)
+              << " async_history=" << (config.async_history ? "true" : "false")
+              << " compare_loop_models=" << (config.compare_loop_models ? "true" : "false")
+              << '\n';
+    return 0;
+  }
 #ifdef VSLAM_WITH_QT_GUI
   if (gui.value_or(folder_mode))
     return RunStereoWindow(argc, argv, dataset, output, config, sequence,
-                           log_level, pose_every, autoplay);
-#else
-  if (gui.value_or(false))
-    throw std::runtime_error("TigerVSLAM was built without Qt. Use --no-gui.");
+                           log_level, pose_every, autoplay, exit_on_finish);
 #endif
   PipelineHooks hooks;
   hooks.offline_imu = offline_imu;

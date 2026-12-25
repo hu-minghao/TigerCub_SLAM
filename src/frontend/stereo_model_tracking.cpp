@@ -37,12 +37,17 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
   cv::Mat translation, vector, inliers;
   if (object.size() >= 15) {
     const Camera& camera = model.nominalCamera();
+    const double reproj_threshold =
+        (monocular ? 2.5 : 1.5) / std::max(camera.fx, camera.fy);
+    // A wide KB4 view loses many oblique rays in perspective PnP.
+    // Use a four-point minimal sample on RS images. Native pixel
+    // refinement below still checks every valid ray, including z <= 0.
+    const bool rs = model.rollingShutter();
     solved = cv::solvePnPRansac(object, pixels, cv::Mat::eye(3, 3, CV_64F),
-                                cv::Mat(), vector, translation, false, 200,
-                                (monocular ? 2.5 : 1.5) /
-                                    std::max(camera.fx, camera.fy), .999,
-                                inliers, cv::SOLVEPNP_EPNP);
-    if (diagnostics) diagnostics->ransac_inliers = inliers.rows;
+                                cv::Mat(), vector, translation, false,
+                                rs ? 320 : 200, reproj_threshold, .999, inliers,
+                                rs ? cv::SOLVEPNP_AP3P : cv::SOLVEPNP_EPNP);
+    if (diagnostics) diagnostics->ransac_inliers = solved ? inliers.rows : 0;
   }
   const auto inlier = [&](const CameraPose& candidate, const Observation& obs) {
     return costs.InlierForValidatedMeasurement(candidate, obs, points[obs.point],
@@ -99,11 +104,30 @@ bool TrackModelPixels(const StereoFactorFactory& costs, StereoFrame& frame,
       // An ill-conditioned perspective fit can still have a native-pixel seed.
     }
   }
-  const bool tracked = best.size() >= 15 && RefineTrackingPose(
+  bool tracked = best.size() >= 15 && RefineTrackingPose(
       costs, pose, best, frame.observations, points, budget, inlier);
-  if (!tracked && !RecoverTrackingPose(costs, frame, solved ? &ransac_pose : nullptr,
-                                      points, budget, inlier, pose, best))
-    return false;
+  if (!tracked)
+    tracked = RecoverTrackingPose(costs, frame, solved ? &ransac_pose : nullptr,
+                                  points, budget, inlier, pose, best);
+  if (!tracked && model.rollingShutter()) {
+    // Residual RS warp and KLT drift can exceed the pixel gate. Retry
+    // with twice the radius only in pose recovery. BA stays strict.
+    const auto relaxed = [&](const CameraPose& candidate, const Observation& o) {
+      return costs.InlierForValidatedMeasurement(candidate, o, points[o.point],
+                                                 2.5, 4.);
+    };
+    tracked = RecoverTrackingPose(costs, frame, solved ? &ransac_pose : nullptr,
+                                  points, budget, relaxed, pose, best);
+    if (!tracked && frame.pose.rotation.allFinite() &&
+        frame.pose.translation.allFinite()) {
+      // All observations passed native measurement validation above.
+      pose = frame.pose;
+      best = frame.observations;
+      tracked = RefineTrackingPose(costs, pose, best, frame.observations,
+                                   points, budget, relaxed);
+    }
+  }
+  if (!tracked) return false;
   if (diagnostics)
     diagnostics->refined_inliers = static_cast<int>(best.size());
   frame.pose = pose;

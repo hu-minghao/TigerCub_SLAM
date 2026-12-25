@@ -229,6 +229,18 @@ void DedicatedThread() {
             std::get<MapReadResult>(*map).last_frame->id ==
                 static_cast<int>(std::get<MapReadResult>(*map).frame_count - 1),
         "map read did not return owned values");
+  ReadMapMessage progress;
+  progress.poses = true;
+  Check(worker.Submit(progress) == LocalMappingSubmit::kAccepted,
+        "trajectory request rejected");
+  auto trajectory = worker.WaitResult();
+  const auto& poses = std::get<MapReadResult>(*trajectory);
+  const auto& frames = std::get<MapReadResult>(*map).frames;
+  Check(poses.frames.empty() && poses.points.empty() &&
+            poses.poses.size() == frames.size() &&
+            poses.poses.back().timestamp == frames.back().timestamp &&
+            poses.poses.back().observations == frames.back().observations.size(),
+        "progress must retain observations counts without cloning the whole map");
   Check(worker.Submit(DrainMessage{}) == LocalMappingSubmit::kAccepted,
         "drain message rejected");
   auto drained = worker.WaitResult();

@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <locale>
@@ -54,13 +55,68 @@ int main(int argc, char** argv) {
                   std::chrono::steady_clock::time_point::max(),
           "disabled/normal/saturated deadline calculation");
     const std::filesystem::path output = argv[1];
+    const auto profile = output.string() + ".rate.yaml";
+    std::ofstream(profile) << "use_imu: true\nimage_rate_hz: 20\ntrack_outliers: true\n";
+    const auto limited = ValidateStereoPipelineConfig(LoadBackendConfig(profile, {}));
+    Check(limited.image_rate_hz == 20 && limited.track_outliers &&
+              *limited.track_ray_check, "image rate and track screening");
+    for (const auto* invalid : {"-1", ".nan", ".inf", "fast", "10\nimage_rate_hz: 20"}) {
+      std::ofstream(profile) << "use_imu: true\nimage_rate_hz: " << invalid << "\n";
+      Reject([&] { LoadBackendConfig(profile, {}); }, "image_rate_hz");
+    }
+    std::filesystem::remove(profile);
     Check(!std::filesystem::exists(output), "rejection output must not exist");
     Cli({"tiger_vslam", "--lk-orb-threshold", "257"},
         "--lk-orb-threshold must be between 0 and 256");
     StereoConfig vi;
+    vi.vi_relative_covariance = true;
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "requires online VISLAM");
+    vi.vi_relative_covariance = false;
     vi.estimate_imu_extrinsics = true;
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "require --vislam");
     vi.online_vislam = PreintegrationMethod::kTangent;
+    auto history = vi;
+    history.multiview_odometry = true;
+    Check(ValidateStereoPipelineConfig(history).multiview_odometry,
+          "Rectified VI should allow multiview odometry");
+    history.multiview_history_noise.accel = 0.;
+    Reject([&] { ValidateStereoPipelineConfig(history); }, "noise scale");
+    history.multiview_history_noise.accel = 3.;
+    history.multiview_refinement_noise.accel_walk = -1.;
+    Reject([&] { ValidateStereoPipelineConfig(history); }, "noise scale");
+    history.multiview_refinement_noise.accel_walk = .45;
+    history.multiview_gyro_response_sigma = .001;
+    Check(ValidateStereoPipelineConfig(history).multiview_gyro_response_sigma == .001,
+          "Online-only run should allow an offline calibration preset");
+    history.multiview_right_yaw_sigma_rad = .002;
+    Reject([&] { ValidateStereoPipelineConfig(history); }, "right_yaw_sigma_rad");
+    history.multiview_right_yaw_sigma_rad = .000075;
+    Check(ValidateStereoPipelineConfig(history).multiview_right_yaw_sigma_rad > 0.,
+          "Rectified stereo should accept a small right yaw prior");
+    history.monocular = true;
+    Reject([&] { ValidateStereoPipelineConfig(history); }, "right_yaw_sigma_rad");
+    history.monocular = false;
+    history.multiview_right_yaw_sigma_rad = 0.;
+    history.multiview_odometry = false;
+    Reject([&] { ValidateStereoPipelineConfig(history); }, "requires multiview_odometry");
+    history.multiview_odometry = true;
+    history.image_mode = StereoImageMode::kRawModel;
+    Check(ValidateStereoPipelineConfig(history).multiview_odometry,
+          "Raw pixel history should retain the working camera model");
+    history.multiview_weak_history_noise = ImuNoiseScale{};
+    Reject([&] { ValidateStereoPipelineConfig(history); }, "monocular");
+    history.monocular = true;
+    history.multiview_weak_history_noise->gyro_walk = 0.;
+    Reject([&] { ValidateStereoPipelineConfig(history); }, "noise scale");
+    auto pitch = vi;
+    pitch.stereo_pitch_calibration = true;
+    Check(ValidateStereoPipelineConfig(pitch).stereo_pitch_calibration,
+          "Pinhole stereo VI should allow pitch calibration");
+    pitch.monocular = true;
+    Reject([&] { ValidateStereoPipelineConfig(pitch); }, "rectified stereo");
+    pitch.monocular = false;
+    pitch.image_mode = StereoImageMode::kRawModel;
+    Reject([&] { ValidateStereoPipelineConfig(pitch); }, "rectified stereo");
     auto mapping = vi;
     mapping.cross_keyframe_landmarks = false;
     const auto filtered = ValidateStereoPipelineConfig(mapping);
@@ -99,8 +155,44 @@ int main(int argc, char** argv) {
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "solve budget");
     vi.vislam_solve_budget_ms = 0;
     vi.monocular = true;
-    Reject([&] { ValidateStereoPipelineConfig(vi); }, "live stereo");
+    const auto mono_vi = ValidateStereoPipelineConfig(vi);
+    Check(mono_vi.online_vislam && mono_vi.monocular &&
+              !mono_vi.mono_fast_init &&
+              !*mono_vi.stereo_depth_filter && !*mono_vi.cross_keyframe_landmarks,
+          "Monocular VI must not synthesize stereo measurements");
+    auto batch = vi;
+    batch.inertial_solver = "staged";
+    Reject([&] { ValidateStereoPipelineConfig(batch); }, "staged requires");
+    batch.inertial_adjustment = true;
+    Check(ValidateStereoPipelineConfig(batch).inertial_adjustment,
+          "Calibrated monocular VI should share final inertial BA");
+    batch.inertial_solver = "multiview";
+    Check(ValidateStereoPipelineConfig(batch).inertial_solver == "multiview",
+          "Calibrated pinhole VI should support multiview inertial BA");
+    auto invalid_batch = batch;
+    invalid_batch.inertial_adjustment = false;
+    Reject([&] { ValidateStereoPipelineConfig(invalid_batch); },
+           "multiview requires");
+    invalid_batch = batch;
+    invalid_batch.monocular = false;
+    invalid_batch.image_mode = StereoImageMode::kRawModel;
+    Check(ValidateStereoPipelineConfig(invalid_batch).inertial_solver == "multiview",
+          "Raw stereo should support multiview BA");
+    batch.online_vislam.reset();
+    batch.estimate_imu_extrinsics = false;
+    Reject([&] { ValidateStereoPipelineConfig(batch); }, "multiview requires");
+    batch.inertial_solver = "auto";
+    Reject([&] { ValidateStereoPipelineConfig(batch); }, "Monocular");
+    vi.mono_fast_init = true;
+    Check(ValidateStereoPipelineConfig(vi).mono_fast_init,
+          "Monocular VI should allow early initialization");
+    vi.image_mode = StereoImageMode::kRawModel;
+    Check(ValidateStereoPipelineConfig(vi).monocular,
+          "Raw monocular VI should support calibrated bearings");
+    vi.image_mode = StereoImageMode::kRectified;
     vi.monocular = false;
+    Reject([&] { ValidateStereoPipelineConfig(vi); }, "monocular VI");
+    vi.mono_fast_init = false;
     vi.inertial_adjustment = true;
     vi.inertial_stride = 2;
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "stride 1");

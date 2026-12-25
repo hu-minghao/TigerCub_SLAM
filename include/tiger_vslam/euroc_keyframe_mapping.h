@@ -11,6 +11,7 @@ class LocalMapSnapshot;
 struct StereoKeyframeSeedRequest {
   int target;
   bool require_near_supply;
+  int candidate_target = 0;
 };
 struct FrameCommitDecision {
   std::optional<KeyframeProposal> keyframe;

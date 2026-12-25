@@ -63,7 +63,8 @@ TrackingResult DescribeTrackingWithPointLookup(
     const std::vector<ObservationGroupId>& input_groups,
     const std::function<Vector3(int)>& point_lookup,
     const StereoFactorFactory& factory, bool success, bool initializing,
-    const std::string& failure_reason) {
+    const std::string& failure_reason,
+    const std::vector<CrossKeyframeMatch>& temporal_matches) {
   TrackingResult result;
   result.frame = frame;
   result.relocalized = frame.status == "relocalized";
@@ -163,8 +164,12 @@ TrackingResult DescribeTrackingWithPointLookup(
                           : "residual evidence unavailable");
   }
 
+  // Prospective points have no global measurement IDs yet. Keep their
+  // evidence separate from the retained, previously mapped cohort.
+  const bool recovered = frame.status == "temporal_recovery" &&
+                         temporal_matches.size() >= kMinTemporalRecovery;
   const bool supported = initializing ? initialization_support >= 30
-                                      : quality.final_observations >= 15;
+                                      : quality.final_observations >= 15 || recovered;
   result.pose_valid = success && valid_pose && supported;
   if (!result.pose_valid) {
     if (!success && failure_reason.empty())
@@ -176,6 +181,12 @@ TrackingResult DescribeTrackingWithPointLookup(
   }
   if (initializing) {
     result.state = TrackingState::kInitializing;
+    return result;
+  }
+  if (recovered) {
+    result.temporal_matches = temporal_matches;
+    result.state = TrackingState::kDegraded;
+    AddReason(result, "Three-view recovery");
     return result;
   }
   const bool poor_ratio = !quality.inlier_ratio || *quality.inlier_ratio < .5;

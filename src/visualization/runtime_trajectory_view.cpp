@@ -1,4 +1,5 @@
 #include <QCheckBox>
+#include <QImage>
 #include <QLinearGradient>
 #include <QMouseEvent>
 #include <QPainter>
@@ -12,6 +13,8 @@
 #include <chrono>
 #include <cmath>
 #include <iterator>
+#include <map>
+#include <opencv2/imgproc.hpp>
 
 #include "tiger_vslam/camera_frustum.h"
 #include "tiger_vslam/online_vislam.h"
@@ -101,6 +104,41 @@ void DrawLandmark(QPainter& painter, const QPointF& pixel,
                       stereo ? Qt::SolidLine : Qt::DashLine));
   painter.drawEllipse(pixel, 5.5, 5.5);
 }
+
+// Avoid sending thousands of sub-pixel edges through Qt's antialiased
+// stroker. Keep both ends of every continuous segment, including short ones.
+// Re-project on each paint, so zooming in restores the original detail.
+class ScreenPath {
+ public:
+  explicit ScreenPath(double pixel_ratio) : tolerance_(.5 / pixel_ratio) {}
+  void Start(const QPointF& pixel) {
+    Finish();
+    Append(pixel);
+  }
+  void Append(const QPointF& pixel) {
+    points_.emplace_back(pixel.x(), pixel.y());
+  }
+  const QPainterPath& Finish() {
+    if (points_.empty()) return path_;
+    // Keep the line open at segment boundaries, even on a return to the
+    // exact same position. OpenCV treats identical endpoints as a polygon.
+    const bool closed = points_.front() == points_.back();
+    if (!closed && points_.size() > 2) {
+      cv::approxPolyDP(points_, simplified_, tolerance_, false);
+      points_.swap(simplified_);
+    }
+    path_.moveTo(points_.front().x, points_.front().y);
+    for (size_t i = 1; i < points_.size(); ++i)
+      path_.lineTo(points_[i].x, points_[i].y);
+    points_.clear();
+    return path_;
+  }
+
+ private:
+  const double tolerance_;
+  std::vector<cv::Point2f> points_, simplified_;
+  QPainterPath path_;
+};
 
 void DrawLandmarkLegend(QPainter& painter, int width, int height) {
   const std::pair<const char*, QColor> legend[] = {
@@ -319,14 +357,6 @@ QRect TrajectoryView::SceneRect() const {
   return QRect(left, top, std::max(0, width() - left - 3),
                std::max(0, height() - top - (map_ ? 63 : 45)));
 }
-QPointF TrajectoryView::Project(const Vector3& point) const {
-  const Matrix3 rotation = (Eigen::AngleAxisd(pitch_, Vector3::UnitX()) *
-                            Eigen::AngleAxisd(yaw_, Vector3::UnitZ()))
-                               .toRotationMatrix();
-  const Vector3 local = rotation * (point - center_);
-  return QRectF(SceneRect()).center() +
-         QPointF(local.x() * scale_, -local.y() * scale_) + pan_;
-}
 void TrajectoryView::paintEvent(QPaintEvent*) {
   QPainter p(this);
   p.setRenderHint(QPainter::Antialiasing);
@@ -341,10 +371,19 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
   p.drawText(QRect(16, 10, width() - 32, 24), "轨迹与地图");
   p.setFont(font());
   const auto scene = SceneRect();
-  const QPointF origin = Project(Vector3::Zero());
+  // All layers share the same viewport until this paint event finishes.
+  const Matrix3 rotation = (Eigen::AngleAxisd(pitch_, Vector3::UnitX()) *
+                            Eigen::AngleAxisd(yaw_, Vector3::UnitZ()))
+                               .toRotationMatrix();
+  const QPointF middle = QRectF(scene).center();
+  const auto project = [&](const Vector3& point) {
+    const Vector3 local = rotation * (point - center_);
+    return middle + QPointF(local.x() * scale_, -local.y() * scale_) + pan_;
+  };
+  const QPointF origin = project(Vector3::Zero());
   const double grid_step =
-      DrawMetricGrid(p, scene, origin, Project(Vector3::UnitX()) - origin,
-                     Project(Vector3::UnitY()) - origin);
+      DrawMetricGrid(p, scene, origin, project(Vector3::UnitX()) - origin,
+                     project(Vector3::UnitY()) - origin);
   p.setPen(QColor("#b8ccdc"));
   const char* unit = snapshot_ && snapshot_->relative_scale ? "地图单位" : "m";
   const QString grid_label = grid_step > 0
@@ -364,12 +403,31 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
   // Sparse display copy only. Fit uses the trajectory, so distant landmarks
   // cannot shrink the useful scene to a dot.
   if (map_) {
+    // A state/observation pair has identical styling throughout one paint.
+    // Rasterize it only once at the display's native resolution.
+    using Style = std::pair<std::optional<LandmarkState>, LandmarkObservationRole>;
+    std::map<Style, QImage> markers;
+    constexpr int radius = 8;
+    const QRect visible = scene.adjusted(-radius, -radius, radius, radius);
+    const auto draw = [&](const RuntimeLandmark& point) {
+      const auto pixel = project(point.position);
+      if (!QRectF(visible).contains(pixel)) return;
+      auto& marker = markers[{point.state, point.role}];
+      if (marker.isNull()) {
+        const int size = std::ceil(2 * radius * devicePixelRatioF());
+        marker = QImage(size, size, QImage::Format_ARGB32_Premultiplied);
+        marker.setDevicePixelRatio(devicePixelRatioF());
+        marker.fill(Qt::transparent);
+        QPainter brush(&marker);
+        brush.setRenderHint(QPainter::Antialiasing);
+        DrawLandmark(brush, QPointF(radius, radius), point);
+      }
+      p.drawImage(pixel - QPointF(radius, radius), marker);
+    };
     for (const auto& point : snapshot_->map)
-      if (point.role == LandmarkObservationRole::kMapOnly)
-        DrawLandmark(p, Project(point.position), point);
+      if (point.role == LandmarkObservationRole::kMapOnly) draw(point);
     for (const auto& point : snapshot_->map)
-      if (point.role != LandmarkObservationRole::kMapOnly)
-        DrawLandmark(p, Project(point.position), point);
+      if (point.role != LandmarkObservationRole::kMapOnly) draw(point);
     p.setBrush(Qt::NoBrush);
   }
   const double axis = std::max(.5, 40 / scale_);
@@ -379,40 +437,40 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     p.setPen(QPen(colors[i], 1.5));
     Vector3 end = Vector3::Zero();
     end[i] = axis;
-    p.drawLine(Project(Vector3::Zero()), Project(end));
-    p.drawText(Project(end), QString("%1").arg("XYZ"[i]));
+    p.drawLine(project(Vector3::Zero()), project(end));
+    p.drawText(project(end), QString("%1").arg("XYZ"[i]));
   }
   if (truth_ && snapshot_->metrics.truth.size() > 1) {
-    QPainterPath path;
+    ScreenPath path(devicePixelRatioF());
     const auto& metrics = snapshot_->metrics;
     auto segment = metrics.truth_segment_starts.begin();
     for (size_t i = 0; i < metrics.truth.size(); ++i) {
-      const auto pixel = Project(metrics.truth[i]);
+      const auto pixel = project(metrics.truth[i]);
       const bool new_segment = segment != metrics.truth_segment_starts.end() &&
                                i == *segment;
       if (i == 0 || new_segment)
-        path.moveTo(pixel);
+        path.Start(pixel);
       else
-        path.lineTo(pixel);
+        path.Append(pixel);
       if (new_segment) ++segment;
     }
     p.setPen(QPen(QColor("#b5c1d0"), 2, Qt::DashLine));
-    p.drawPath(path);
+    p.drawPath(path.Finish());
   }
   if (!snapshot_->final || after_) {
-    QPainterPath path;
-    path.moveTo(Project(snapshot_->trajectory.front().pose.Center()));
+    ScreenPath path(devicePixelRatioF());
+    path.Start(project(snapshot_->trajectory.front().pose.Center()));
     for (const auto& pose : snapshot_->trajectory)
-      path.lineTo(Project(pose.pose.Center()));
+      path.Append(project(pose.pose.Center()));
     p.setPen(QPen(QColor("#2ee6df"), 2));
-    p.drawPath(path);
+    p.drawPath(path.Finish());
     p.setPen(Qt::NoPen);
     p.setBrush(QColor("#f0c665"));
     const int stride =
         std::max(1, static_cast<int>(snapshot_->trajectory.size() / 300));
     for (size_t i = 0; i < snapshot_->trajectory.size(); i += stride)
       if (snapshot_->trajectory[i].keyframe)
-        p.drawEllipse(Project(snapshot_->trajectory[i].pose.Center()), 2, 2);
+        p.drawEllipse(project(snapshot_->trajectory[i].pose.Center()), 2, 2);
     const auto& pose = snapshot_->trajectory.back().pose;
     const Vector3 camera = pose.Center();
     const double size = std::max(.12, 12 / scale_);
@@ -420,12 +478,12 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
       std::array<QPointF, 4> projection;
       for (size_t i = 0; i < geometry.size(); ++i)
         projection[i] =
-            Project(camera + pose.rotation.transpose() *
+            project(camera + pose.rotation.transpose() *
                                  (size * Vector3(geometry[i].data())));
       return projection;
     };
     const auto corners = project_frustum(kCameraFrustumFront);
-    const QPointF camera_pixel = Project(camera);
+    const QPointF camera_pixel = project(camera);
     p.setPen(QPen(QColor("#ffb360"), 2));
     for (int i = 0; i < 4; ++i) {
       p.drawLine(camera_pixel, corners[i]);
@@ -445,7 +503,7 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
                trajectory, snapshot_->associations.keyframe_edges)) {
         p.setPen(QPen(AssociationColor(edge.shared, maximum),
                       1.2 + 2.4 * edge.shared / maximum));
-        p.drawLine(Project(edge.from), Project(edge.to));
+        p.drawLine(project(edge.from), project(edge.to));
       }
     };
     if (!snapshot_->final || after_) draw_links(snapshot_->trajectory);
@@ -459,16 +517,16 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
       p.setPen(QPen(QColor(255, 209, 102,
                            static_cast<int>(120 + 110 * edge.shared / maximum)),
                     1.5 + 1.5 * edge.shared / maximum));
-      p.drawLine(Project(edge.from), Project(edge.to));
+      p.drawLine(project(edge.from), project(edge.to));
     }
   }
   // Draw dashed baseline last so coincident paths retain both colors.
   p.setBrush(Qt::NoBrush);
   if (snapshot_->final && before_ && !snapshot_->before_refinement.empty()) {
     QPainterPath before;
-    before.moveTo(Project(snapshot_->before_refinement.front().pose.Center()));
+    before.moveTo(project(snapshot_->before_refinement.front().pose.Center()));
     for (const auto& pose : snapshot_->before_refinement)
-      before.lineTo(Project(pose.pose.Center()));
+      before.lineTo(project(pose.pose.Center()));
     p.setPen(QPen(QColor("#ff9f43"), 1.6, Qt::DashLine));
     p.drawPath(before);
   }
@@ -477,11 +535,11 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     if (!snapshot_->final || after_)
       for (const auto& edge :
            ResolveLoopSegments(snapshot_->trajectory, snapshot_->loop_edges))
-        p.drawLine(Project(edge.reference), Project(edge.current));
+        p.drawLine(project(edge.reference), project(edge.current));
     if (snapshot_->final && before_)
       for (const auto& edge : ResolveLoopSegments(snapshot_->before_refinement,
                                                   snapshot_->loop_edges))
-        p.drawLine(Project(edge.reference), Project(edge.current));
+        p.drawLine(project(edge.reference), project(edge.current));
   }
   const QColor imu_color("#e19bff");
   std::optional<CameraPose> map_from_body;
@@ -490,7 +548,7 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     // The render snapshot can omit older frames or lag the IMU producer.
     auto anchor = snapshot_->trajectory.begin();
     uint64_t segment = 0;
-    QPainterPath path;
+    ScreenPath path(devicePixelRatioF());
     for (const auto& point : imu_points_) {
       while (anchor != snapshot_->trajectory.end() &&
              anchor->frame < point.reference)
@@ -499,23 +557,23 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
       if (anchor->frame != point.reference) continue;
       const bool start = !map_from_body || segment != point.segment;
       map_from_body = Compose(Inverse(anchor->pose), point.reference_from_body);
-      const auto at = Project(map_from_body->translation);
+      const auto at = project(map_from_body->translation);
       if (start)
-        path.moveTo(at);
+        path.Start(at);
       else
-        path.lineTo(at);
+        path.Append(at);
       segment = point.segment;
     }
     if (map_from_body) {
       p.setPen(QPen(imu_color, 2.2, Qt::DashLine));
-      p.drawPath(path);
+      p.drawPath(path.Finish());
       const auto& body = *map_from_body;
-      const auto origin = Project(body.translation);
+      const auto origin = project(body.translation);
       const QColor axes[] = {QColor("#ff6b68"), QColor("#77e493"),
                              QColor("#69a9ff")};
       for (int i = 0; i < 3; ++i) {
         p.setPen(QPen(axes[i], 2));
-        p.drawLine(origin, Project(body.translation +
+        p.drawLine(origin, project(body.translation +
                                    (23 / scale_) * body.rotation.col(i)));
       }
       p.setPen(QPen(imu_color, 2));

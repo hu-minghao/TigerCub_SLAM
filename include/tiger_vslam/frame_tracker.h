@@ -2,6 +2,7 @@
 #define TIGER_VSLAM_FRAME_TRACKER_H_
 
 #include <chrono>
+#include <deque>
 #include <unordered_map>
 
 #include "tiger_vslam/frontend_telemetry.h"
@@ -10,7 +11,9 @@
 #include "tiger_vslam/stereo_anchor.h"
 #include "tiger_vslam/stereo_local_map.h"
 #include "tiger_vslam/stereo_temporal_cycle.h"
+#include "tiger_vslam/exposure_temporal_flow.h"
 #include "tiger_vslam/tracking_result.h"
+#include "tiger_vslam/track_ray_outlier.h"
 
 namespace keyframe {
 struct TrackingFrameInput {
@@ -29,6 +32,9 @@ struct FrameTrackingCallbacks {
   std::optional<std::chrono::steady_clock::time_point> deadline;
   OnlineVislam* vislam = nullptr;
   ViFlow* flow = nullptr;
+  // Optional for a compact snapshot. Only keyframe projection needs the
+  // historical pixels, and the returned map must have the same version.
+  std::function<std::shared_ptr<const LocalMapSnapshot>()> projection_snapshot;
 };
 enum class FrameTrackingFailure {
   kNone,
@@ -48,7 +54,8 @@ class FrameTracker {
   FrameTracker(Camera camera, const StereoConfig& config,
                FeatureParallelExecutor* parallel,
                std::shared_ptr<const StereoModelContext> raw_context,
-               std::shared_ptr<const StereoFactorFactory> factory);
+               std::shared_ptr<const StereoFactorFactory> factory,
+               std::shared_ptr<GyroRotation> gyro = {});
   FrameTrackingOutput Process(const TrackingFrameInput& input,
                               std::shared_ptr<const LocalMapSnapshot> snapshot,
                               const FrameTrackingCallbacks& callbacks,
@@ -60,9 +67,9 @@ class FrameTracker {
   void RememberRelocalizer(const StereoImages& images, const StereoFrame& frame,
                            FrontendTelemetry& telemetry);
   void RememberMapPatches(const cv::Mat& image, const StereoFrame& frame);
-  void RecoverMapObservations(StereoFrame& frame,
-                          const LocalMapSnapshot& snapshot,
-                          const cv::Mat& image) const;
+  void RecoverMapObservations(StereoFrame& frame, const LocalMapSnapshot& snapshot,
+                              const cv::Mat& image, int history_added = 0,
+                              const cv::Mat& mask = {}) const;
   int RefineReplayMap(const StereoImages& images, StereoFrame& frame,
                       const std::vector<StereoFrame>& history,
                       const std::vector<Landmark>& points);
@@ -75,11 +82,40 @@ class FrameTracker {
   std::shared_ptr<const StereoFactorFactory> factory_;
   FeatureParallelExecutor* parallel_;
   StereoFrontend frontend_;
+  TemporalPyramids left_pyramids_, right_pyramids_;
   StereoOptimizer optimizer_;
   AnchorPatchTracker anchors_;
   RecentMapTracker local_map_;
   Relocalizer relocalizer_;
   TemporalOrbAppearance temporal_appearance_;
+  TrackRayOutlierFilter track_ray_filter_;
+  std::shared_ptr<GyroRotation> gyro_;
+  std::vector<std::pair<int64_t, Matrix3>> gyro_calibration_;
+  bool gyro_time_offset_locked_ = false;
+  void UpdateGyroTimeOffset(const StereoFrame& frame);
+  // An unobserved frame is never a new optical-flow source.
+  struct VisualReference {
+    StereoImages images;
+    std::vector<Observation> observations;
+  };
+  std::optional<VisualReference> bridge_reference_;
+  struct TemporalView {
+    int id;
+    int64_t timestamp;
+    cv::Mat image, mask, normalized;
+    const cv::Mat& Image(bool normalize);
+  };
+  std::deque<TemporalView> temporal_views_;
+  bool RetryTranslation(
+      StereoFrame& frame, bool tracked, const CameraPose& prediction,
+      double scale, std::vector<Observation> flow, const LocalMapSnapshot& snapshot,
+      StereoLkPyramids& images,
+      const std::function<void(StereoFrame&)>& stamp);
+  std::vector<CrossKeyframeMatch> RecoverTemporal(
+      StereoFrame& frame, const StereoImages& images, const CameraPose& seed,
+      double search_scale, double meters_per_unit, bool tracked,
+      const LocalMapSnapshot& snapshot,
+      const std::function<void(StereoFrame&)>& stamp, TrackingWorkStatistics& work);
   struct MapPatch {
     cv::Point2f pixel;
     cv::Mat patch;

@@ -1,4 +1,5 @@
 #include "tiger_vslam/stereo_input.h"
+#include "tiger_vslam/rolling_shutter.h"
 
 #include <yaml-cpp/yaml.h>
 
@@ -124,6 +125,38 @@ FrameIndex ReadIndex(const StereoFolderInput& input) {
   }
   return result;
 }
+std::shared_ptr<const RollingShutterSpec> ReadRollingShutter(
+    const YAML::Node& node, const std::filesystem::path& yaml_path) {
+  if (!node) return {};
+  if (!node.IsMap()) throw std::invalid_argument("Expected rolling_shutter map");
+  RollingShutterSpec spec;
+  const double row_delay = node["row_delay_s"].as<double>(0.0);
+  spec.left_row_delay_s = node["left_row_delay_s"].as<double>(row_delay);
+  spec.right_row_delay_s =
+      node["right_row_delay_s"].as<double>(spec.left_row_delay_s);
+  const double time_offset = node["time_offset_s"].as<double>(0.0);
+  spec.left_time_offset_s = node["left_time_offset_s"].as<double>(time_offset);
+  spec.right_time_offset_s =
+      node["right_time_offset_s"].as<double>(spec.left_time_offset_s);
+  if (const auto imu = node["imu_csv"]) {
+    spec.imu_csv = imu.as<std::string>();
+    if (spec.imu_csv.is_relative())
+      spec.imu_csv = yaml_path.parent_path() / spec.imu_csv;
+  }
+  if (const auto extrinsic = node["T_body_from_imu"])
+    spec.body_from_imu = ReadTransform(extrinsic);
+  if (const auto bias = node["gyro_bias"]) {
+    const auto values = bias.as<std::vector<double>>();
+    if (values.size() != 3)
+      throw std::invalid_argument("rolling_shutter gyro_bias needs 3 values");
+    spec.gyro_bias = Eigen::Vector3d(values[0], values[1], values[2]);
+  }
+  if (!(spec.left_row_delay_s > 0))
+    throw std::invalid_argument(
+        "rolling_shutter requires row_delay_s > 0");
+  return std::make_shared<const RollingShutterSpec>(spec);
+}
+
 }  // namespace
 
 StereoRigCalibration LoadStereoCalibration(const std::filesystem::path& path) {
@@ -139,10 +172,23 @@ StereoRigCalibration LoadStereoCalibration(const std::filesystem::path& path) {
                        right.projection == CameraProjection::kKannalaBrandt4;
   if (mode != "raw" && mode != "rectified" && mode != "auto")
     throw std::invalid_argument("image_mode must be auto, raw or rectified");
-  return {left, right, body_from_left, body_from_right,
-          mode == "raw" || (mode == "auto" && fisheye)
-              ? StereoImageMode::kRawModel
-              : StereoImageMode::kRectified};
+  StereoRigCalibration result{
+      left, right, body_from_left, body_from_right,
+      mode == "raw" || (mode == "auto" && fisheye)
+          ? StereoImageMode::kRawModel
+          : StereoImageMode::kRectified};
+  result.rolling_shutter = ReadRollingShutter(yaml["rolling_shutter"], path);
+  if (const auto mask = yaml["mask0"]) {
+    result.mask_left = mask.as<std::string>();
+    if (result.mask_left.is_relative())
+      result.mask_left = path.parent_path() / result.mask_left;
+  }
+  if (const auto mask = yaml["mask1"]) {
+    result.mask_right = mask.as<std::string>();
+    if (result.mask_right.is_relative())
+      result.mask_right = path.parent_path() / result.mask_right;
+  }
+  return result;
 }
 
 StereoSequence OpenStereoFolders(const StereoFolderInput& input,

@@ -3,14 +3,22 @@
 #include <limits>
 
 #include "tiger_vslam/vislam_window.h"
+#include "tiger_vslam/stereo_factor_factory.h"
+#include "tiger_vslam/stereo_model_context.h"
 
 namespace keyframe::inertial {
-// A temporal landmark can constrain depth without a right image. Require
-// a third view to check the two-view triangulation, including after pruning.
+// An internal monocular pair must not pin its two cameras to the XYZ that
+// was triangulated from those same pixels. Let Schur eliminate XYZ and
+// retain the epipolar constraint when there is sufficient parallax.
 bool WindowGeometry::HasDepth(const WindowTrack& t,
                               const std::deque<WindowFrame>& live) const {
   if (t.HasStereo()) return true;
-  if (t.observations.empty() || t.observations.size() + t.boundary.size() < 3)
+  const bool pair = t.observations.size() == 2 && t.boundary.empty() &&
+                    !t.requires_boundary && factory && factory->geometry() &&
+                    factory->kind() == StereoFactorKind::kRectifiedStereo &&
+                    factory->geometry()->workingModel()->monocular();
+  if (t.observations.empty() ||
+      (!pair && t.observations.size() + t.boundary.size() < 3))
     return false;
   const auto ray = [&](const State& state) -> Vector3 {
     return (t.position - state.Position() -
@@ -87,7 +95,12 @@ std::optional<size_t> VislamWindow::SelectRemoval(
                       f.state.Rotation() *
                           geometry.body_from_camera.translation);
   }
-  if (ordinary.size() > kRecentOrdinary) return ordinary.front();
+  // Initialization trims ordinary frames first. A live window may also
+  // have a keyframe waiting for a joint solve. Select that keyframe here
+  // and retire the excess ordinary frame in the same marginalization.
+  if (ordinary.size() > kRecentOrdinary &&
+      (!geometry.factory || keys.size() <= keyframe_capacity))
+    return ordinary.front();
   if (keys.size() <= keyframe_capacity) return std::nullopt;
   const size_t newest = keys.back();
   partner_id = -1;

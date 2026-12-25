@@ -11,8 +11,23 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from evaluate_vislam import (accuracy_checks, common_body_errors,
-                             handoff_summary, replay_summary)
+from evaluate_vislam import (accuracy_checks, body_errors, bridge_errors, common_body_errors,
+                             handoff_summary, imu_vi_separation, replay_summary,
+                             segment_transitions)
+
+
+def test_segment_transitions():
+    stamps = np.array([0, 5, 10, 15, 60]) * 1_000_000
+    velocity = np.tile([2., 0., 0.], (5, 1))
+    xyz = stamps[:, None] * 1e-9 * velocity
+    xyz[3:, 1] += .16
+    transitions = segment_transitions(stamps, [1, 1, 2, 3, 4], xyz,
+                                      np.tile(np.eye(3), (5, 1, 1)), velocity)
+    assert len(transitions) == 3
+    assert np.isclose(transitions[0]["step_cm"], 1.)
+    assert np.isclose(transitions[0]["motion_residual_cm"], 0.)
+    assert np.isclose(transitions[1]["motion_residual_cm"], 16.)
+    assert "motion_residual_cm" not in transitions[2]
 
 
 def test_accuracy_checks():
@@ -57,9 +72,149 @@ def test_common_clock():
         assert single["imu_ate_cm"] < 1e-10 and single["vi_ate_cm"] < 1e-10
 
 
+def test_body_errors_after_reset():
+    stamps = np.arange(6, dtype=np.int64) * 1_000_000_000
+    xyz = np.column_stack((np.arange(6.), np.zeros((6, 2))))
+    rotations = np.tile(np.eye(3), (6, 1, 1))
+    mask = np.arange(6) < 4
+    with patch("evaluate_euroc.read_truth", return_value=(mask, xyz[mask], rotations[mask])), \
+            patch("evaluate_euroc.reference_segments", return_value=np.zeros(4, dtype=int)):
+        late = body_errors(None, stamps, xyz, rotations, np.array([1, 1, 1, 1, 2, 2]))
+        assert "ate_cm" not in late and late["truth_segment"] == 1
+        assert late["truth_segment_ate_cm"] < 1e-9
+        split = body_errors(None, stamps, xyz, rotations, np.array([1, 1, 2, 2, 2, 2]))
+        assert "ate_cm" not in split and "truth_segment_ate_cm" not in split
+        assert "translation_rpe_2s_cm" not in split
+
+
+def test_imu_vi_separation():
+    # Visual motion along +Y corresponds to IMU motion along +X in another
+    # odometry frame. The 2 ms clock offset applies to every camera sample.
+    tick = 1_000_000
+    poses, states = [], []
+    for frame in range(17):
+        t = (50 * frame - 2) * tick
+        poses.append(dict(timestamp_ns=t, frame=frame, odom_from_body_tx=3.,
+                          odom_from_body_ty=frame * .05, odom_from_body_tz=0.,
+                          odom_from_body_qx=0., odom_from_body_qy=0.,
+                          odom_from_body_qz=2**-.5, odom_from_body_qw=2**-.5))
+        states.append(dict(timestamp_ns=t, status="fused", offset_ns=2 * tick))
+    states[2]["status"] = "visual_rejected"
+    stamps = np.arange(5, 801, 5) * tick
+    xyz = np.column_stack([stamps * 1e-9, np.zeros((len(stamps), 2))])
+    xyz[stamps == 525 * tick, 1] = .75  # spike missed at 20 Hz
+    xyz[stamps == 100 * tick, 1] = 9.   # rejected visual reference
+    restart = stamps > 700 * tick
+    xyz[restart, 0] += 10.
+    summary = imu_vi_separation(poses, states, stamps, xyz,
+                                np.tile(np.eye(3), (len(stamps), 1, 1)),
+                                restart.astype(int) + 1, restart * 700 * tick)
+    assert summary["peak_timestamp_ns"] == 525 * tick and summary["peak_frame"] == 11
+    assert np.isclose(summary["age_gt_500_ms"]["max_cm"], 75.)
+    assert summary["age_le_500_ms"]["max_cm"] < 1e-9
+    assert summary["skipped_packets"] == 19 + 10
+
+
 def rows(file):
     with file.open() as stream:
         return list(csv.DictReader(stream))
+
+
+def check_visual_outage(exe, source, stamps):
+    # Two complete camera blackouts on the stationary rig. Keep all physical
+    # IMU packets, including those between the last good and recovered images.
+    data = source / "outage"
+    data.mkdir()
+    (data / "imu0").symlink_to(source / "imu0")
+    blank = data / "black.pgm"
+    blank.write_bytes(b"P5\n752 480\n255\n" + bytes(752 * 480))
+    for camera in ("cam0", "cam1"):
+        c = data / camera
+        (c / "data").mkdir(parents=True)
+        for name in ("sensor.yaml", "data.csv"):
+            (c / name).symlink_to(source / camera / name)
+        for i, t in enumerate(stamps):
+            path = c / "data" / f"{t}.png"
+            missing = 30 <= i < 36 or 50 <= i < 65
+            path.symlink_to(blank if missing else source / camera / "data" / path.name)
+
+    args = [exe, "--euroc-dir", data, "--no-gui", "--offline-imu", "--vislam",
+            "--record-online-odometry", "--imu-offset-s", ".001", "--fixed-imu-offset"]
+    output = data / "short"
+    subprocess.run([*args, "--output", output, "--max-frames", "48"], check=True)
+    states = rows(output / "vislam.csv")
+    path = rows(output / "online_odometry.csv")
+    anchor = states[28]
+    assert anchor["status"] == "fused" and anchor["has_prior"] == "1"
+    for i in range(30, 36):
+        state = states[i - 1]
+        assert state["status"] == path[i]["status"] == "imu_bridge"
+        assert path[i]["keyframe"] == path[i]["observations"] == "0"
+        assert state["frame_ids"] == anchor["frame_ids"]
+        assert state["zupt"] == state["pixel_factors"] == "0"
+    recovered = states[35]
+    assert recovered["status"] == "fused" and recovered["latest_only"] == "0"
+    assert all(int(s[1:]) not in range(30, 36) for s in recovered["frame_ids"].split())
+    poses = rows(output / "online_poses.csv")
+    mask = np.ones(len(states), dtype=bool)
+    truth = np.zeros((len(states), 3))
+    with patch("evaluate_euroc.read_truth",
+               return_value=(mask, truth, np.tile(np.eye(3), (len(states), 1, 1)))):
+        outage, = bridge_errors(data, poses, states)
+        assert outage["frames"] == 6 and outage["recovered_next_joint"]
+        assert outage["duration_ms"] == 300 and outage["max_relative_cm"] < 1.
+        mask[30] = False
+        assert "max_relative_cm" not in bridge_errors(data, poses, states)[0]
+    packets = rows(output / "imu_odometry.csv")
+    assert len({s["segment"] for s in packets}) == 1
+    times = [int(s["timestamp_ns"]) for s in packets]
+    assert set(np.diff(times)) == {5_000_000}
+    for packet in packets:
+        if stamps[29] + 1_000_000 < int(packet["timestamp_ns"]) <= stamps[36] + 1_000_000:
+            assert int(packet["last_update_ns"]) == stamps[29] + 1_000_000
+    # A held camera observation must never be inserted in the secondary
+    # history, even if the IMU has valid propagation at its timestamp.
+    cfg = Path(__file__).resolve().parents[1] / "config/vislam-accuracy-stereo.yaml"
+    metric = data / "short-metric"
+    short_args = [v for v in args if v != "--vislam"]
+    subprocess.run([*short_args, "--config", cfg, "--output", metric,
+                    "--max-frames", "48"], check=True)
+    history = rows(metric / "metric_history.csv")
+    observed = {int(r["frame"]) for r in history}
+    assert 29 in observed and 36 in observed and observed.isdisjoint(range(30, 36))
+    live = rows(metric / "imu_odometry.csv")
+    assert [int(r["timestamp_ns"]) for r in live] == times
+    assert len({s["segment"] for s in live}) == 1
+    assert all(int(r["last_update_ns"]) == stamps[29] + 1_000_000
+               for r in live if stamps[29] + 1_000_000 < int(r["timestamp_ns"])
+               <= stamps[36] + 1_000_000)
+    # At 10x accelerometer white noise the 10 cm bound is reached at
+    # 500 ms. At 1x the independent time limit trips on the next frame.
+    for noise, last in ((10, 59), (1, 60)):
+        failed = subprocess.run([*args, "--output", data / f"long-{noise}",
+                                 "--imu-noise-scale", str(noise), "--max-frames", "66"],
+                                capture_output=True, text=True)
+        assert failed.returncode and f"failed at frame {last}" in failed.stderr, failed.stderr
+    # No images at all for 650 ms. Do not emit stale predictions all the
+    # way to the next timestamp, even though imu0 contains every packet.
+    for camera in ("cam0", "cam1"):
+        csv_path = data / camera / "data.csv"
+        csv_path.unlink()  # only our temporary symlink
+        with csv_path.open("w") as stream:
+            stream.write("#timestamp [ns],filename\n")
+            for t in stamps[:27] + stamps[39:]:
+                stream.write(f"{t},{t}.png\n")
+    for name, extra in (("offline", ["--offline-imu"]), ("paced", [])):
+        output = data / name
+        command = [a for a in args if a != "--offline-imu"]
+        subprocess.run([*command, *extra, "--output", output, "--max-frames", "35"],
+                       check=True)
+        states = rows(output / "vislam.csv")
+        assert states[26]["status"] == "visual_timeout" and states[-1]["status"] == "fused"
+        packets = rows(output / "imu_odometry.csv")
+        assert len({s["segment"] for s in packets}) == 2
+        assert max(int(s["timestamp_ns"]) - int(s["last_update_ns"])
+                   for s in packets) <= 500_000_000
 
 
 def run(exe, demo, root):
@@ -182,6 +337,38 @@ def run(exe, demo, root):
     for p in poses:
         assert math.sqrt(sum(float(p[k]) ** 2 for k in ("tx", "ty", "tz"))) < .01
         assert float(p["qx"]) ** 2 + float(p["qy"]) ** 2 < .0001
+
+    # A physical IMU gap expires the whole metric history. It cannot be
+    # treated as a short visual rejection, even on a perfectly static rig.
+    accurate = root / "metric"
+    subprocess.run([exe, "--euroc-dir", root, "--output", accurate, "--no-gui",
+                    "--offline-imu", "--config", configs / "vislam-accuracy-stereo.yaml",
+                    "--imu-offset-s", ".001", "--fixed-imu-offset",
+                    "--record-online-odometry"], check=True)
+    report = json.loads((accurate / "run.json").read_text())
+    assert report["multiview_odometry"] and not report["inertial_ba"]
+    assert report["multiview_history_noise"]["accel"] == 3.
+    assert report["multiview_refinement_noise"]["accel"] == 1.5
+    assert report["multiview_gyro_response_sigma"] == 0.
+    assert report["multiview_gyro_rotation_sigma_rad"] == 0.
+    assert report["multiview_right_yaw_sigma_rad"] == .000075
+    assert not (accurate / "multiview_right_yaw.csv").exists()
+    assert not (accurate / "multiview.csv").exists()
+    active = rows(accurate / "metric_history.csv")
+    body = rows(accurate / "online_poses.csv")
+    # Keep the visual startup prefix out of the metric odometry stream.
+    # Published indices stay on the original camera clock, also after a gap.
+    first_frame = int(active[0]["frame"])
+    assert first_frame > 0
+    assert [int(r["timestamp_ns"]) for r in body] == stamps[first_frame:]
+    assert [int(r["frame"]) for r in body] == list(range(first_frame, len(stamps)))
+    assert all(int(r["frontend_seq"]) == int(r["frame"]) + 1 for r in body)
+    assert any(r["status"] == "optimized" for r in active if int(r["frame"]) < 72)
+    assert all(int(r["first_frame"]) >= 73 for r in active if int(r["frame"]) > 73)
+    inertial = rows(accurate / "imu_odometry.csv")
+    assert len({r["segment"] for r in inertial}) == 2
+    assert [int(r["timestamp_ns"]) for r in inertial] == times
+    assert all(np.linalg.norm([float(r["p"+k]) for k in "xyz"]) < .01 for r in inertial)
 
     # Same stream, explicit opt-in. The VI controller remains the sole
     # active solver and the legacy visual scheduler stays disabled.
@@ -323,14 +510,18 @@ def run(exe, demo, root):
 
     # Exercise the independent all-frame solve on the continuous prefix.
     batch = root / "joint"
-    subprocess.run([exe, "--euroc-dir", root, "--output", batch, "--no-gui",
-                    "--image-mode", "rectified", "--max-frames", "70",
-                    "--vislam", "--imu", "--imu-rounds", "1",
-                    "--global-iterations", "4", "--imu-offset-s", ".001",
-                    "--fixed-imu-offset"], check=True)
+    batch_flags = ["--no-gui", "--image-mode", "rectified", "--max-frames", "70",
+                   "--vislam", "--imu", "--imu-rounds", "1",
+                   "--global-iterations", "4", "--imu-offset-s", ".001",
+                   "--fixed-imu-offset", "--offline-imu", "--backend-threads", "1"]
+    subprocess.run([exe, "--euroc-dir", root, "--output", batch, *batch_flags], check=True)
     solved = rows(batch / "inertial_states.csv")
     body = rows(batch / "trajectory_imu.csv")
     assert len(solved) == len(body) == 70
+    report = (batch / "inertial_solver_round_0.txt").read_text().splitlines()
+    observations = sum(int(row["observations"]) for row in rows(batch / "trajectory.csv"))
+    assert "VI states: 70" in report and "IMU intervals: 69" in report
+    assert observations > 0 and f"Visual observations: {observations}" in report
     for s, p in zip(solved, body):
         assert s["timestamp_ns"] == p["timestamp_ns"]
         assert [float(s[k]) for k in ("gx", "gy", "gz")] == [0., 0., 9.81]
@@ -340,6 +531,38 @@ def run(exe, demo, root):
         dot = sum(float(s["q" + k]) * float(p["q" + k]) for k in "xyzw")
         assert abs(abs(dot) - 1) < 1e-8
 
+    # Rotate the two raw triads independently. The camera extrinsic stays
+    # fixed. Bias, ZUPT, propagation and full BA must see the same IMU.
+    rotated = root / "rotated"
+    (rotated / "imu0").mkdir(parents=True)
+    for camera in ("cam0", "cam1"):
+        (rotated / camera).symlink_to((root / camera).resolve(), target_is_directory=True)
+    axes = rotated / "imu0/sensor.yaml"
+    calibration = (imu / "sensor.yaml").read_text()
+    axes.write_text(calibration + "R_IMUtoGYRO: [[0,-1,0],[1,0,0],[0,0,1]]\n"
+                    "R_IMUtoACC: {rows: 3, cols: 3, data: [0,0,1,0,1,0,-1,0,0]}\n")
+    (rotated / "imu0/data.csv").write_text("".join(
+        f"{start + i * 5_000_000},.02,.01,.04,-9.81,0,0\n" for i in range(801)))
+    check = root / "axis_check"
+    subprocess.run([exe, "--euroc-dir", rotated, "--output", check, *batch_flags],
+                   check=True)
+    for path in ("inertial_states.csv", "imu_odometry.csv", "vislam.csv"):
+        reference, actual = rows(batch / path), rows(check / path)
+        assert len(reference) == len(actual) > 0
+        for left, right in zip(reference, actual):
+            assert left["timestamp_ns"] == right["timestamp_ns"]
+            for k in ("bgx", "bgy", "bgz", "bax", "bay", "baz", "px", "py", "pz",
+                      "vx", "vy", "vz", "qw", "qx", "qy", "qz", "zupt"):
+                if k in left:
+                    assert abs(float(left[k]) - float(right[k])) < 1e-8, (path, k)
+    for invalid in ("[1,0,0,0,1,0,0,0,-1]", "[[1,0],[0,1]]",
+                    "[1,0,0,0,1,0,0,0,1.2]", "[1,0,0,0,.nan,0,0,0,1]"):
+        axes.write_text(calibration + f"R_IMUtoACC: {invalid}\n")
+        result = subprocess.run([exe, "--euroc-dir", rotated, "--output", root / "bad_axes",
+                                 *batch_flags], capture_output=True, text=True)
+        assert result.returncode != 0 and "R_IMUtoACC" in result.stderr, result.stderr
+
+    check_visual_outage(exe, root, stamps)
     packets = (imu / "data.csv").read_text().splitlines()
     # Paired gyro impulses cancel across a rejected image. Keep the last
     # committed prior and bridge over the bad image with one longer IMU edge.
@@ -389,6 +612,33 @@ def run(exe, demo, root):
     assert max(abs(float(resumed["ba"+axis])) for axis in "xyz") < .03
     assert len({s["segment"] for s in rows(restart / "imu_odometry.csv")}) == 2
 
+    # With a recent independent metric fit the same rejection may rebuild
+    # the short window without restarting odometry. The first new prediction
+    # must cover the whole interval since the previous accepted exposure.
+    continuity_cfg = root / "continuous.yaml"
+    continuity_cfg.write_text(bridge_cfg.read_text() + "multiview_odometry: true\n")
+    continuous = root / "continuous"
+    subprocess.run([exe, "--euroc-dir", root, "--output", continuous, "--no-gui",
+                    "--offline-imu", "--config", continuity_cfg, "--ba-window", "3",
+                    "--imu-offset-s", ".001", "--fixed-imu-offset",
+                    "--max-frames", "50"], check=True)
+    before, *attempts = rows(continuous / "vislam.csv")[38:43]
+    assert [s["status"] for s in attempts] == ["visual_rejected"] * 3 + ["fused"]
+    assert attempts[-1]["restart_prior"] == "1"
+    history = rows(continuous / "metric_history.csv")
+    rejected = {r["timestamp_ns"] for r in attempts[:3]}
+    assert rejected.isdisjoint(r["timestamp_ns"] for r in history)
+    assert any(r["timestamp_ns"] == attempts[-1]["timestamp_ns"] and int(r["updates"]) > 0
+               for r in history)
+    resumed = rows(continuous / "imu_odometry.csv")
+    assert len({s["segment"] for s in resumed}) == 1
+    assert [int(s["timestamp_ns"]) for s in resumed] == times[:350]
+    previous = int(before["timestamp_ns"]) + 1_000_000
+    recovered = int(attempts[-1]["timestamp_ns"]) + 1_000_000
+    bridged = [s for s in resumed if previous < int(s["timestamp_ns"]) <= recovered]
+    assert len(bridged) == 40
+    assert all(int(s["last_update_ns"]) == previous for s in bridged)
+
     # A brief gyro error disagrees with the stationary camera on the first
     # conditional frame. Recover from the original prior in the same segment.
     for i in range(152, 160):
@@ -424,6 +674,18 @@ def run(exe, demo, root):
                          ("use_imu: true\nweak_depth_rescue: 1\nweak_depth_rescue: 0", "Duplicate"),
                          ("use_imu: true\nstereo_depth_filter: false\nweak_depth_rescue: true", "requires stereo_depth_filter"),
                          ("use_imu: false\ngyro_noise_scale: 1", "use_imu"),
+                         ("use_imu: true\nmultiview_history_noise: {accel: 3}", "multiview_odometry"),
+                         ("use_imu: true\nmultiview_history_noise: 2", "noise map"),
+                         ("use_imu: true\nmultiview_refinement_noise: {gyro: 0}", "noise.gyro"),
+                         ("use_imu: true\nmultiview_history_noise: {accel: 3, accel: 1}", "noise.accel"),
+                         ("use_imu: true\nmultiview_history_noise: {acc: 2}", "noise.acc"),
+                         ("use_imu: true\nmultiview_right_yaw_sigma_rad: .2", "right_yaw_sigma_rad"),
+                         ("use_imu: false\nmultiview_right_yaw_sigma_rad: .001", "use_imu"),
+                         ("use_imu: true\nmultiview_gyro_rotation_sigma_rad: .002", "gyro_rotation_sigma_rad"),
+                         ("use_imu: true\nmultiview_odometry: true\nmultiview_gyro_rotation_sigma_rad: .002\nonline_calibration: true", "gyro_rotation_sigma_rad"),
+                         ("use_imu: true\nmultiview_odometry: true\nmultiview_gyro_rotation_sigma_rad: .02", "gyro_rotation_sigma_rad"),
+                         ("use_imu: true\nmultiview_gyro_response_sigma: .3", "gyro_response_sigma"),
+                         ("use_imu: false\nmultiview_gyro_response_sigma: .001", "use_imu"),
                          ("use_imu: true\ngyro_walk_scale: 0", "Invalid IMU noise"),
                          ("use_imu: true\naccel_walk_scale: .nan", "accel_walk_scale"),
                          ("use_imu: true\nonline_calibration: maybe", "online_calibration"),
@@ -452,6 +714,9 @@ def run(exe, demo, root):
 
 
 if __name__ == "__main__":
+    test_segment_transitions()
+    test_body_errors_after_reset()
+    test_imu_vi_separation()
     test_common_clock()
     test_accuracy_checks()
     with tempfile.TemporaryDirectory() as directory:

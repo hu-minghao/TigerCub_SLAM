@@ -102,6 +102,34 @@ void Finished(QApplication& app, RuntimeController& c) {
   Check(c.Latest() && c.Latest()->final && c.CurrentMap(),
         "Raw completion must publish final snapshot and complete map");
 }
+void MonocularPreview(QApplication& app, const std::filesystem::path& dataset,
+                      const std::filesystem::path& output) {
+  // The synthetic left images have no parallax. They must still be visible
+  // before a successful two-view initialization produces a tracked pose.
+  StereoConfig config;
+  config.image_mode = StereoImageMode::kRawModel;
+  config.monocular = true;
+  RuntimeController c(dataset, output, config);
+  RuntimeWindow w(c);
+  w.show();
+  c.Run();
+  auto* view = w.findChild<QWidget*>("featureView");
+  auto* phase = w.findChild<QLabel*>("phaseLabel");
+  Check(view && phase, "Missing monocular preview controls");
+  Wait(app, c, [&] {
+    w.Refresh();
+    return phase->text().contains("单目初始化") || c.State().finished;
+  });
+  Check(phase->text().contains("单目初始化"), "No preview during monocular startup");
+  const auto image = view->grab().toImage();
+  int lit = 0;
+  for (int y = image.height() * 4 / 10; y < image.height() * 6 / 10; ++y)
+    for (int x = image.width() / 4; x < image.width() * 3 / 4; ++x)
+      lit += qGray(image.pixel(x, y)) > 60;
+  Check(lit > image.width() * image.height() / 20, "Camera preview is blank");
+  Check(!c.Latest() && !c.CanCaptureCurrentMap(),
+        "A preview cannot be a tracked pose or an exportable map");
+}
 void Run(QApplication& app, const std::filesystem::path& dataset,
          const std::filesystem::path& output, StereoConfig config,
          bool synthetic) {
@@ -184,6 +212,18 @@ void Run(QApplication& app, const std::filesystem::path& dataset,
         "Restart must reset raw frame sequence and feature history");
   speed->setCurrentIndex(4);
   Click(w, "runButton");
+  if (synthetic) {
+    // Deliberately do not process Qt events or paint. The estimator and
+    // recorder must both be able to progress while the GUI thread is busy.
+    for (int i = 0; i < 2000 && !c.State().finished; ++i) {
+      const auto snapshot = c.Latest();
+      if (snapshot && snapshot->frame > 0) break;
+      QThread::msleep(5);
+    }
+    const auto advanced = c.Latest();
+    Check(advanced && advanced->frame > 0,
+          "Tracking waited for the GUI event loop");
+  }
   Finished(app, c);
   const auto final = c.Latest();
   Check(final->frame + 1 == final->total &&
@@ -294,6 +334,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path dataset =
         synthetic ? output / "input" : std::filesystem::path(argv[1]);
     if (synthetic) RawRuntimeFixture(dataset);
+    if (synthetic) MonocularPreview(app, dataset, output / "mono_preview");
     StereoConfig config;
     config.image_mode = StereoImageMode::kRawModel;
     if (synthetic) {

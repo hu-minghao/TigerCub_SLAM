@@ -1,0 +1,19 @@
+# Pinhole cam0 + imu0. Select the cam0 frontend with --monocular.
+use_imu: true
+# Use the wide-baseline initializer unless explicitly testing early alignment.
+mono_fast_init: false
+preintegration: tangent
+vislam_window_hz: 10
+recent_full_states: 6
+historical_ba: false
+# Propagate the calibrated imu0 measurement densities and bias random walks.
+gyro_noise_scale: 1.0
+accel_noise_scale: 1.0
+gyro_walk_scale: 1.0
+accel_walk_scale: 1.0
+# Start from the EuRoC factory extrinsic and synchronized sensor clocks.
+online_calibration: false
+estimate_time_offset: false
+estimate_extrinsic_rotation: false
+estimate_extrinsic_translation: false
+time_offset: 0.0

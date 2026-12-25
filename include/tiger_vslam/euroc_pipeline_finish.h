@@ -45,6 +45,7 @@ struct EurocPipelineFinishContext {
   CameraPose body_from_camera = {};
   double metric_scale = 1;
   const inertial::BatchSeed* batch_seed = nullptr;
+  const MetricLoopStats* metric_loops = nullptr;
 };
 void FinishEurocPipeline(const EurocPipelineFinishContext& context);
 }  // namespace keyframe

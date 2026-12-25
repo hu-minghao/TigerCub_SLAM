@@ -100,6 +100,7 @@ DATA=/path/to/my_stereo
 
 - `imu0/data.csv` 每行依次填写纳秒时间戳、三轴角速度（rad/s）、三轴加速度计读数（m/s²）。时间严格递增，表头以 `#` 开始。时间对应关系为 `t_imu = t_camera + time_offset`，配置文件中时差以秒计。
 - `imu0/sensor.yaml` 使用[标定文件格式](../../data/adapters/tumvi_corridor4/mav0/imu0/sensor.yaml)，填写陀螺仪、加速度计白噪声密度及偏置随机游走。机体坐标系与 IMU 重合，`T_BS` 为单位阵。双目标定中的两个 `T_body_from_camN` 要将相机光学坐标变换到该 IMU 坐标系。
+- 若两组三轴的原始读数尚未对齐，可在同一文件顶层给出 `R_IMUtoGYRO` 和 `R_IMUtoACC`。矩阵方向为公共 IMU 系到各敏感元件系，缺省为单位阵。相机平移外参参考加速度计测量位置。已由驱动转好的数据应保持单位阵。
 - 原始鱼眼选择 `image_mode: auto` 和 `model: kb4` 或 `equidistant`。参见[双目鱼眼标定示例](../../config/corridor4_stereo.yaml)。脚本中的后端配置允许在线调整时差和外参旋转，固定外参平移。请核对其中的噪声倍率。
 
 ```bash

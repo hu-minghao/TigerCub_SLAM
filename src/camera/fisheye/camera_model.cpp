@@ -8,6 +8,13 @@
 #include "tiger_vslam/polynomial_roots.h"
 namespace keyframe {
 namespace fisheye {
+namespace {
+double PolynomialSlope(const KannalaBrandt4::Params& p, double theta) {
+  const double s = theta * theta;
+  return 1 + s * (3 * p.k1 + s * (5 * p.k2 + s * (7 * p.k3 + s * 9 * p.k4)));
+}
+}  // namespace
+
 KannalaBrandt4::KannalaBrandt4(const Params& p) : params_(p) {
   const double values[] = {p.fx, p.fy, p.cx, p.cy, p.k1, p.k2, p.k3, p.k4};
   for (double v : values)
@@ -43,18 +50,34 @@ CameraCalibration KannalaBrandt4::calibration() const {
 bool KannalaBrandt4::ProjectWithJacobian(const Eigen::Vector3d& p,
                                          Eigen::Vector2d& uv,
                                          Eigen::Matrix<double, 2, 3>& j) const {
-  using J = ceres::Jet<double, 3>;
-  J x[3], y[2];
-  for (int i = 0; i < 3; ++i) {
-    x[i] = J(p[i]);
-    x[i].v[i] = 1;
+  if (!p.allFinite()) return false;
+  const double scale = p.cwiseAbs().maxCoeff();
+  if (!(scale > 0.)) return false;
+  const double x = p.x() / scale, y = p.y() / scale, z = p.z() / scale;
+  const double r2 = x * x + y * y;
+  const auto& k = params_;
+  if (r2 == 0.) {
+    if (!(z > 0.)) return false;
+    uv << k.cx + k.fx * x / z, k.cy + k.fy * y / z;
+    j << k.fx / z, 0., -k.fx * x / (z * z),
+         0., k.fy / z, -k.fy * y / (z * z);
+  } else {
+    const double r = std::sqrt(r2), theta = std::atan2(r, z);
+    if (!(theta < theta_max_)) return false;
+    const double d = Polynomial(theta);
+    uv << k.cx + k.fx * d * x / r, k.cy + k.fy * d * y / r;
+    // In the transverse plane the two principal derivatives are the
+    // radial slope d'(theta) * dtheta/dr and the tangential scale d/r.
+    const double ex = x / r, ey = y / r;
+    const double slope = PolynomialSlope(k, theta) / (r2 + z * z);
+    const double tangent = d / r, delta = slope * z - tangent;
+    const double cross = delta * ex * ey;
+    j << k.fx * (tangent + delta * ex * ex), k.fx * cross, -k.fx * slope * x,
+         k.fy * cross, k.fy * (tangent + delta * ey * ey), -k.fy * slope * y;
   }
-  if (!Project(x, y)) return false;
-  for (int i = 0; i < 2; ++i) {
-    uv[i] = y[i].a;
-    j.row(i) = y[i].v.transpose();
-  }
-  return j.allFinite();
+  // The derivative of the normalization scale drops out by homogeneity.
+  j /= scale;
+  return uv.allFinite() && j.allFinite();
 }
 bool KannalaBrandt4::unproject(const Eigen::Vector2d& pixel,
                                Eigen::Vector3d& bearing) const {
@@ -82,11 +105,7 @@ bool KannalaBrandt4::unproject(const Eigen::Vector2d& pixel,
       hi = theta;
     double next = .5 * (lo + hi);
     if (i < 8) {
-      const double s = theta * theta;
-      const double slope =
-          1 + s * (3 * params_.k1 +
-                   s * (5 * params_.k2 +
-                        s * (7 * params_.k3 + s * 9 * params_.k4)));
+      const double slope = PolynomialSlope(params_, theta);
       if (slope > 1e-8) {
         const double step = residual / slope;
         if (std::abs(step) <= std::numeric_limits<double>::epsilon() * theta)

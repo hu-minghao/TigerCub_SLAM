@@ -1,4 +1,5 @@
 #include "tiger_vslam/raw_stereo_frontend.h"
+#include "vi_stereo_tracks.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +19,13 @@ bool Inside(const cv::Point2f& pixel, const cv::Mat& image, int margin = 10) {
          pixel.x >= margin && pixel.y >= margin &&
          pixel.x < image.cols - margin && pixel.y < image.rows - margin;
 }
+bool MaskAllows(const cv::Mat& mask, const cv::Point2f& pixel) {
+  if (mask.empty()) return true;
+  if (!std::isfinite(pixel.x) || !std::isfinite(pixel.y)) return false;
+  const int x = cvRound(pixel.x), y = cvRound(pixel.y);
+  return x >= 0 && y >= 0 && x < mask.cols && y < mask.rows &&
+         mask.at<unsigned char>(y, x) != 0;
+}
 const cv::TermCriteria kCriteria(cv::TermCriteria::COUNT |
                                      cv::TermCriteria::EPS,
                                  40, .001);
@@ -26,18 +34,29 @@ std::vector<Observation> RawStereoFrontend::Track(
     const cv::Mat& previous, const cv::Mat& current,
     const std::vector<Observation>& features,
     double previous_over_current_gain,
-    const std::vector<cv::Point2f>& predictions) const {
+    const std::vector<cv::Point2f>& predictions, TemporalPyramids* pyramids,
+    const cv::Mat& allowed_mask) const {
   if (features.empty()) return {};
   std::vector<cv::Point2f> before, after, reverse;
   for (const auto& feature : features) before.push_back(feature.pixel);
-  auto flow = previous_over_current_gain == 1.
-                  ? ImageTemporalFlow(previous, current, before, false, predictions)
-                  : ExposureTemporalFlow(previous, current, before, false,
-                                         previous_over_current_gain);
+  TemporalFlowResult flow;
+  if (previous_over_current_gain != 1.) {
+    flow = ExposureTemporalFlow(previous, current, before, false,
+                                previous_over_current_gain);
+  } else if (context_->rollingShutter() && !predictions.empty()) {
+    TemporalPyramids local;
+    auto& pair = pyramids ? *pyramids : local;
+    flow = MotionSeededFlow(previous, current, before, predictions, .6,
+                            &pair, parallel_);
+    RetryProjectedFlow(pair, before, predictions, allowed_mask, flow);
+  } else {
+    flow = ImageTemporalFlow(previous, current, before, false, predictions,
+                             .6, pyramids, parallel_);
+  }
   after = std::move(flow.forward);
   std::vector<Observation> result;
   for (size_t i = 0; i < features.size(); ++i)
-    if (flow.valid[i]) {
+    if (flow.valid[i] && MaskAllows(allowed_mask, after[i])) {
       auto feature = features[i];
       const auto delta = after[i] - feature.pixel;
       feature.pixel = after[i];
@@ -72,7 +91,9 @@ void RawStereoFrontend::MatchStereoAndTriangulate(
     left[i] = features[i].pixel;
     Eigen::Vector3d bearing;
     Eigen::Vector2d seed;
-    if (!Inside(left[i], images.left)) continue;
+    if (!Inside(left[i], images.left) ||
+        !MaskAllows(images.left_mask, left[i]))
+      continue;
     if (std::isfinite(features[i].right) && features[i].right >= 0 &&
         std::isfinite(features[i].right_y) && features[i].right_y >= 0) {
       right[i] = {features[i].right, features[i].right_y};
@@ -113,6 +134,7 @@ void RawStereoFrontend::MatchStereoAndTriangulate(
     std::vector<cv::Point2f> reverse_input, local_reverse;
     for (size_t i = 0; i < local_right.size(); ++i)
       if (local_forward[i] && Inside(local_right[i], images.right) &&
+          MaskAllows(images.right_mask, local_right[i]) &&
           local_errors[i] < 20) {
         forward_indices.push_back(i);
         reverse_input.push_back(local_right[i]);
@@ -129,7 +151,8 @@ void RawStereoFrontend::MatchStereoAndTriangulate(
       Vector3 point;
       const auto triangulate = [&] {
         return context_->rig().Triangulate({left[index].x, left[index].y},
-                                           {matched.x, matched.y}, .3, 65,
+                                           {matched.x, matched.y},
+                                           context_->minLandmarkRange(), 65,
                                            point);
       };
       if (!local_backward[j] ||
@@ -137,7 +160,9 @@ void RawStereoFrontend::MatchStereoAndTriangulate(
         continue;
       if (refine && photometric_stereo_) {
         StereoPhotometricRefiner().Refine(images, left[index], matched, true);
-        if (!Inside(matched, images.right) || !triangulate()) continue;
+        if (!Inside(matched, images.right) ||
+            !MaskAllows(images.right_mask, matched) || !triangulate())
+          continue;
       }
       features[index].right = matched.x;
       features[index].right_y = matched.y;
@@ -161,7 +186,11 @@ std::vector<StereoSeed> RawStereoFrontend::PrepareSeeds(
   const int needed = target - static_cast<int>(frame.observations.size());
   if (needed <= 0) return {};
   const auto& images = stereo_flow.images();
-  auto corners = DetectStereoSeedCorners(images.left, frame, needed, priority);
+  const cv::Mat* allowed =
+      images.left_mask.empty() ? nullptr : &images.left_mask;
+  auto corners =
+      DetectStereoSeedCorners(images.left, frame, needed, priority, allowed,
+                              context_->rollingShutter() && frame.id > 0);
   std::vector<StereoSeed> seeds;
   const auto append_verified = [&](size_t first) {
     if (first == corners.size()) return;
@@ -178,10 +207,14 @@ std::vector<StereoSeed> RawStereoFrontend::PrepareSeeds(
   append_verified(0);
   // Contrast corners follow the normal corners in the acceptance order.
   // Generate them only if the verified prefix leaves slots to fill.
-  if (static_cast<int>(seeds.size()) < needed && frame.id > 0 &&
+  // A second full-image CLAHE search is only useful when the first
+  // pass still leaves tracking weak. Keep the rescue for sparse views.
+  const bool sufficient = context_->rollingShutter() &&
+      seeds.size() + frame.observations.size() >= 50;
+  if (!sufficient && static_cast<int>(seeds.size()) < needed && frame.id > 0 &&
       frame.observations.size() < kWeakTrackingObservations) {
     const size_t first = corners.size();
-    AppendContrastCorners(images.left, frame, 2 * needed, corners);
+    AppendContrastCorners(images.left, frame, 2 * needed, corners, allowed);
     append_verified(first);
   }
   return seeds;

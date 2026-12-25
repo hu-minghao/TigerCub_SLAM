@@ -91,6 +91,45 @@ def run(exe, root):
         assert packets and len({r["segment"] for r in packets}) == 1
         assert np.all(np.diff([int(r["timestamp_ns"]) for r in packets]) == 5_000_000)
 
+    # Repeat on the native KB4 model through the causal history and the
+    # final multiview solver. A horizontal-disparity shortcut is invalid.
+    out = root / "history"
+    out.mkdir()
+    for name in ("multiview_right_yaw.csv", "stereo_pitch.json"):
+        (out / name).write_text("stale data")
+    subprocess.run([exe, *mav, "--config", configs / "vislam-accuracy-fisheye.yaml",
+                    "--stereo-cycle", "--ba-window", "8", "--ba-iterations", "4",
+                    "--record-online-odometry", "--no-gui", "--offline-imu",
+                    "--imu", "--imu-solver", "multiview", "--imu-rounds", "1",
+                    "--global-iterations", "3", "--output", out], check=True)
+    report = json.loads((out / "run.json").read_text())
+    assert report["completed"] and report["frames"] == len(times)
+    assert report["image_processing"] == "raw" and report["factor_kind"] == "model_pixel"
+    assert report["multiview_odometry"] and report["inertial_ba"]
+    assert report["synchronized_replay_mapping"]
+    if (out / "landmark_creation.csv").exists():
+        for birth in rows(out / "landmark_creation.csv"):
+            assert birth["status"] not in {"busy", "budget_busy"}
+            if birth["status"] == "applied":
+                assert birth["keyframe"] == birth["applied_frame"]
+    assert report["inertial_solver"] == "multiview" and report["gravity_aligned"]
+    assert not report["stereo_pitch_calibration"] and report["multiview_right_yaw_sigma_rad"] == 0
+    assert not (out / "multiview_right_yaw.csv").exists()
+    assert not (out / "stereo_pitch.json").exists()
+    history = rows(out / "metric_history.csv")
+    first = int(history[0]["frame"])
+    assert first > 0
+    for filename in ("online_poses.csv", "online_odometry.csv"):
+        assert [int(r["timestamp_ns"]) for r in rows(out / filename)] == times[first:]
+    assert any(r["status"] == "optimized" and int(r["supported"]) >= 10 for r in history)
+    stages = rows(out / "multiview.csv")
+    assert {r["stage"] for r in stages} >= {"metric", "links", "alignment", "projection", "refinement"}
+    assert all(int(r["pixels"]) >= 30 for r in stages)
+    body = rows(out / "trajectory_imu.csv")
+    assert len(body) == len(times)
+    xyz = np.asarray([[float(row[k]) for k in ("tx", "ty", "tz")] for row in body])
+    assert np.linalg.norm(xyz - xyz[0], axis=1).max() < .01
+
     # With the IMU still present, the visual configuration must stay visual.
     visual = root / "visual"
     subprocess.run([exe, *mav, "--config", configs / "visual.yaml",

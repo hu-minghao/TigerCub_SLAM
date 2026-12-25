@@ -1,0 +1,31 @@
+# Rectified stereo + imu0. The first pair can correct a measurable
+# vertical misalignment after a held-out photometric check.
+use_imu: true
+cross_keyframe_landmarks: true
+stereo_depth_filter: true
+stereo_pitch_calibration: true
+preintegration: tangent
+vislam_window_hz: 10
+recent_full_states: 6
+historical_ba: false
+multiview_odometry: true
+# Extra white-noise allowance on the longer causal IMU intervals.
+multiview_history_noise: {accel: 3.0}
+# Residual rotation about rectified right Y. Only the final joint fit
+# uses it, and only with enough parallax and scale-independent information.
+multiview_right_yaw_sigma_rad: 0.000075
+multiview_refinement_noise: {gyro: 1.0, accel: 1.5, gyro_walk: 0.75, accel_walk: 0.5}
+# Retain the factory gyro response for stereo.
+multiview_gyro_response_sigma: 0.0
+
+# EuRoC density multipliers, applied before covariance propagation.
+gyro_noise_scale: 1.0
+accel_noise_scale: 1.0
+gyro_walk_scale: 1.0
+accel_walk_scale: 1.0
+
+online_calibration: false
+estimate_time_offset: false
+estimate_extrinsic_rotation: false
+estimate_extrinsic_translation: false
+time_offset: 0.0

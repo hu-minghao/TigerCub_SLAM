@@ -20,7 +20,6 @@ constexpr int kCorners = 96;
 constexpr size_t kAttemptLimit = 192;
 constexpr size_t kPointLimit = 24;
 constexpr size_t kNeighborhoodScans = 4096;
-constexpr double kMinRange = .3, kMaxRange = 65;
 constexpr double kMinAngle = .01745329252;
 constexpr double kReprojectionPixels = 2;
 constexpr double kMaxRelativeSigma = .15;
@@ -68,8 +67,15 @@ bool Reprojection(const StereoCameraRig& rig, const Eigen::Matrix2d& whitening,
   return jacobian.allFinite();
 }
 
-cv::Mat FeatureMask(const cv::Mat& gray, const StereoFrame& frame, int radius) {
-  cv::Mat mask(gray.size(), CV_8U, cv::Scalar(255));
+cv::Mat FeatureMask(const cv::Mat& gray, const StereoFrame& frame, int radius,
+                    const cv::Mat* allowed_mask = nullptr) {
+  cv::Mat mask;
+  if (allowed_mask && !allowed_mask->empty() &&
+      allowed_mask->size() == gray.size())
+    mask = allowed_mask->clone();
+  else
+    mask = cv::Mat(gray.size(), CV_8U, cv::Scalar(255));
+  mask.convertTo(mask, CV_8U);
   for (const auto& o : frame.observations) {
     if (std::isfinite(o.pixel.x) && std::isfinite(o.pixel.y) &&
         o.pixel.x >= 0 && o.pixel.y >= 0 && o.pixel.x < gray.cols &&
@@ -94,11 +100,11 @@ bool ValidImage(const cv::Mat& gray) {
 int IntermediateKeyframe(const std::vector<int>& ranked,
                          const std::vector<StereoFrame>& frames,
                          const StereoFrame& host, const StereoFrame& current,
-                         double baseline) {
-  if (!((host.pose.Center() - current.pose.Center()).norm() >= baseline))
-    return -1;
+                         const StereoModelContext& model) {
+  const double span = (host.pose.Center() - current.pose.Center()).norm();
+  if (!(span >= model.minKeyframeBaseline())) return -1;
   int support = -1;
-  double separation = .25 * baseline;
+  double separation = .25 * std::min(span, model.rig().baseline());
   for (int candidate : ranked) {
     if (candidate <= host.id || frames[candidate].timestamp <= host.timestamp)
       continue;
@@ -120,9 +126,10 @@ bool NearDeferred(cv::Point2f pixel, const std::vector<cv::Point2f>& deferred) {
 }
 
 cv::Mat& UnmappedPixels(std::unordered_map<int, cv::Mat>& masks,
-                        const cv::Mat& gray, const StereoFrame& frame) {
+                        const cv::Mat& gray, const StereoFrame& frame,
+                        const cv::Mat* allowed_mask = nullptr) {
   auto [entry, inserted] = masks.try_emplace(frame.id);
-  if (inserted) entry->second = FeatureMask(gray, frame, 5);
+  if (inserted) entry->second = FeatureMask(gray, frame, 5, allowed_mask);
   return entry->second;
 }
 
@@ -165,12 +172,15 @@ std::vector<int> MatchOrb(const cv::Mat& first, const cv::Mat& second) {
 std::optional<CrossKeyframeGeometry> TriangulateCrossKeyframe(
     const StereoFactorFactory& factory, const CameraPose& host,
     const CameraPose& current, cv::Point2f host_pixel,
-    cv::Point2f current_pixel) {
+    cv::Point2f current_pixel, double meters_per_unit) {
   if (!factory.geometry() || !factory.noise()) return {};
   const auto& rig = factory.geometry()->workingModel()->rig();
   const Vector3 center0 = host.Center(), center1 = current.Center();
   const Vector3 baseline = center1 - center0;
-  if (!(baseline.norm() >= rig.baseline())) return {};
+  const auto& model = *factory.geometry()->workingModel();
+  const double min_range = model.minLandmarkRange();
+  const double max_range = model.maxLandmarkRange(meters_per_unit);
+  if (!(baseline.norm() >= model.minKeyframeBaseline())) return {};
   const auto a = PixelVector(host_pixel), b = PixelVector(current_pixel);
   if (!InImage(a, rig.left()) || !InImage(b, rig.left())) return {};
   Vector3 f0, f1;
@@ -184,8 +194,8 @@ std::optional<CrossKeyframeGeometry> TriangulateCrossKeyframe(
   const double b_baseline = world1.dot(baseline);
   const double a_range = (a_baseline - dot * b_baseline) / determinant;
   const double b_range = (dot * a_baseline - b_baseline) / determinant;
-  if (!(a_range >= kMinRange && a_range <= kMaxRange && b_range >= kMinRange &&
-        b_range <= kMaxRange))
+  if (!(a_range >= min_range && a_range <= max_range && b_range >= min_range &&
+        b_range <= max_range))
     return {};
   const Vector3 world =
       .5 * (center0 + a_range * world0 + center1 + b_range * world1);
@@ -214,17 +224,24 @@ bool CheckCrossKeyframeSupport(const StereoFactorFactory& factory,
                                const CameraPose& host,
                                const CameraPose& current,
                                const CameraPose& support, const Vector3& world,
-                               cv::Point2f support_pixel) {
+                               cv::Point2f support_pixel,
+                               double meters_per_unit) {
   if (!factory.geometry() || !factory.noise()) return false;
   const auto& rig = factory.geometry()->workingModel()->rig();
-  if (!(SupportSeparation(host, current, support) >= .25 * rig.baseline()))
+  const auto& model = *factory.geometry()->workingModel();
+  const double span = (current.Center() - host.Center()).norm();
+  const double reference = model.rollingShutter() ? std::min(span, rig.baseline())
+                                                   : rig.baseline();
+  if ((model.rollingShutter() && !(span >= model.minKeyframeBaseline())) ||
+      !(SupportSeparation(host, current, support) >= .25 * reference))
     return false;
   const auto measured = PixelVector(support_pixel);
   const auto local = support.Transform(world);
   Eigen::Vector2d projected;
   Vector3 ray;
   return InImage(measured, rig.left()) && rig.UnprojectLeft(measured, ray) &&
-         ray.dot(local) >= kMinRange && ray.dot(local) <= kMaxRange &&
+         ray.dot(local) >= model.minLandmarkRange() &&
+         ray.dot(local) <= model.maxLandmarkRange(meters_per_unit) &&
          rig.ProjectLeft(local, projected) && InImage(projected, rig.left()) &&
          ConsistentPixel(factory.noise()->Whitening(false),
                          projected - measured,
@@ -235,13 +252,17 @@ void CrossKeyframeTracker::Remember(const cv::Mat& gray,
                                     const StereoFrame& committed,
                                     const std::vector<cv::Point2f>& deferred,
                                     bool defer_detection,
-                                    const std::vector<MonoCandidate>& candidates) {
+                                    const std::vector<MonoCandidate>& candidates,
+                                    const cv::Mat& mask) {
   if (!committed.keyframe || !ValidImage(gray)) return;
   if (!cache_.empty() && committed.id <= cache_.back().id) return;
   auto corners = std::make_shared<CachedCorners>();
   corners->deferred = deferred;
+  cv::Mat cached_mask;
+  if (!mask.empty() && mask.size() == gray.size())
+    mask.convertTo(cached_mask, CV_8U);
   CachedKeyframe cached{committed.id, gray.clone(), std::move(corners),
-                        candidates};
+                        candidates, std::move(cached_mask)};
   if (!defer_detection) Corners(cached, committed);
   if (cache_.size() == kCachedKeyframes) cache_.pop_front();
   cache_.push_back(std::move(cached));
@@ -251,7 +272,8 @@ const std::vector<cv::Point2f>& CrossKeyframeTracker::Corners(
     const CachedKeyframe& cached, const StereoFrame& frame) {
   auto& state = *cached.corners;
   std::call_once(state.ready, [&] {
-    auto mask = FeatureMask(cached.gray, frame, 5);
+    auto mask = FeatureMask(cached.gray, frame, 5,
+                            cached.mask.empty() ? nullptr : &cached.mask);
     std::vector<cv::Point2f> corners;
     for (auto pixel : state.deferred) {
       if (corners.size() == kCorners) break;
@@ -265,6 +287,18 @@ const std::vector<cv::Point2f>& CrossKeyframeTracker::Corners(
                               kCorners - int(corners.size()), .015, 7, mask);
       for (auto pixel : detected)
         if (CanUse(mask, pixel)) corners.push_back(pixel);
+    }
+    if (corners.size() < 24 && !frame.observations.empty()) {
+      const auto& binding = frame.observations.front().binding;
+      if (binding && binding->geometry &&
+          binding->geometry->workingModel()->rollingShutter()) {
+        for (auto p : corners) cv::circle(mask, p, 7, cv::Scalar(0), cv::FILLED);
+        std::vector<cv::Point2f> weak;
+        cv::goodFeaturesToTrack(cached.gray, weak, kCorners - int(corners.size()),
+                                .004, 7, mask);
+        for (auto p : weak)
+          if (CanUse(mask, p)) corners.push_back(p);
+      }
     }
     state.values = std::move(corners);
   });
@@ -349,7 +383,8 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::Propose(
     const std::vector<StereoFrame>& frames, const std::vector<Landmark>& points,
     const StereoFactorFactory& factory,
     const std::vector<cv::Point2f>& deferred,
-    const std::vector<MonoCandidate>& tracked) {
+    const std::vector<MonoCandidate>& tracked,
+    const cv::Mat& current_mask) {
   statistics_ = {};
   if (!ValidImage(current_gray) || !factory.geometry() || !factory.noise())
     return {};
@@ -358,8 +393,13 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::Propose(
   if (ranked.size() < 2) return {};
 
   const auto& rig = factory.geometry()->workingModel()->rig();
+  const cv::Mat* current_allowed =
+      (!current_mask.empty() && current_mask.size() == current_gray.size())
+          ? &current_mask
+          : nullptr;
   std::unordered_map<int, cv::Mat> masks;
-  const auto& available = UnmappedPixels(masks, current_gray, current);
+  const auto& available =
+      UnmappedPixels(masks, current_gray, current, current_allowed);
   std::vector<CrossKeyframeMatch> result, supplemental;
   // A persistent frontend track supplies measured pixels even when a new
   // keyframe-to-keyframe search fails. Use the same three-view geometry.
@@ -367,7 +407,9 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::Propose(
     std::unordered_map<uint64_t, std::vector<std::pair<int, cv::Point2f>>> history;
     for (int id : ranked) {
       const auto& cached = Cached(id);
-      const auto& mask = UnmappedPixels(masks, cached.gray, frames[id]);
+      const auto& mask =
+          UnmappedPixels(masks, cached.gray, frames[id],
+                         cached.mask.empty() ? nullptr : &cached.mask);
       for (const auto& candidate : cached.candidates)
         if (CanUse(mask, candidate.pixel))
           history[candidate.track].emplace_back(id, candidate.pixel);
@@ -428,14 +470,20 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::Propose(
     }
     const auto& host = frames[id];
     const int support_id =
-        IntermediateKeyframe(ranked, frames, host, current, rig.baseline());
+        IntermediateKeyframe(ranked, frames, host, current, *factory.geometry()->workingModel());
     if (support_id < 0) continue;
     ++statistics_.host_cursor;
     const auto& entry = Cached(id);
     const auto& support = frames[support_id];
     const auto& support_image = Cached(support_id).gray;
-    const auto& host_mask = UnmappedPixels(masks, entry.gray, host);
-    const auto& support_mask = UnmappedPixels(masks, support_image, support);
+    const auto& host_mask =
+        UnmappedPixels(masks, entry.gray, host,
+                       entry.mask.empty() ? nullptr : &entry.mask);
+    const auto& support_info = Cached(support_id);
+    const auto& support_mask =
+        UnmappedPixels(masks, support_image, support,
+                       support_info.mask.empty() ? nullptr
+                                                 : &support_info.mask);
     std::vector<cv::Point2f> before;
     for (const auto pixel : Corners(entry, host)) {
       if (statistics_.attempted + before.size() >= kAttemptLimit) {
@@ -521,7 +569,8 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::ProposeOrb(
     const cv::Mat& current_gray, const StereoFrame& current,
     const std::vector<StereoFrame>& frames, const std::vector<Landmark>& points,
     const StereoFactorFactory& factory, size_t limit,
-    const std::vector<cv::Point2f>& deferred) {
+    const std::vector<cv::Point2f>& deferred,
+    const cv::Mat& current_mask) {
   auto& stats = orb_statistics_;
   stats = {};
   limit = std::min(limit, kCrossKeyframeBirthLimit);
@@ -530,7 +579,6 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::ProposeOrb(
     return {};
   const auto ranked = RankHosts(current_gray, current, frames, points, stats);
   if (ranked.size() < 2) return {};
-  const auto& rig = factory.geometry()->workingModel()->rig();
   const auto orb = cv::ORB::create(160);
   struct Features {
     std::vector<cv::KeyPoint> keypoints;
@@ -545,20 +593,29 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::ProposeOrb(
                             entry->second.descriptors);
     return entry->second;
   };
+  const cv::Mat* current_allowed =
+      (!current_mask.empty() && current_mask.size() == current_gray.size())
+          ? &current_mask
+          : nullptr;
   std::unordered_map<int, cv::Mat> masks;
-  const auto& available = UnmappedPixels(masks, current_gray, current);
+  const auto& available =
+      UnmappedPixels(masks, current_gray, current, current_allowed);
   std::vector<CrossKeyframeMatch> result, supplemental;
   for (int id : ranked) {
     if (result.size() >= limit || stats.host_cursor == 2) break;
     const auto& host = frames[id];
     const int support_id =
-        IntermediateKeyframe(ranked, frames, host, current, rig.baseline());
+        IntermediateKeyframe(ranked, frames, host, current, *factory.geometry()->workingModel());
     if (support_id < 0) continue;
     ++stats.host_cursor;
     const auto& support = frames[support_id];
-    const auto& host_gray = Cached(id).gray;
-    const auto& support_gray = Cached(support_id).gray;
-    const auto& host_mask = UnmappedPixels(masks, host_gray, host);
+    const auto& host_entry = Cached(id);
+    const auto& support_entry = Cached(support_id);
+    const auto& host_gray = host_entry.gray;
+    const auto& support_gray = support_entry.gray;
+    const auto& host_mask =
+        UnmappedPixels(masks, host_gray, host,
+                       host_entry.mask.empty() ? nullptr : &host_entry.mask);
     const auto& host_features = describe(id, host_gray, host_mask);
     const auto& current_features =
         describe(current.id, current_gray, available);
@@ -570,7 +627,10 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::ProposeOrb(
     stats.attempted += host_features.keypoints.size();
     stats.matched += candidates.size();
     if (candidates.empty()) continue;
-    const auto& support_mask = UnmappedPixels(masks, support_gray, support);
+    const auto& support_mask =
+        UnmappedPixels(masks, support_gray, support,
+                       support_entry.mask.empty() ? nullptr
+                                                  : &support_entry.mask);
     const auto& support_features =
         describe(support_id, support_gray, support_mask);
     const auto support_matches =
@@ -609,7 +669,7 @@ std::vector<CrossKeyframeMatch> CrossKeyframeTracker::ProposeOrb(
 std::vector<CrossKeyframeLink> CrossKeyframeTracker::ProposeLinks(
     const cv::Mat& current_gray, const StereoFrame& current,
     const std::vector<StereoFrame>& frames, const std::vector<Landmark>& points,
-    const StereoFactorFactory& factory) {
+    const StereoFactorFactory& factory, const cv::Mat& current_mask) {
   auto& stats = link_statistics_;
   stats = {};
   if (!ValidImage(current_gray) || !factory.geometry() || !factory.noise())
@@ -624,7 +684,11 @@ std::vector<CrossKeyframeLink> CrossKeyframeTracker::ProposeLinks(
            (whitening * error).squaredNorm() <= gate;
   };
 
-  auto available = FeatureMask(current_gray, current, 5);
+  const cv::Mat* current_allowed =
+      (!current_mask.empty() && current_mask.size() == current_gray.size())
+          ? &current_mask
+          : nullptr;
+  auto available = FeatureMask(current_gray, current, 5, current_allowed);
   cv::Mat host_bounds(current_gray.size(), CV_8UC1, cv::Scalar(255));
   std::unordered_set<int> used;
   for (const auto& observation : current.observations)

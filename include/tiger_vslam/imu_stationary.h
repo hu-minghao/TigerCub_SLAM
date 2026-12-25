@@ -8,6 +8,15 @@ struct StationaryWindow {
   double median = 0, p95 = 0;
   Vector3 gyro_mean = Vector3::Zero();
   Vector3 gyro_std = Vector3::Zero(), acceleration_std = Vector3::Zero();
+  // Online veto after image/IMU detection. Distant points can have
+  // subpixel flow during uniform motion. The initializer has no velocity
+  // estimate and deliberately uses StationaryEvidence alone.
+  bool AllowsZeroVelocity(const Vector3& gyro_bias, const Vector3& previous,
+                          const Vector3& predicted) const {
+    constexpr double limit = .10;  // m/s, five times the ZUPT residual scale
+    return (gyro_mean - gyro_bias).norm() < .012 &&
+           previous.norm() < limit && predicted.norm() < limit;
+  }
 };
 // Uses image coordinates and sensor samples only, never poses or ground truth.
 std::vector<StationaryWindow> DetectStationary(

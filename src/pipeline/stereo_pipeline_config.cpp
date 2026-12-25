@@ -11,6 +11,41 @@
 #include "tiger_vslam/map_export.h"
 
 namespace keyframe {
+const char* LoopModelName(LoopModel model) {
+  switch (model) {
+    case LoopModel::kAuto: return "auto";
+    case LoopModel::kOff: return "off";
+    case LoopModel::kSim3: return "sim3";
+    case LoopModel::kSE3: return "se3";
+    case LoopModel::kGravity4DoF: return "4dof";
+  }
+  throw std::invalid_argument("Invalid loop model");
+}
+
+LoopModel ParseLoopModel(const std::string& name) {
+  for (auto model : {LoopModel::kAuto, LoopModel::kOff, LoopModel::kSim3,
+                     LoopModel::kSE3, LoopModel::kGravity4DoF})
+    if (name == LoopModelName(model)) return model;
+  throw std::invalid_argument("Expected loop model auto, off, sim3, se3 or 4dof");
+}
+
+LoopModel ResolveLoopModel(const StereoConfig& config) {
+  const auto requested = config.loop_model.value_or(LoopModel::kAuto);
+  if (requested == LoopModel::kOff) return requested;
+  if (!IsLiveStereoMapping(config)) {
+    if (requested == LoopModel::kAuto) return LoopModel::kOff;
+    throw std::invalid_argument("Online loops require live mapping");
+  }
+  const auto standard = config.online_vislam ? LoopModel::kGravity4DoF
+                      : config.monocular ? LoopModel::kSim3 : LoopModel::kSE3;
+  if (requested == LoopModel::kAuto || requested == standard) return standard;
+  if (config.online_vislam && requested == LoopModel::kSE3) return requested;
+  throw std::invalid_argument(config.online_vislam
+      ? "VISLAM loops require metric 4dof or se3"
+      : config.monocular ? "Monocular VSLAM loops require sim3"
+                         : "Stereo VSLAM loops require se3");
+}
+
 int EffectiveFeatureTarget(const StereoConfig& config) {
   if (!config.realtime_priority.value_or(false))
     return config.features.value_or(1200);
@@ -43,11 +78,13 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
     if (!yaml.IsMap())
       throw std::invalid_argument("Expected use_imu: true or false");
     bool has_switch = false, has_method = false, has_history = false;
-    bool has_recent = false, has_rate = false;
+    bool has_recent = false, has_rate = false, has_fast_init = false;
     std::unordered_set<std::string> mapping_keys, calibration_keys;
     for (const auto& item : yaml) {
       const auto key = item.first.as<std::string>();
-      if (key == "cross_keyframe_landmarks" || key == "stereo_depth_filter" ||
+      if (key == "loop_model" || key == "cross_keyframe_landmarks" || key == "stereo_depth_filter" ||
+          key == "rolling_shutter" || key == "track_ray_check" ||
+          key == "track_outliers" || key == "image_rate_hz" ||
           key == "weak_depth_rescue") {
         if (!mapping_keys.insert(key).second)
           throw std::invalid_argument("Duplicate mapping key " + key);
@@ -56,9 +93,18 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
       if (key == "gyro_noise_scale" || key == "accel_noise_scale" ||
           key == "gyro_walk_scale" || key == "accel_walk_scale" ||
           key == "online_calibration" || key == "estimate_time_offset" ||
+          key == "stereo_pitch_calibration" || key == "multiview_odometry" ||
+          key == "async_history" ||
+          key == "multiview_history_noise" || key == "multiview_weak_history_noise" ||
+          key == "multiview_refinement_noise" ||
+          key == "multiview_gyro_rotation_sigma_rad" ||
+          key == "multiview_gyro_response_sigma" ||
+          key == "multiview_right_yaw_sigma_rad" ||
           key == "estimate_extrinsic_rotation" ||
           key == "estimate_extrinsic_translation" || key == "time_offset" ||
-          key == "time_offset_prior_sigma" || key == "calibration_update_hz") {
+          key == "time_offset_prior_sigma" || key == "calibration_update_hz" ||
+          key == "mono_scale_excitation_floor" ||
+          key == "mono_scale_residual_factor") {
         if (!calibration_keys.insert(key).second)
           throw std::invalid_argument("Duplicate calibration key " + key);
         continue;
@@ -73,6 +119,8 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
         has_recent = true;
       else if (key == "vislam_window_hz" && !has_rate)
         has_rate = true;
+      else if (key == "mono_fast_init" && !has_fast_init)
+        has_fast_init = true;
       else
         throw std::invalid_argument("Unknown or duplicate backend key " + key);
     }
@@ -89,9 +137,22 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
       const bool configured = boolean(key, false);
       if (!option.has_value()) option = configured;
     };
+    if (mapping_keys.count("loop_model")) {
+      const auto model = ParseLoopModel(yaml["loop_model"].Scalar());
+      if (!requested.loop_model) requested.loop_model = model;
+    }
+    mapping("rolling_shutter", requested.rolling_shutter);
+    mapping("track_ray_check", requested.track_ray_check);
+    requested.track_outliers = boolean("track_outliers", requested.track_outliers);
+    if (mapping_keys.count("image_rate_hz")) {
+      requested.image_rate_hz = yaml["image_rate_hz"].as<double>(-1.);
+      if (!std::isfinite(requested.image_rate_hz) || requested.image_rate_hz < 0)
+        throw std::invalid_argument("image_rate_hz must be finite and nonnegative");
+    }
     mapping("cross_keyframe_landmarks", requested.cross_keyframe_landmarks);
     mapping("stereo_depth_filter", requested.stereo_depth_filter);
     mapping("weak_depth_rescue", requested.weak_depth_rescue);
+    requested.mono_fast_init = boolean("mono_fast_init", requested.mono_fast_init);
     if (!has_switch || !yaml["use_imu"].IsScalar())
       throw std::invalid_argument("Expected use_imu: true or false");
     const auto enabled = yaml["use_imu"].Scalar();
@@ -140,6 +201,11 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
     }
     requested.online_calibration =
         boolean("online_calibration", requested.online_calibration);
+    requested.async_history = boolean("async_history", requested.async_history);
+    requested.multiview_odometry =
+        boolean("multiview_odometry", requested.multiview_odometry);
+    requested.stereo_pitch_calibration =
+        boolean("stereo_pitch_calibration", requested.stereo_pitch_calibration);
     const bool estimate_time = boolean("estimate_time_offset", true);
     requested.estimate_time_offset &= estimate_time;
     requested.estimate_extrinsic_rotation = boolean(
@@ -162,12 +228,49 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
         number("gyro_walk_scale", requested.gyro_walk_scale);
     requested.accel_walk_scale =
         number("accel_walk_scale", requested.accel_walk_scale);
+    const auto load_noise = [&](const char* name, ImuNoiseScale& value) {
+      const auto node = yaml[name];
+      if (!node) return;
+      if (!node.IsMap() || !node.size())
+        throw std::invalid_argument(std::string("Expected noise map for ") + name);
+      std::unordered_set<std::string> seen;
+      for (const auto& entry : node) {
+        const auto key = entry.first.as<std::string>();
+        const double v = entry.second.as<double>();
+        if (!seen.insert(key).second || !std::isfinite(v) || v <= 0.)
+          throw std::invalid_argument(std::string("Invalid ") + name + "." + key);
+        if (key == "gyro") value.gyro = v;
+        else if (key == "accel") value.accel = v;
+        else if (key == "gyro_walk") value.gyro_walk = v;
+        else if (key == "accel_walk") value.accel_walk = v;
+        else throw std::invalid_argument(std::string("Unknown ") + name + "." + key);
+      }
+    };
+    load_noise("multiview_history_noise", requested.multiview_history_noise);
+    if (calibration_keys.count("multiview_weak_history_noise")) {
+      auto weak = requested.multiview_history_noise;
+      load_noise("multiview_weak_history_noise", weak);
+      requested.multiview_weak_history_noise = weak;
+    }
+    load_noise("multiview_refinement_noise", requested.multiview_refinement_noise);
+    requested.multiview_gyro_rotation_sigma_rad =
+        number("multiview_gyro_rotation_sigma_rad", requested.multiview_gyro_rotation_sigma_rad);
+    requested.multiview_gyro_response_sigma =
+        number("multiview_gyro_response_sigma", requested.multiview_gyro_response_sigma);
+    requested.multiview_right_yaw_sigma_rad =
+        number("multiview_right_yaw_sigma_rad", requested.multiview_right_yaw_sigma_rad);
     requested.camera_imu_offset_s =
         number("time_offset", requested.camera_imu_offset_s);
     requested.time_offset_prior_sigma =
         number("time_offset_prior_sigma", requested.time_offset_prior_sigma);
     requested.calibration_update_hz =
         number("calibration_update_hz", requested.calibration_update_hz);
+    requested.mono_scale_excitation_floor =
+        number("mono_scale_excitation_floor",
+               requested.mono_scale_excitation_floor);
+    requested.mono_scale_residual_factor =
+        number("mono_scale_residual_factor",
+               requested.mono_scale_residual_factor);
     const auto selected = method == "tangent" ? PreintegrationMethod::kTangent
                                               : PreintegrationMethod::kMidpoint;
     if (has_method && requested.online_vislam &&
@@ -183,6 +286,28 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
 
 StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   StereoConfig config = requested;
+  config.rolling_shutter = config.rolling_shutter.value_or(false);
+  config.track_ray_check = config.track_ray_check.value_or(
+      *config.rolling_shutter || config.track_outliers);
+  if (config.track_outliers && (!*config.track_ray_check || !config.track_ray_use_imu))
+    throw std::invalid_argument("track_outliers requires gyro-based track_ray_check");
+  if (!std::isfinite(config.image_rate_hz) || config.image_rate_hz < 0)
+    throw std::invalid_argument("image_rate_hz must be finite and nonnegative");
+  const double delay = config.rolling_shutter_row_delay_s.value_or(1e-6);
+  const double offset = config.rolling_shutter_time_offset_s.value_or(0.);
+  if (!(delay > 0 && delay <= .01) || !(std::abs(offset) <= 1.))
+    throw std::invalid_argument("Invalid rolling shutter row delay or time offset");
+  if (!(config.track_ray_threshold_deg > 0 && config.track_ray_threshold_deg <= 180) ||
+      !(config.track_ray_window_s > 0 && config.track_ray_window_s <= 10))
+    throw std::invalid_argument("Invalid track ray threshold or time window");
+  config.loop_model = ResolveLoopModel(config);
+  if (config.compare_loop_models) {
+    if (!config.online_vislam || config.loop_model == LoopModel::kOff)
+      throw std::invalid_argument("--compare-loop-models requires enabled VI loops");
+    config.record_online_odometry = true;
+  }
+  if (config.async_history && !config.multiview_odometry)
+    throw std::invalid_argument("async_history requires multiview_odometry");
   config.ba_iterations = EffectiveLocalBaIterations(config);
   if (config.temporal_orb_max_hamming < 0 ||
       config.temporal_orb_max_hamming > kTemporalOrbDescriptorBits)
@@ -202,6 +327,13 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   if (!std::isfinite(config.calibration_update_hz) ||
       config.calibration_update_hz <= 0)
     throw std::invalid_argument("calibration_update_hz must be positive");
+  if (!std::isfinite(config.mono_scale_excitation_floor) ||
+      config.mono_scale_excitation_floor < 0. ||
+      config.mono_scale_excitation_floor > .2 ||
+      !std::isfinite(config.mono_scale_residual_factor) ||
+      config.mono_scale_residual_factor < 0. ||
+      config.mono_scale_residual_factor > 10.)
+    throw std::invalid_argument("Invalid monocular scale acceptance thresholds");
   if (config.online_calibration && !config.EstimateRotation() &&
       !config.EstimateTranslation() && !config.estimate_time_offset)
     throw std::invalid_argument("online_calibration requires a free parameter");
@@ -225,23 +357,73 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
        config.dense_local_adjustment || *config.ba_iterations <= 0))
     throw std::invalid_argument(
         "historical_ba requires online VISLAM and enabled sparse BA with positive iterations");
+  if (config.vi_relative_covariance && !config.online_vislam)
+    throw std::invalid_argument("--vi-relative-covariance requires online VISLAM");
+  if (config.multiview_weak_history_noise &&
+      (!config.monocular || !config.multiview_odometry))
+    throw std::invalid_argument(
+        "multiview_weak_history_noise requires monocular multiview_odometry");
+  for (const auto& n : {config.multiview_history_noise,
+                         config.multiview_weak_history_noise.value_or(ImuNoiseScale{}),
+                         config.multiview_refinement_noise})
+    for (double scale : {n.gyro, n.accel, n.gyro_walk, n.accel_walk})
+      if (!std::isfinite(scale) || scale <= 0.)
+        throw std::invalid_argument("Invalid multiview IMU noise scale");
+  const double rotation_sigma = config.multiview_gyro_rotation_sigma_rad;
+  if (!std::isfinite(rotation_sigma) || rotation_sigma < 0. || rotation_sigma > .01 ||
+      (rotation_sigma > 0. && (!config.multiview_odometry || config.online_calibration)))
+    throw std::invalid_argument(
+        "multiview_gyro_rotation_sigma_rad requires multiview_odometry, fixed "
+        "camera-IMU calibration and a prior in [0,0.01]");
+  const double response = config.multiview_gyro_response_sigma;
+  if (!std::isfinite(response) || response < 0. || response > .01)
+    throw std::invalid_argument("Invalid multiview_gyro_response_sigma");
+  const double yaw = config.multiview_right_yaw_sigma_rad;
+  if (!std::isfinite(yaw) || yaw < 0. || yaw > .001 ||
+      (yaw > 0. && (!config.online_vislam || config.monocular ||
+                    config.image_mode != StereoImageMode::kRectified)))
+    throw std::invalid_argument(
+        "multiview_right_yaw_sigma_rad requires rectified stereo VISLAM and a prior in [0,0.001]");
+  if (!config.multiview_odometry && !config.multiview_history_noise.IsIdentity())
+    throw std::invalid_argument(
+        "multiview_history_noise requires multiview_odometry");
+  // An accuracy profile may also run online-only without a final solve.
+  if ((response > 0. || !config.multiview_refinement_noise.IsIdentity()) &&
+      !config.online_vislam)
+    throw std::invalid_argument("Multiview calibration requires online VISLAM");
+  if (config.multiview_odometry && !config.online_vislam)
+    throw std::invalid_argument("multiview_odometry requires online VISLAM");
+  if (config.stereo_pitch_calibration &&
+      (!config.online_vislam || config.monocular ||
+       config.image_mode != StereoImageMode::kRectified))
+    throw std::invalid_argument(
+        "stereo_pitch_calibration requires rectified stereo VISLAM");
+  if ((config.inertial_solver == "staged" || config.inertial_solver == "multiview") &&
+      (!config.online_vislam || !config.inertial_adjustment))
+    throw std::invalid_argument(config.inertial_solver + " requires online VISLAM and --imu");
   if (config.online_vislam && config.ba_window < 2)
     throw std::invalid_argument("--vislam requires at least two keyframes");
-  if (config.online_vislam && config.ba_window == 10) config.ba_window = 40;
-  if (config.online_vislam && (!live || config.monocular))
+  if (config.online_vislam && config.ba_window == 10)
+    config.ba_window = config.monocular ? 8 : 40;
+  if (config.online_vislam && !live)
     throw std::invalid_argument("--vislam requires live stereo mapping");
   if (config.online_vislam && config.inertial_adjustment &&
       (config.inertial_stride != 1 || config.constant_inertial_bias ||
        config.gravity_sigma != 0 || config.inertial_rounds < 1))
     throw std::invalid_argument(
         "VISLAM final BA requires per-frame biases, stride 1 and fixed gravity");
+  if (config.mono_fast_init && (!config.monocular || !config.online_vislam))
+    throw std::invalid_argument("mono_fast_init requires monocular VI");
   if (config.monocular) {
+    if (config.online_vislam && config.historical_ba)
+      throw std::invalid_argument("Monocular VI requires a single VI window");
     if (!live ||
         !config.long_term_fallback_input.empty() ||
-        config.inertial_adjustment || config.inertial_initialization ||
+        (config.inertial_adjustment && !config.online_vislam) ||
+        config.inertial_initialization ||
         config.inertial_stationary || config.constant_inertial_bias ||
         config.save_map || config.save_long_term_map ||
-        config.record_online_odometry ||
+        (config.record_online_odometry && !config.online_vislam) ||
         config.support_diagnostics || config.reclaim_retired_payloads ||
         config.stereo_temporal_cycle || config.photometric_stereo ||
         config.photometric_bundle || config.multiview_triangulation ||
@@ -249,14 +431,14 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
         config.cross_keyframe_landmarks.value_or(false))
       throw std::invalid_argument(
           "Monocular mapping requires live input and options without stereo "
-          "measurements, metric odometry or map persistence");
+          "measurements, standalone inertial processing or map persistence");
     config.anchor_tracking = false;
     config.local_map_tracking = false;
   }
   config.cross_keyframe_landmarks = config.cross_keyframe_landmarks.value_or(
       live && !config.monocular && !config.reclaim_retired_payloads);
   config.stereo_depth_filter = config.stereo_depth_filter.value_or(
-      config.online_vislam.has_value() || *config.cross_keyframe_landmarks);
+      (!config.monocular && config.online_vislam.has_value()) || *config.cross_keyframe_landmarks);
   config.weak_depth_rescue = config.weak_depth_rescue.value_or(
       config.online_vislam.has_value() && *config.stereo_depth_filter);
   if (*config.stereo_depth_filter && (!live || config.monocular))
@@ -269,6 +451,16 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
     throw std::invalid_argument(
         "--realtime-priority requires live mapping and sparse local BA");
   config.realtime_priority = priority;
+  if (priority && config.online_vislam && config.monocular) {
+    // Bound both temporal births and map recovery, including host rows.
+    auto& tracking = config.tracking_budget;
+    tracking.max_observations = std::min(tracking.max_observations,
+                                         config.features.value_or(180));
+    tracking.max_local_additions = std::min(tracking.max_local_additions, 40);
+    auto& local = config.local_ba_budget;
+    local.max_observations = std::min(local.max_observations, 2000);
+    local.max_points = std::min(local.max_points, 300);
+  }
   config.async_loop_keyframe_stride =
       config.async_loop_keyframe_stride.value_or(priority && !config.monocular
                                                      ? 2 : 1);
@@ -362,7 +554,7 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   if (config.record_online_odometry && !config.map_input.empty())
     throw std::invalid_argument(
         "Online odometry is unavailable with --refine-map");
-  if (live) {
+  if (live && config.loop_model != LoopModel::kOff) {
     if (!LoopVocabulary::Available())
       throw std::runtime_error(
           "Live stereo mapping requires FBoW 0.0.1 for asynchronous loop "

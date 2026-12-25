@@ -15,7 +15,7 @@
 
 namespace keyframe {
 namespace {
-enum class DisplayTask { kFrame, kStage, kLoop, kAcceptedLoop, kRequired };
+enum class DisplayTask { kFrame, kPreview, kStage, kLoop, kAcceptedLoop, kRequired };
 
 // Lossy live delivery. Only the display thread evaluates or formats data.
 class DisplayWorker {
@@ -26,13 +26,18 @@ class DisplayWorker {
       : worker_([this, dataset, monocular] { Run(dataset, monocular); }) {}
   ~DisplayWorker() { Stop(false); }
 
-  void Post(DisplayTask type, Job job) {
+  using BodySample = std::pair<int64_t, CameraPose>;
+  void Post(DisplayTask type, Job job, std::optional<BodySample> body = {}) {
     Job dropped;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (closed_) return;
+      // Coalesce the heavy images below. Keep the small pose stream, even
+      // if the display misses a refresh. Only the display worker reads GT.
+      if (body) pending_poses_.push_back(*body);
       auto match = tasks_.end();
-      if (type == DisplayTask::kFrame || type == DisplayTask::kStage ||
+      if (type == DisplayTask::kFrame || type == DisplayTask::kPreview ||
+          type == DisplayTask::kStage ||
           type == DisplayTask::kLoop) {
         match = std::find_if(tasks_.begin(), tasks_.end(), [type](const auto& task) {
           return task.first == type;
@@ -73,6 +78,7 @@ class DisplayWorker {
       for (;;) {
         Job job;
         bool frame = false;
+        std::deque<BodySample> poses;
         {
           std::unique_lock<std::mutex> lock(mutex_);
           ready_.wait(lock, [&] { return closed_ || !tasks_.empty(); });
@@ -84,12 +90,17 @@ class DisplayWorker {
               ready_.wait_until(lock, next_frame);
               continue;
             }
-            next_frame = now + std::chrono::milliseconds(33);
+            // 30 -> 20 Hz selection alternates short and long camera
+            // intervals. A 33 ms display gate can drop the short ones
+            // after even a small variation in frontend processing time.
+            next_frame = now + std::chrono::milliseconds(16);
+            poses.swap(pending_poses_);
           }
           job = std::move(tasks_.front().second);
           tasks_.pop_front();
         }
         try {
+          for (const auto& [stamp, pose] : poses) recorder.RecordOdometry(stamp, pose);
           job(recorder);
         } catch (const std::exception& error) {
           std::clog << "[TigerVSLAM WARN] Display update: " << error.what() << '\n';
@@ -104,6 +115,7 @@ class DisplayWorker {
   std::mutex mutex_;
   std::condition_variable ready_;
   std::deque<std::pair<DisplayTask, Job>> tasks_;
+  std::deque<BodySample> pending_poses_;
   bool closed_ = false;
   std::atomic_bool frame_consumed_{false};
   std::thread worker_;
@@ -135,9 +147,42 @@ void WriteMetrics(const std::filesystem::path& output,
     stream << s.metrics.ate_cm;
   else
     stream << "null";
+  if (s.online_metrics) {
+    const auto& body = *s.online_metrics;
+    stream << ",\"online_body\":{\"scale_alignment\":false,\"truth_covered_frames\":"
+           << body.covered << ",\"pairs\":" << body.pairs << ",\"ate_cm\":";
+    if (body.ate_valid) stream << body.ate_cm;
+    else stream << "null";
+    stream << ",\"translation_rpe_cm\":";
+    if (body.pairs) stream << body.translation_cm;
+    else stream << "null";
+    stream << ",\"rotation_rpe_deg\":";
+    if (body.pairs) stream << body.rotation_deg;
+    else stream << "null";
+    stream << "}";
+  }
   stream << "}\n";
 }
 }  // namespace
+void ImuDisplayQueue::Post(const ImuOdometrySample& packet, int generation) {
+  std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+  if (!lock || generation != generation_) return;
+  if (packets_.size() == 512) packets_.pop_front();
+  packets_.push_back(packet);
+}
+void ImuDisplayQueue::Reset(int generation) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  packets_.clear();
+  generation_ = generation;
+}
+std::vector<ImuOdometrySample> ImuDisplayQueue::Take() {
+  std::deque<ImuOdometrySample> batch;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    packets_.swap(batch);
+  }
+  return {batch.begin(), batch.end()};
+}
 RuntimeController::RuntimeController(
     std::filesystem::path dataset, std::filesystem::path output,
     StereoConfig config, std::shared_ptr<const StereoSequence> sequence,
@@ -194,8 +239,7 @@ void RuntimeController::Restart() {
     steps_ = 0;
     restart_ = true;
     latest_.reset();
-    imu_display_.clear();
-    imu_started_ = false;
+    imu_display_.Reset(state_.generation);
     imu_speed_.store(-1.);
     map_bundle_.reset();
     frame_pause_ = false;
@@ -259,10 +303,7 @@ RuntimeControlState RuntimeController::State() const {
   return state_;
 }
 std::vector<ImuOdometrySample> RuntimeController::TakeImu() {
-  std::vector<ImuOdometrySample> packets;
-  std::lock_guard<std::mutex> lock(mutex_);
-  imu_display_.swap(packets);
-  return packets;
+  return imu_display_.Take();
 }
 void RuntimeController::WaitFrame(const std::function<void()>& capture) {
   std::unique_lock<std::mutex> lock(mutex_);
@@ -291,7 +332,9 @@ void RuntimeController::WaitFrame(const std::function<void()>& capture) {
       wake_.wait(lock);
       continue;
     }
-    if (!state_.paused && !imu_started_ && speed_ > 0 &&
+    // VI playback already has an IMU clock. The presence or timing of
+    // display callbacks must never decide how images are paced.
+    if (!state_.paused && !vislam() && speed_ > 0 &&
         last_start_.time_since_epoch().count()) {
       const auto deadline =
           last_start_ +
@@ -324,6 +367,7 @@ void RuntimeController::Publish(std::shared_ptr<RuntimeSnapshot> snapshot,
     std::lock_guard<std::mutex> lock(mutex_);
     if (stop_ || generation != state_.generation) return;
     snapshot->generation = generation;
+    state_.preview.reset();
     old = std::move(latest_);
     latest_ = std::move(snapshot);
   }
@@ -351,11 +395,7 @@ void RuntimeController::Worker() {
       if (vislam()) {
         hooks.imu_playback_speed = [this] { return imu_speed_.load(); };
         hooks.imu_odometry = [this, generation](const ImuOdometrySample& sample) {
-          std::lock_guard<std::mutex> lock(mutex_);
-          if (stop_ || state_.generation != generation) return;
-          imu_started_ = true;
-          if (imu_display_.size() >= 512) imu_display_.clear();
-          imu_display_.push_back(sample);
+          imu_display_.Post(sample, generation);
         };
       }
       hooks.started = [&](const EurocReader& reader, int count) {
@@ -363,9 +403,47 @@ void RuntimeController::Worker() {
         display.Post(DisplayTask::kRequired, [source = display_reader, count](auto& recorder) {
           recorder.Start(*source, count);
         });
+        // Searching for a monocular initialization pair may take many seconds.
+        // Read the first image on the display thread, outside the estimator.
+        if (config_.monocular && config_.map_input.empty() && count > 0) {
+          display.Post(DisplayTask::kRequired,
+                       [this, generation, source = display_reader](auto&) {
+            auto preview = std::make_shared<RuntimeSnapshot>();
+            preview->generation = generation;
+            preview->phase = "mono_preview";
+            preview->image_mode = source->imageMode();
+            preview->images = source->Read(0);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!stop_ && !restart_ && generation == state_.generation && !latest_)
+              state_.preview = std::move(preview);
+          });
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         if (reader.timestamps().size() > 1)
           period_ = (reader.timestamps()[1] - reader.timestamps()[0]) * 1e-9;
+      };
+      // During the seed search only forward the latest already-decoded
+      // exposure. Repeated hypotheses can revisit older frame indices.
+      int preview_index = 0;
+      std::chrono::steady_clock::time_point next_preview{};
+      hooks.initialization_image = [&](int id, const StereoImages& images) {
+        const auto now = std::chrono::steady_clock::now();
+        if (id <= preview_index || now < next_preview || !display_reader) return;
+        preview_index = id;
+        next_preview = now + std::chrono::milliseconds(33);
+        display.Post(DisplayTask::kPreview,
+                     [this, source = display_reader, generation, images, id](auto&) {
+          auto preview = std::make_shared<RuntimeSnapshot>();
+          preview->generation = generation;
+          preview->phase = "mono_preview";
+          preview->stage_progress = id + 1;
+          preview->timestamp = source->timestamps().at(id);
+          preview->image_mode = source->imageMode();
+          preview->images = images;
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (!stop_ && !restart_ && generation == state_.generation && !latest_)
+            state_.preview = std::move(preview);
+        });
       };
       hooks.before_frame_capture = [this](const auto& capture) {
         WaitFrame(capture);
@@ -380,10 +458,21 @@ void RuntimeController::Worker() {
         return true;
       };
       hooks.display_frame = [&](DisplayFrame packet) {
+        const auto posted = std::chrono::steady_clock::now();
+        std::optional<DisplayWorker::BodySample> body;
+        if (vislam() && packet.diagnostics.online_pose) {
+          const auto& sample = *packet.diagnostics.online_pose;
+          body.emplace(sample.timestamp_ns, sample.odom_from_body);
+        }
         display.Post(DisplayTask::kFrame,
-                     [this, generation, packet = std::move(packet)](auto& recorder) mutable {
-          Publish(recorder.Frame(std::move(packet)), generation);
-        });
+                     [this, generation, posted, packet = std::move(packet)](auto& recorder) mutable {
+          const auto started = std::chrono::steady_clock::now();
+          auto snapshot = recorder.Frame(std::move(packet));
+          snapshot->display_posted = posted;
+          snapshot->display_started = started;
+          snapshot->display_ready = std::chrono::steady_clock::now();
+          Publish(std::move(snapshot), generation);
+        }, std::move(body));
       };
       hooks.cancel_checkpoint = [this] { Checkpoint(false); };
       hooks.optimization_checkpoint = [this] { Checkpoint(true); };

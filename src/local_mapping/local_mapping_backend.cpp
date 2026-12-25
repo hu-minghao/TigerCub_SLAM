@@ -9,6 +9,7 @@
 #include "tiger_vslam/aliases.h"
 #include "tiger_vslam/keyframe_observation_archive.h"
 #include "tiger_vslam/stereo_graph_correction.h"
+#include "tiger_vslam/stereo_model_context.h"
 
 namespace keyframe {
 namespace {
@@ -61,6 +62,8 @@ LocalMappingBackend::LocalMappingBackend(
           config.cross_keyframe_landmarks.value_or(false))),
       weak_depth_rescue_(select_stereo_quality_ &&
           config.weak_depth_rescue.value_or(config.online_vislam.has_value())),
+      sparse_vi_stereo_(weak_depth_rescue_ && config.online_vislam &&
+                        config.multiview_odometry && !config.monocular),
       cross_keyframe_landmarks_(config.cross_keyframe_landmarks.value_or(false)),
       landmark_window_(config.ba_window),
       fixed_ba_window_(config.local_ba_budget.fixed_frames),
@@ -441,9 +444,19 @@ void LocalMappingBackend::Import(std::vector<StereoFrame> frames,
     Stamp(frame);
     ValidateFrame(frame, points.size());
   }
-  if (keyframes != actual_keyframes ||
-      (!frames.empty() && (keyframes.empty() || keyframes.front() != 0)))
+  if (keyframes != actual_keyframes || (!frames.empty() && keyframes.empty()))
     throw std::invalid_argument("Invalid archive keyframe IDs");
+  // A monocular start can move its first reference past blurred takeoff
+  // images. Those slots retain the acquisition IDs and carry no poses.
+  if (!keyframes.empty() && keyframes.front() != 0) {
+    const int first = keyframes.front();
+    if (!factory_->geometry()->workingModel()->monocular() ||
+        !std::all_of(frames.begin(), frames.begin() + first, [first](const auto& f) {
+          return f.status == "placeholder" && f.observations.empty() &&
+                 f.anchor == first;
+        }))
+      throw std::invalid_argument("Invalid archive keyframe IDs");
+  }
   auto origins = LandmarkManager::PrepareImport(points.size());
   std::vector<uint8_t> retired(points.size());
   auto anchor_references = track_anchor_references_

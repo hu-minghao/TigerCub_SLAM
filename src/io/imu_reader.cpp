@@ -6,9 +6,47 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include <yaml-cpp/yaml.h>
+
 #include "tiger_vslam/imu.h"
 
 namespace keyframe {
+namespace {
+// OpenVINS stores IMU -> sensor. Convert raw column vectors in the
+// opposite direction, once, before interpolation or bias estimation.
+Matrix3 ImuFromSensor(const YAML::Node& yaml, const std::string& key) {
+  if (!yaml[key]) return Matrix3::Identity();
+  const auto invalid = [&] {
+    throw std::runtime_error("Invalid IMU axis rotation " + key +
+                             " (expected a 3x3 rotation matrix)");
+  };
+  size_t occurrences = 0;
+  for (const auto& field : yaml)
+    if (field.first.as<std::string>() == key) ++occurrences;
+  if (occurrences != 1) invalid();
+  auto rows = yaml[key];
+  if (rows.IsMap()) {
+    if (rows["rows"].as<int>(0) != 3 || rows["cols"].as<int>(0) != 3)
+      invalid();
+    rows = rows["data"];
+  }
+  if (!rows.IsSequence() || (rows.size() != 3 && rows.size() != 9)) invalid();
+  Matrix3 r;
+  for (int i = 0; i < 3; ++i) {
+    if (rows.size() == 3 && (!rows[i].IsSequence() || rows[i].size() != 3))
+      invalid();
+    for (int j = 0; j < 3; ++j)
+      r(i, j) = (rows.size() == 3 ? rows[i][j] : rows[3 * i + j]).as<double>();
+  }
+  if (!r.allFinite() || r.determinant() <= 0 ||
+      (r.transpose() * r - Matrix3::Identity()).norm() > 1e-5)
+    invalid();
+  if (!(r.transpose() * r).isIdentity(1e-14))
+    r = Eigen::Quaterniond(r).normalized().toRotationMatrix();
+  return r.transpose();
+}
+}  // namespace
+
 ImuData::ImuData(const std::filesystem::path& dataset) {
   std::ifstream calibration(dataset / "imu0/sensor.yaml");
   if (!calibration) throw std::runtime_error("Missing raw IMU calibration");
@@ -29,6 +67,14 @@ ImuData::ImuData(const std::filesystem::path& dataset) {
       (body_from_imu - Eigen::Matrix4d::Identity()).norm() > 1e-8)
     throw std::runtime_error(
         "Inertial mode requires IMU-origin body coordinates");
+  Matrix3 imu_from_gyro = Matrix3::Identity(), imu_from_accel = Matrix3::Identity();
+  if (text.find("R_IMUto") != std::string::npos) {
+    const auto yaml = YAML::Load(text);
+    imu_from_gyro = ImuFromSensor(yaml, "R_IMUtoGYRO");
+    imu_from_accel = ImuFromSensor(yaml, "R_IMUtoACC");
+  }
+  const bool rotate_gyro = !imu_from_gyro.isIdentity(0.);
+  const bool rotate_accel = !imu_from_accel.isIdentity(0.);
   std::unordered_map<std::string, double> values;
   std::istringstream calibration_lines(text);
   for (std::string line; std::getline(calibration_lines, line);) {
@@ -58,6 +104,11 @@ ImuData::ImuData(const std::filesystem::path& dataset) {
         !sample.gyro.allFinite() || !sample.acceleration.allFinite() ||
         (!samples_.empty() && sample.timestamp <= samples_.back().timestamp))
       throw std::runtime_error("Invalid or unordered IMU measurement");
+    // Bias states live in the common IMU axes. Isotropic noise densities
+    // and random walks are invariant under these fixed rotations.
+    if (rotate_gyro) sample.gyro = (imu_from_gyro * sample.gyro).eval();
+    if (rotate_accel)
+      sample.acceleration = (imu_from_accel * sample.acceleration).eval();
     samples_.push_back(sample);
   }
   if (samples_.size() < 2)

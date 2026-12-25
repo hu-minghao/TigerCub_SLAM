@@ -68,8 +68,11 @@ RuntimeEvaluator::RuntimeEvaluator(const std::filesystem::path& dataset) {
             pose.position.z() >> w >> x >> y >> z))
         throw std::runtime_error("真值行格式错误");
       pose.rotation = Eigen::Quaterniond(w, x, y, z);
+      // Some EuRoC references (including MH_04) have small quaternion
+      // norm errors. Normalize before interpolation, as in the CSV scorer.
+      constexpr double kReferenceNormTolerance = 1e-3;
       if (!pose.position.allFinite() || !pose.rotation.coeffs().allFinite() ||
-          std::abs(pose.rotation.norm() - 1) > 1e-4 ||
+          std::abs(pose.rotation.norm() - 1) > kReferenceNormTolerance ||
           (!truth_.empty() && pose.timestamp <= truth_.back().timestamp))
         throw std::runtime_error("真值非有限、四元数无效或时间戳非递增");
       pose.rotation.normalize();
@@ -85,7 +88,7 @@ RuntimeEvaluator::RuntimeEvaluator(const std::filesystem::path& dataset) {
   }
 }
 std::optional<RuntimeEvaluator::TruthPose> RuntimeEvaluator::Interpolate(
-    int64_t timestamp) const {
+    int64_t timestamp, Target target) const {
   if (truth_.empty() || timestamp < truth_.front().timestamp ||
       timestamp > truth_.back().timestamp)
     return std::nullopt;
@@ -101,13 +104,15 @@ std::optional<RuntimeEvaluator::TruthPose> RuntimeEvaluator::Interpolate(
     result.rotation = a->rotation.slerp(fraction, b->rotation);
   }
   result.timestamp = timestamp;
-  result.position += result.rotation * body_translation_;
-  result.rotation = result.rotation * Eigen::Quaterniond(body_rotation_);
+  if (target == Target::kCamera) {
+    result.position += result.rotation * body_translation_;
+    result.rotation = result.rotation * Eigen::Quaterniond(body_rotation_);
+  }
   return result;
 }
 RuntimeMetrics RuntimeEvaluator::Evaluate(
     const std::vector<RuntimePose>& estimates,
-    bool restrict_to_reference_segments, bool scale_align) const {
+    bool restrict_to_reference_segments, bool scale_align, Target sensor) const {
   RuntimeMetrics result;
   result.truth_status = status_;
   if (!truth_.empty())
@@ -126,7 +131,7 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
       if (segment == coverage->size()) break;
       if (pose.timestamp < (*coverage)[segment].first) continue;
     }
-    const auto match = Interpolate(pose.timestamp);
+    const auto match = Interpolate(pose.timestamp, sensor);
     if (match) {
       selected.push_back(pose);
       truth.push_back(*match);

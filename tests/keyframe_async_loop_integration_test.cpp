@@ -15,6 +15,7 @@
 #include "tiger_vslam/frontend_telemetry.h"
 #include "tiger_vslam/local_ba_controller.h"
 #include "tiger_vslam/local_mapping_backend.h"
+#include "tiger_vslam/local_mapping_worker.h"
 #include "tiger_vslam/runtime_data.h"
 #include "tiger_vslam/stereo_joint.h"
 #include "tiger_vslam/stereo_pipeline_config.h"
@@ -212,6 +213,68 @@ void TestBeforePublishFailureLeavesFrontendStateUnchanged() {
   Check(callback_called && SameSnapshot(before, frames, points, fusion,
                                         relocalizer, event, epoch),
         "Pre-publish failure must leave the live frontend transaction intact");
+}
+
+void TestReplayBoundaries(const std::filesystem::path& output) {
+  StereoConfig config;
+  keyframe::PipelineHooks hooks;
+  hooks.offline_imu = true;
+  Check(!keyframe::SynchronizeReplayMapping(config, hooks),
+        "Pure visual replay must keep its scheduling policy");
+  config.multiview_odometry = true;
+  config.historical_ba = false;
+  Check(keyframe::SynchronizeReplayMapping(config, hooks),
+        "Offline multiview replay must join completed map work");
+  hooks.offline_imu = false;
+  Check(!keyframe::SynchronizeReplayMapping(config, hooks),
+        "Live input cannot wait for replay work");
+  hooks.offline_imu = true;
+  hooks.imu_odometry = [](const auto&) {};
+  Check(!keyframe::SynchronizeReplayMapping(config, hooks),
+        "A real IMU subscriber must never opt into the offline barrier");
+  hooks.imu_odometry = {};
+  config.historical_ba = true;
+  Check(!keyframe::SynchronizeReplayMapping(config, hooks),
+        "A separately scheduled BA retains the asynchronous policy");
+
+  std::vector<keyframe::StereoFrame> frames;
+  std::vector<keyframe::Landmark> points;
+  Relocalizer relocalizer;
+  Setup(frames, points, relocalizer);
+  for (auto& frame : frames) frame.timestamp = 100 + frame.id;
+  backend_load_test::Fixture fixture;
+  keyframe::LocalMappingBackend owner(fixture.camera, StereoConfig{},
+                                      fixture.session, fixture.factory);
+  owner.Import(frames, points, {0, 2, 4});
+  auto proposal = MakeProposal(frames);
+  proposal.base_epoch = 0;
+  BindProposal(proposal, owner);
+  AsyncLoopSession session(
+      [&](const auto& task, const auto& publish, const auto&) {
+        AsyncLoopProposal request;
+        request.request_live_poses = true;
+        request.base_epoch = task.frame.id == 2 ? 0 : 1;
+        request.keyframe_ids = {0, 2, 4};
+        Check(publish(request).live_poses.size() == 3,
+              "The owner must service pose queries at the boundary");
+        if (task.frame.id == 2)
+          Check(publish(proposal).accepted,
+                "A pose query may precede a correction in the same task");
+      },
+      output);
+  for (const int id : {2, 4}) {
+    session.EnqueueKeyframe(frames[id], &frames[id - 2], {});
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    const auto result = session.PumpUntilIdle(owner, relocalizer, {}, [&] {
+      Check(std::chrono::steady_clock::now() < deadline,
+            "The owner cannot block a pending acknowledgement");
+    }, id + 1);
+    Check(result.applied == (id == 2 ? 1 : 0) && session.epoch() == 1 &&
+              result.statistics.processed == static_cast<uint64_t>(id / 2) &&
+              !result.statistics.processor_active && !session.IsFinished(),
+          "A replay boundary must finish its prefix and keep input open");
+  }
+  session.Drain(owner, relocalizer);
 }
 
 void TestCancelStopsQueuedWorkAndJoins(const std::filesystem::path& output) {
@@ -644,6 +707,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path output =
         argc > 1 ? argv[1] : "test_output/async_loop_integration";
     TestDrainPumpsAndAcknowledgesOnFrontendThread(output / "drain");
+    TestReplayBoundaries(output / "replay");
     TestCancelStopsQueuedWorkAndJoins(output / "cancel");
     TestCorrectionWithAndWithoutLandmarkFusion(output / "fusion_sync", false);
     TestCorrectionWithAndWithoutLandmarkFusion(output / "invalid_fusion", false,

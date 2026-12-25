@@ -295,6 +295,30 @@ AsyncLoopPumpResult AsyncLoopSession::Pump(LocalMappingBackend& owner,
   return result;
 }
 
+AsyncLoopPumpResult AsyncLoopSession::PumpUntilIdle(
+    LocalMappingBackend& owner, Relocalizer& relocalizer,
+    const EventHandler& event_handler, const Checkpoint& checkpoint,
+    int online_effect_frame) {
+  AsyncLoopPumpResult total;
+  for (;;) {
+    const auto update =
+        Pump(owner, relocalizer, event_handler, checkpoint, online_effect_frame);
+    total.applied += update.applied;
+    total.apply_timing.total_ms += update.apply_timing.total_ms;
+    total.apply_timing.prepare_ms += update.apply_timing.prepare_ms;
+    total.apply_timing.publish_ms += update.apply_timing.publish_ms;
+    total.statistics = update.statistics;
+    const auto& state = total.statistics;
+    if (!state.processor_active && !state.queue_size && !state.proposal_pending) {
+      worker_->ThrowIfFailed();
+      return total;
+    }
+    // Do not join here. The processor can ask for live poses and then
+    // submit a correction for the same task before it becomes idle.
+    worker_->WaitForActivity(std::chrono::milliseconds(1));
+  }
+}
+
 void AsyncLoopSession::Drain(LocalMappingBackend& owner,
                              Relocalizer& relocalizer,
                              const EventHandler& event_handler,

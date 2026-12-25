@@ -88,8 +88,8 @@ bool ApplyOnlineCorrectionAtBoundary(
 }
 
 OnlineOdometryLog::OnlineOdometryLog(const std::filesystem::path& output,
-                                     const Matrix3& rectification)
-    : rectification_(rectification) {
+                                     const Matrix3& rectification, bool delayed_start)
+    : rectification_(rectification), delayed_start_(delayed_start) {
   std::filesystem::create_directories(output);
   csv_.open(output / "online_odometry.csv");
   tum_.open(output / "online_odometry.tum");
@@ -126,8 +126,10 @@ void OnlineOdometryLog::Append(int frame_id, TrajectoryPoseRow row,
   if (sample.frame != frame_id || sample.timestamp_ns != row.timestamp)
     throw std::runtime_error(
         "Online pose sample does not match trajectory row");
-  if (frame_id != previous_frame_ + 1 || row.timestamp <= previous_timestamp_ ||
-      sample.frontend_seq != previous_sequence_ + 1)
+  const bool first_metric = delayed_start_ && previous_frame_ == -1;
+  if (frame_id < 0 || row.timestamp <= previous_timestamp_ ||
+      (!first_metric && frame_id != previous_frame_ + 1) ||
+      sample.frontend_seq != (first_metric ? uint64_t(frame_id) : previous_sequence_) + 1)
     throw std::runtime_error("Online odometry rows must be strictly ordered");
   row.pose = odometry_pose;
   WriteTrajectoryRow(csv_, tum_, row, rectification_);

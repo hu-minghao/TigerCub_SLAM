@@ -4,6 +4,13 @@
 #include "tiger_vslam/euroc.h"
 
 namespace keyframe {
+// A prediction must earn support from the current image. On failure the
+// caller can run the usual PnP on the original, untouched measurements.
+bool TryRefineInertialPrediction(
+    const StereoFactorFactory& factory, StereoFrame& frame,
+    const LocalMapSnapshot& snapshot, const TrackingBudget& budget,
+    double meters_per_unit, PoseDiagnostics& diagnostics);
+
 // Hypothesis generation and measurement validation belong to the caller.
 // The final pose and inliers are selected together after each robust solve.
 bool RefineTrackingPose(

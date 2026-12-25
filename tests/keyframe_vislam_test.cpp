@@ -3,10 +3,14 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <opencv2/imgproc.hpp>
 #include <stdexcept>
 
+#include "../src/optimization/vislam_reobservation.h"
+#include "../src/pipeline/stereo_vi_seed.h"
 #include "tiger_vslam/imu_playback.h"
 #include "tiger_vslam/inertial_residuals.h"
+#include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/vislam_calibration.h"
 #include "tiger_vslam/vislam_observability.h"
 
@@ -14,8 +18,203 @@ namespace {
 using namespace keyframe;
 using namespace keyframe::inertial;
 const ImuNoise noise{.002, .03, .00002, .003};
-void Check(bool ok, const char* message) {
+void Check(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
+}
+// Two visits to a textured wall with disjoint tracks. A single bad
+// exposure can match three good targets but must not count as three votes.
+void RevisitTest() {
+  cv::Mat left(480, 640, CV_8U);
+  cv::RNG(582).fill(left, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(left, left, {5, 5}, 1.);
+  StereoRigCalibration rig;
+  rig.left = rig.right = {
+      CameraProjection::kPinhole, 640, 480, {440, 440, 320, 240}, {}};
+  rig.body_from_right(0, 3) = .11;
+  // Deliberately repeat the very same texture. A single shifted exposure
+  // seen from many hosts must never vote multiple times. A fast pass needs
+  // new support on both sides, even within a single regular probe period.
+  for (int scenario : {0, 1, 2}) {
+    const bool short_visit = scenario != 0;
+    const bool moving = scenario == 1;
+    std::vector<int64_t> times;
+    std::vector<cv::Mat> images(6);
+    std::vector<int> shifts(6);
+    for (int i = 0; i < 6; ++i) {
+      times.push_back(1 + (i / 3) * 14000000000LL +
+                      (i % 3) * (short_visit ? 200000000LL : 2000000000LL));
+      shifts[i] = (i >= 3 ? 7 : 0) + (moving ? (i % 3) * 8 : 0);
+      cv::warpAffine(left, images[i], cv::Matx23d(1, 0, shifts[i], 0, 1, 0),
+                     left.size());
+    }
+    StereoSequence reader(rig, times, [&](int id) {
+      return StereoImages{images[id], images[id]};
+    });
+    const auto& camera = reader.camera();
+    for (int count : {0, 1, 2, 3}) {
+      std::vector<StereoFrame> views(times.size());
+      std::vector<Landmark> points;
+      constexpr double depth = 4.;
+      for (size_t j = 0; j < views.size(); ++j) {
+        auto& view = views[j];
+        view.id = static_cast<int>(j);
+        view.timestamp = times[j];
+        const int dx = shifts[j];
+        const int error = view.id >= 6 - count ? 6 : 0;
+        view.pose.translation.x() = (dx + error) * depth / camera.fx;
+        for (int y = 55; y < 440; y += 45) {
+          for (int x = j < 3 ? 60 : 80; x < 600; x += 45) {
+            auto& o = view.observations.emplace_back();
+            o.pixel = cv::Point2f(x + dx, y);
+            o.point = static_cast<int>(points.size());
+            points.emplace_back().position =
+                depth * Vector3((x - camera.cx - error) / camera.fx,
+                                (y - camera.cy) / camera.fy, 1.);
+          }
+        }
+      }
+      const auto before = views.front().observations.size();
+      ReobservationStats stats;
+      const bool recovered =
+          RecoverRevisits(reader, views, points, 1., {}, stats);
+      const bool expected = count == 3 && (!short_visit || moving);
+      Check(recovered == expected, "Incorrect revisit decision in scenario " +
+                                       std::to_string(scenario) + " with " +
+                                       std::to_string(count) + " shifts");
+      Check(stats.revisit_support <= static_cast<size_t>(count),
+            "Reused the same exposure to confirm a revisit");
+      Check(recovered ? stats.linked > 30
+                      : stats.linked == 0 &&
+                            views.front().observations.size() == before,
+            "Unexpected change in the private observation graph");
+    }
+  }
+}
+
+void RecentProjectionTest() {
+  // The fourth exposure is absent from the graph. Its image contains
+  // the same plane, shifted by a known translation. No 3-D estimate or
+  // pixel from that exposure is available when selecting the hosts.
+  cv::Mat texture(480, 640, CV_8U);
+  cv::RNG(628).fill(texture, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(texture, texture, {5, 5}, 1.);
+  StereoRigCalibration rig;
+  rig.left = rig.right = {
+      CameraProjection::kPinhole, 640, 480, {440, 440, 320, 240}, {}};
+  rig.body_from_right(0, 3) = .11;
+  std::vector<int64_t> times = {1, 250000001, 500000001, 550000001, 600000001};
+  StereoSequence reader(rig, times, [&](int id) {
+    cv::Mat image;
+    cv::warpAffine(texture, image, cv::Matx23d(1, 0, id * 8, 0, 1, 0),
+                   texture.size());
+    if (id == 4) image.setTo(0);
+    return StereoImages{image, image};
+  });
+  const auto& camera = reader.camera();
+  std::vector<Landmark> points;
+  std::vector<int> ids;
+  std::vector<size_t> support;
+  std::vector<StereoFrame> views(3);
+  for (int j = 0; j < 3; ++j) {
+    views[j].id = j;
+    views[j].timestamp = times[j];
+    views[j].pose.translation.x() = j * 8. * 4. / camera.fx;
+  }
+  for (int y = 50; y < 440; y += 50) {
+    for (int x = 50; x < 570; x += 50) {
+      const int k = points.size();
+      ids.push_back(1000 + 3 * k);
+      points.emplace_back().position = 4. * Vector3(
+          (x - camera.cx) / camera.fx, (y - camera.cy) / camera.fy, 1.);
+      support.push_back(k % 4 == 0 ? 2 : 3);
+      for (auto& view : views)
+        view.observations.push_back({k, cv::Point2f(x + 8 * view.id, y)});
+    }
+  }
+  HistoryPatches history(reader, StereoConfig{});
+  history.RememberRecent(views, points, ids, support, 500);
+  CameraPose predicted;
+  predicted.translation.x() = 25. * 4. / camera.fx;
+  const auto matched = history.TrackRecent(3, times[3], predicted);
+  Check(matched.size() > 40, "Failed to recover mature history rays");
+  for (const auto& o : matched) {
+    const int k = (o.point - 1000) / 3;
+    const auto& base = views.front().observations.at(k);
+    Check(o.point == ids.at(k) && support.at(k) == 3 && !o.binding &&
+              cv::norm(o.pixel - base.pixel - cv::Point2f(24, 0)) < .3,
+          "Expected independently measured pixels at original map ids");
+  }
+  Check(history.TrackRecent(2, times[2], predicted).empty() &&
+            history.TrackRecent(4, times[4], predicted).empty(),
+        "Reused a previous exposure or hallucinated pixels on a blank image");
+  history.ClearHosts();
+  Check(history.TrackRecent(3, times[3], predicted).empty(),
+        "Carried history tracks across a segment reset");
+
+  // Retire the same plane after four monocular views. A revisit with a
+  // larger baseline must include triangulation uncertainty in pixel space.
+  rig.monocular = true;
+  times.back() = 3200000001LL;
+  StereoSequence mono(rig, times, [&](int id) {
+    cv::Mat image;
+    cv::warpAffine(texture, image, cv::Matx23d(1, 0, id * 8, 0, 1, 0),
+                   texture.size());
+    return StereoImages{image, {}};
+  });
+  views.push_back(views.back());
+  views.back().id = 3;
+  views.back().timestamp = times[3];
+  views.back().pose.translation.x() = 24. * 4. / camera.fx;
+  for (auto& o : views.back().observations) o.pixel.x += 8.f;
+  HistoryPatches archive(mono, StereoConfig{});
+  archive.Remember(views, points, ids);
+  StereoFrame next;
+  next.id = 4;
+  next.timestamp = times.back();
+  next.pose.translation.x() = 32. * 4. / camera.fx;
+  const auto seen = archive.Revisit(next, {});
+  Check(seen.size() >= 20, "No monocular archive matches on a textured plane");
+  for (const auto& hit : seen) {
+    const Eigen::Matrix2d reduction = .25 * Eigen::Matrix2d::Identity() -
+                                      hit.whitening.transpose() * hit.whitening;
+    Check(hit.whitening.determinant() > 0. && reduction(0, 0) > 0. &&
+              reduction.determinant() > 0.,
+          "Monocular archive ignored uncertainty of triangulated depth");
+  }
+}
+
+void StereoPitchTest() {
+  cv::Mat left(480, 640, CV_8U);
+  cv::RNG(932).fill(left, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(left, left, {5, 5}, 1.2);
+  const auto shifted = [&](double pixels) {
+    const cv::Matx23d affine(1, 0, -9, 0, 1, -pixels);
+    cv::Mat right;
+    cv::warpAffine(left, right, affine, left.size());
+    return StereoImages{left, right};
+  };
+  StereoRigCalibration rig;
+  rig.left = rig.right =
+      {CameraProjection::kPinhole, 640, 480, {440, 440, 320, 240}, {}};
+  rig.body_from_right(0, 3) = .11;
+  const StereoSequence source(rig, {1, 2, 3}, [&](int) { return shifted(1.6); });
+  const auto pitch = EstimateStereoPitch(source.camera(), source.Read(0));
+  Check(pitch.accepted && pitch.radians < 0 && pitch.before_px > 1.2 &&
+            pitch.after_px < .3,
+        "Vertical stereo discrepancy not recovered");
+  const auto corrected = source.WithRightPitch(pitch.radians);
+  const auto check = EstimateStereoPitch(corrected.camera(), corrected.Read(0));
+  Check(!check.accepted && check.check >= 30 && check.before_px < .3 &&
+            corrected.physicalModel()->fingerprint() !=
+                source.physicalModel()->fingerprint() &&
+            corrected.body_from_camera() == source.body_from_camera() &&
+            std::abs(corrected.camera().baseline - .11) < 1e-8,
+        "Corrected rig failed its independent stereo check");
+  Check(!EstimateStereoPitch(source.camera(), shifted(.1)).accepted,
+        "Nominal stereo rig changed");
+  const auto blank = cv::Mat::zeros(left.size(), CV_8U);
+  Check(!EstimateStereoPitch(source.camera(), {blank, blank}).accepted,
+        "Unobservable pitch accepted");
 }
 void RotatingSpecificForce() {
   // Constant body-x force under constant yaw has a closed-form world integral.
@@ -57,6 +256,17 @@ void CachedEdge() {
     Bias b = Bias::Zero();
     const auto first = cache.Get(samples, noise, method, b, &hit);
     Check(!hit, "Cold cache must integrate");
+    const auto axes =
+        Eigen::AngleAxisd(.005, Vector3::UnitX()).toRotationMatrix();
+    const auto rotated = cache.Get(samples, noise, method, b, &hit, axes);
+    const auto expected = PreintegrateWithGyroResponse(samples, noise, b, method, axes);
+    Check(!hit && rotated.rotation.angularDistance(expected.rotation) < 1.e-12 &&
+              rotated.rotation.angularDistance(first.rotation) > 1.e-6,
+          "A gyro calibration change must invalidate a cached integration");
+    cache.Get(samples, noise, method, b, &hit, axes);
+    Check(hit, "A fixed gyro response must still allow edge reuse");
+    cache.Get(samples, noise, method, b, &hit);
+    Check(!hit, "Switching back to factory axes must invalidate the edge");
     b[0] = .0003;
     b[4] = .003;
     const auto delta = cache.Get(samples, noise, method, b, &hit);
@@ -135,6 +345,29 @@ void TangentBiasAndFisher() {
   }
   Check(rejected, "Must reject large IMU gaps");
 }
+void LongRotationEdge() {
+  std::vector<ImuSample> samples;
+  const Bias bias = (Bias() << .01, .02, -.03, .1, -.1, .05).finished();
+  for (int i = 0; i <= 240; ++i)
+    samples.push_back({i * 5000000, {.6, 1., 5.6}, {.2, .3, -9.6}});
+  const auto edge = TangentPreintegrate(samples, noise, bias);
+  const auto expected = Preintegrate(samples, noise, bias);
+  Check(edge.rotation.angularDistance(expected.rotation) < 1.e-8 &&
+            (edge.velocity - expected.velocity).norm() < 1.e-8 &&
+            (edge.position - expected.position).norm() < 1.e-8 &&
+            edge.bias_jacobian.isApprox(expected.bias_jacobian, 1.e-5) &&
+            edge.information.isApprox(expected.information, 1.e-5),
+        "Long rotation lost covariance or bias transport");
+  samples[225].timestamp += 25000000;
+  bool rejected = false;
+  try {
+    TangentPreintegrate(samples, noise, bias);
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  Check(rejected, "A half turn must not hide a subsequent IMU gap");
+}
+
 void TiltObservability() {
   std::vector<State> states(41);
   Check(WeakTiltProjector(states).isApprox(Eigen::Matrix2d::Identity()),
@@ -251,6 +484,18 @@ void GravityWindow(PreintegrationMethod method, size_t recent = 0) {
 void PlaybackTest(const std::filesystem::path& dir) {
   ImuData imu(dir);
   constexpr int64_t start = 1000000000, tick = 5000000;
+  {
+    // Pacing before the metric anchor is based on camera time and must
+    // never fabricate an IMU publication, even with lookahead enabled.
+    ImuPlayback warm(imu, {}, {}, {}, ImuPlayback::ClockPolicy::kImageSynchronized);
+    const auto first = std::chrono::steady_clock::now();
+    warm.WaitForImage(start, start + 20 * tick, true);
+    warm.WaitForImage(start + 6 * tick, start + 24 * tick, true);
+    Check(std::chrono::steady_clock::now() - first >= std::chrono::milliseconds(29) &&
+              !warm.HasReached(start) && !warm.Latest(),
+          "Rate-limited VI replay ran ahead during startup");
+    warm.Stop();
+  }
   State state;
   const Matrix3 r = Eigen::AngleAxisd(.4, Vector3::UnitZ()).toRotationMatrix();
   state.SetPose(r, {1, 0, 0});
@@ -296,6 +541,78 @@ void PlaybackTest(const std::filesystem::path& dir) {
   paused.WaitForImage(start + 3 * tick);
   paused.Stop();
   Check(out.size() == 3, "Paused IMU step crossed the requested boundary");
+
+  // A positive playback multiplier must not turn a stalled image solver
+  // into arbitrarily long open-loop prediction.
+  out.clear();
+  ImuPlayback synchronized(imu, [&](const auto& s) { out.push_back(s); },
+                           [] { return 10.; }, {},
+                           ImuPlayback::ClockPolicy::kImageSynchronized);
+  synchronized.Correct(start, state, 1, start + 30 * tick);
+  synchronized.WaitForImage(start + 10 * tick);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  Check(synchronized.PredictionAgeNs() == 10 * tick,
+        "IMU ran past an uncommitted image");
+  auto corrected = state;
+  corrected.SetPose(r, {3, 0, 0});
+  synchronized.Correct(start + 10 * tick, corrected, 1, start + 30 * tick);
+  synchronized.WaitForImage(start + 20 * tick);
+  synchronized.Stop();
+  Check(out.size() == 20 && out[9].last_update_ns == start &&
+            out[10].last_update_ns == start + 10 * tick &&
+            (out[10].odom_from_body.translation - corrected.Position() -
+             .005 * corrected.Velocity()).norm() < 1e-8,
+        "Image barrier lost packets or missed the visual correction");
+
+  out.clear();
+  // With bounded look-ahead, visual processing overlaps the physical packet
+  // clock. A delayed image cannot release arbitrary future IMU packets.
+  ImuPlayback overlapping(imu, [&](const auto& s) { out.push_back(s); },
+                          [] { return 10.; }, {},
+                          ImuPlayback::ClockPolicy::kImageSynchronized);
+  overlapping.Correct(start, state, 1, start + 40 * tick);
+  overlapping.WaitForImage(start + 10 * tick, start + 20 * tick);
+  for (int i = 0; i < 100 && !overlapping.HasReached(start + 20 * tick); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  Check(overlapping.PredictionAgeNs() == 20 * tick,
+        "bounded image processing did not overlap IMU replay");
+  overlapping.Correct(start + 10 * tick, corrected, 1, start + 40 * tick);
+  overlapping.WaitForImage(start + 30 * tick);
+  overlapping.Stop();
+  Check(out.size() == 30 && out[19].last_update_ns == start &&
+            out[20].last_update_ns == start + 10 * tick &&
+            (out[20].odom_from_body.translation - corrected.Position() -
+             .055 * corrected.Velocity()).norm() < 1e-8,
+        "bounded replay skipped, duplicated or rewrote a packet");
+  out.clear();
+  ImuPlayback rebuilt(imu, [&](const auto& s) { out.push_back(s); },
+                      [] { return -1.; });
+  rebuilt.Correct(start, state, 1, start + 20 * tick);
+  rebuilt.WaitForImage(start + 10 * tick);
+  // The camera solution arrives behind the packet clock after a visual reset.
+  State shifted_state = state;
+  const Matrix3 turn = Eigen::AngleAxisd(-.3, Vector3::UnitZ()).toRotationMatrix();
+  shifted_state.SetPose(turn * r, {1.15, -.03, .02});
+  shifted_state.Velocity() = turn * state.Velocity();
+  rebuilt.Correct(start + 7 * tick, shifted_state, 2, start + 20 * tick);
+  Check(rebuilt.PredictionAgeNs() == 3 * tick, "Rebuild rewound the IMU clock");
+  rebuilt.WaitForImage(start + 15 * tick);
+  rebuilt.Stop();
+  Check(out.size() == 15 && out[9].segment == 1 && out[10].segment == 2 &&
+            out[10].last_update_ns == start + 7 * tick,
+        "Window rebuild lost packets or reused the previous anchor");
+  const auto& next = out[10];
+  Check((next.odom_from_body.translation - out[9].odom_from_body.translation -
+         .005 * state.Velocity()).norm() < 1e-8 &&
+            next.odom_from_body.rotation.isApprox(r, 1e-8) &&
+            next.velocity.isApprox(state.Velocity(), 1e-8) &&
+            next.GravityFromBody().rotation.isApprox(turn * r, 1e-8) &&
+            (next.GravityFromBody().translation - shifted_state.Position() -
+             .020 * shifted_state.Velocity()).norm() < 1e-8,
+        "Rebuild must preserve motion in odometry and the new gravity pose");
+  for (size_t i = 0; i < out.size(); ++i)
+    Check(out[i].timestamp_ns == start + int64_t(i + 1) * tick,
+          "Non-contiguous packet stream across a visual rebuild");
 
   out.clear();
   ImuPlayback shifted(imu, [&](const auto& s) { out.push_back(s); },
@@ -375,6 +692,56 @@ void IndependentClock(const std::filesystem::path& dir) {
         "Long delay lost history, duplicated publication or failed to recover");
 }
 
+void ShortVerticalBias(const std::filesystem::path& dir) {
+  std::filesystem::create_directories(dir / "imu0");
+  std::ofstream(dir / "imu0/sensor.yaml")
+      << "T_BS: [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]\n"
+      << "gyroscope_noise_density: .005\naccelerometer_noise_density: .01\n"
+      << "gyroscope_random_walk: .000004\naccelerometer_random_walk: .0002\n";
+  // One horizontal acceleration cycle with no body rotation. The fixed
+  // gravity magnitude constrains only vertical accelerometer bias.
+  Bias bias = Bias::Zero();
+  bias[5] = .09;
+  constexpr double scale = .08;
+  std::ofstream csv(dir / "imu0/data.csv");
+  csv << std::setprecision(16);
+  for (int k = 0; k <= 180; ++k)
+    csv << 1000000000LL + k * 5000000LL << ",0,0,0,"
+        << .7 * std::sin(2 * CV_PI * k / 180.) << ",0," << -9.81 + bias[5] << '\n';
+  csv.close();
+  const ImuData imu(dir);
+  std::vector<StereoFrame> poses(19);
+  State state;
+  for (size_t i = 0; i < poses.size(); ++i) {
+    const int64_t stamp = 1000000000LL + i * 50000000LL;
+    poses[i].timestamp = stamp;
+    if (i)
+      state = Propagate(state, TangentPreintegrate(
+          imu.Between(stamp - 50000000, stamp), imu.noise(), bias),
+          VislamWindow::Gravity());
+    poses[i].pose.translation = -state.Position() / scale;
+  }
+  StereoConfig config;
+  config.monocular = true;
+  config.online_vislam = PreintegrationMethod::kTangent;
+  config.estimate_imu_extrinsics = false;
+  config.estimate_time_offset = false;
+  config.mono_scale_excitation_floor = .01;
+  config.mono_scale_residual_factor = 2.;
+  ScaleDiagnostics fit;
+  const auto solution = Calibrate(poses, imu, config, CameraPose{},
+                                  CalibrationMode::kMonocularShort, &fit);
+  Check(solution && solution->scale_observable && fit.accel_rank == 1 &&
+            std::abs(solution->scale / scale - 1) < .02 &&
+            (solution->bias - bias).norm() < .01 && fit.residual_m < .001,
+        "Short fit must separate vertical bias from horizontal motion");
+  for (auto& pose : poses) pose.pose.translation.setZero();
+  const auto degenerate = Calibrate(poses, imu, config, CameraPose{},
+                                    CalibrationMode::kMonocularShort);
+  Check(degenerate && !degenerate->scale_observable,
+        "Vertical bias alone must not make scale observable");
+}
+
 void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
   std::filesystem::create_directories(dir / "imu0");
   std::ofstream(dir / "imu0/sensor.yaml")
@@ -438,6 +805,40 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
   const Matrix3 tilt =
       Eigen::AngleAxisd(.02, Vector3::UnitX()).toRotationMatrix();
   for (auto& f : extended) f.pose.rotation *= tilt.transpose();
+  if (dynamic) {
+    // The same motion encoded on a different gyro triad. Leave the bias
+    // in instrument coordinates and the accelerometer readings unchanged.
+    const Matrix3 rotation = Eigen::AngleAxisd(
+        .012, Vector3(1., -2., .5).normalized()).toRotationMatrix();
+    const auto tilted = dir / "rotated";
+    std::filesystem::create_directories(tilted / "imu0");
+    std::filesystem::copy_file(
+        dir / "imu0/sensor.yaml", tilted / "imu0/sensor.yaml",
+        std::filesystem::copy_options::overwrite_existing);
+    std::ofstream raw(tilted / "imu0/data.csv");
+    raw << std::setprecision(17);
+    for (const auto& p : imu.packets()) {
+      const Vector3 w = rotation.transpose() * (p.gyro - bg) + bg;
+      raw << p.timestamp << ',' << w.x() << ',' << w.y() << ',' << w.z()
+          << ',' << p.acceleration.x() << ',' << p.acceleration.y() << ','
+          << p.acceleration.z() << '\n';
+    }
+    raw.close();
+    const ImuData rotated(tilted);
+    for (auto method : {PreintegrationMethod::kTangent,
+                        PreintegrationMethod::kMidpoint}) {
+      auto settings = config;
+      settings.online_vislam = method;
+      auto nominal = initial;
+      auto corrected = initial;
+      const auto g0 = RefineGravity(extended, imu, settings, nominal);
+      const auto g1 = RefineGravity(extended, rotated, settings, corrected,
+                                    rotation);
+      Check(g0 && g1 && (*g0 - *g1).norm() < 1.e-9 &&
+                (nominal.bias - corrected.bias).norm() < 1.e-9,
+            "Refined tilt and accelerometer bias must use the locked gyro axes");
+    }
+  }
   const auto gravity = RefineGravity(extended, imu, config, initial);
   if (dynamic) {
     Check(gravity &&
@@ -446,6 +847,40 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
               initial.offset_ns == 4000000 &&
               initial.body_from_camera.rotation == bc.rotation,
           "Refinement failed to recover tilt and bias with a frozen rig");
+    auto monocular_config = config;
+    monocular_config.monocular = true;
+    for (double ratio : {.92, 1., 1.08}) {
+      auto drift = extended;
+      for (auto& f : drift) f.pose.translation /= ratio;
+      auto corrected = initial;
+      corrected.bias.tail<3>() += Vector3(.10, -.07, .05);
+      const auto corrected_g =
+          RefineGravity(drift, imu, monocular_config, corrected);
+      Check(corrected_g && std::abs(corrected.scale / initial.scale - ratio) < .01 &&
+                (corrected.bias - bias).norm() < .01 &&
+                corrected.body_from_camera.translation == bc.translation &&
+                (*corrected_g - tilt * VislamWindow::Gravity()).norm() < .01,
+            "Separate scale and bias corrections must preserve the lever arm");
+      // A constant initial velocity changes the displacements, but adds
+      // no metric excitation. All three fits must project it out.
+      auto shifted = drift;
+      for (auto& f : shifted) {
+        const double t = (f.timestamp - shifted.front().timestamp) * 1e-9;
+        f.pose.translation -= f.pose.rotation * (t * Vector3(.7, -.4, .2));
+      }
+      auto moving = initial;
+      moving.bias.tail<3>() += Vector3(.10, -.07, .05);
+      const auto moving_g = RefineGravity(shifted, imu, monocular_config, moving);
+      Check(moving_g && std::abs(moving.scale - corrected.scale) < 1e-8 &&
+                (moving.bias - corrected.bias).norm() < 1e-8 &&
+                (*moving_g - *corrected_g).norm() < 1e-8,
+            "Constant initial velocity contaminated the scale correction");
+      drift.back().pose.translation.x() += .18;
+      auto rejected = initial;
+      Check(!RefineGravity(drift, imu, monocular_config, rejected) &&
+                rejected.bias == initial.bias && rejected.scale == initial.scale,
+            "Failed validation must leave both scale and bias unchanged");
+    }
     auto occasional = extended;
     for (int i : {48, 71, 93, 114})
       occasional[i].pose.translation.x() += .07;
@@ -507,6 +942,57 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
             fixed->body_from_camera.rotation == bc.rotation &&
             fixed->body_from_camera.translation == bc.translation,
         "Fixed calibration changed");
+  auto monocular = config;
+  monocular.monocular = true;
+  for (double scale : {.24, 3.7}) {
+    auto visual = poses;
+    for (auto& f : visual) f.pose.translation /= scale;
+    ScaleDiagnostics fit;
+    const auto aligned = Calibrate(visual, imu, monocular, bc,
+                                   CalibrationMode::kMonocular, &fit);
+    Check(fit.required_m >= .04 && fit.residual_m >= 0. &&
+              (fit.excitation_m > fit.required_m) == dynamic &&
+              (!dynamic || (aligned && fit.candidate == aligned->scale)),
+          "Scale excitation diagnostics disagree with the fitted motion");
+    Check(aligned && aligned->scale_observable == dynamic,
+          "Monocular VI must wait for scale excitation");
+    auto short_config = monocular;
+    short_config.mono_scale_excitation_floor = .01;
+    short_config.mono_scale_residual_factor = 2.;
+    std::vector<StereoFrame> short_span(visual.begin(), visual.begin() + 19);
+    const auto short_fit = Calibrate(short_span, imu, short_config, bc,
+                                     CalibrationMode::kMonocularShort, &fit);
+    Check(short_fit && short_fit->scale_observable == dynamic &&
+              short_fit->offset_ns == 4000000 &&
+              short_fit->body_from_camera.rotation == bc.rotation &&
+              short_fit->body_from_camera.translation == bc.translation,
+          "Short alignment must keep the supplied clock and rig and reject rest");
+    if (dynamic)
+      Check(std::abs(short_fit->scale / scale - 1.) < .06 &&
+                std::abs(short_fit->gravity_local.norm() - 9.81) < .01,
+            "Incorrect short-window metric scale or gravity");
+    if (dynamic) {
+      Check(std::abs(aligned->scale / scale - 1.) < .03 &&
+                (aligned->gravity_local - VislamWindow::Gravity()).norm() < .1 &&
+                (aligned->bias.head<3>() - bg).norm() < .001 &&
+                aligned->body_from_camera.translation == bc.translation,
+            "Metric recovery must preserve the IMU lever arm");
+    } else {
+      for (size_t i = 0; i < visual.size(); ++i)
+        visual[i].pose.translation.x() += .02 * i;
+      const auto uniform = Calibrate(visual, imu, monocular, bc,
+                                     CalibrationMode::kMonocular, &fit);
+      Check(fit.excitation_m < fit.required_m,
+            "Constant velocity was counted as independent displacement");
+      Check(uniform && !uniform->scale_observable,
+            "Constant velocity cannot identify monocular scale");
+      visual.resize(19);
+      const auto short_uniform = Calibrate(visual, imu, short_config, bc,
+                                            CalibrationMode::kMonocularShort, &fit);
+      Check(short_uniform && !short_uniform->scale_observable,
+            "A short constant-velocity interval cannot identify scale");
+    }
+  }
   if (dynamic) {
     Check(fixed->acceleration_observable &&
               (fixed->bias.tail<3>() - bias.tail<3>()).norm() < .05,
@@ -618,6 +1104,51 @@ void DelayedCorrection() {
   const auto packet = [](int k) {
     return ImuSample{k * 5000000LL, Vector3::Zero(), -VislamWindow::Gravity()};
   };
+  {
+    ImuOdometry offline;
+    OdometryFrame output;
+    State before;
+    before.Velocity().x() = 1;
+    Check(offline.Correct(packet(0), before, 1) && offline.Push(packet(1)),
+          "Offline rebuild setup");
+    auto boundary = packet(1);
+    boundary.timestamp += 2500000;
+    boundary.interpolated = true;
+    State after = before;
+    after.SetPose(Matrix3::Identity(), {.21, 0, 0});
+    Check(offline.Correct(boundary, after, 2, &output),
+          "Rebuild at interpolated camera time");
+    const auto raw = offline.Push(packet(2));
+    Check(raw && std::abs(output.Project(*raw).odom_from_body.translation.x() -
+                          .01) < 1e-10 &&
+              std::abs(raw->odom_from_body.translation.x() - .2125) < 1e-10,
+          "Offline rebase lost sub-packet motion or the corrected gravity pose");
+  }
+  {
+    // Updating the gyro axes after three packets must replay pending raw
+    // measurements, subtracting the bias in its original frame exactly once.
+    const Matrix3 axes =
+        Eigen::AngleAxisd(.007, Vector3::UnitZ()).toRotationMatrix();
+    const Vector3 rate(1., -.45, .35);
+    State nav;
+    nav.BiasValues().head<3>() = Vector3(.04, -.06, .03);
+    auto turning = [&](int i) {
+      auto p = packet(i);
+      p.gyro = rate + nav.BiasValues().head<3>();
+      return p;
+    };
+    ImuOdometry online;
+    Check(online.Correct(turning(0), nav, 1), "Rotation replay setup");
+    for (int i = 1; i <= 3; ++i)
+      Check(bool(online.Push(turning(i))), "Lost packet before gyro update");
+    Check(online.Correct(turning(1), nav, 1, nullptr, axes),
+          "Rejected calibrated replay");
+    const auto out = online.Push(turning(4));
+    const Matrix3 expected =
+        Eigen::AngleAxisd(.015 * rate.norm(), axes * rate.normalized()).toRotationMatrix();
+    Check(out && (out->odom_from_body.rotation - expected).norm() < 1.e-10,
+          "A delayed anchor used stale gyro axes or rotated the bias twice");
+  }
   Check(odom.Correct(packet(0), state, 1), "Initial odometry anchor");
   for (int k = 1; k <= 10; ++k)
     Check(bool(odom.Push(packet(k))), "Each sensor packet should publish once");
@@ -709,6 +1240,10 @@ void TestVislamWindow();
 int main(int argc, char** argv) {
   try {
     Check(argc == 2, "Expected test directory");
+    StereoPitchTest();
+    RevisitTest();
+    RecentProjectionTest();
+    ShortVerticalBias(std::filesystem::path(argv[1]) / "short_bias");
     CalibrationTest(argv[1], false);
     PlaybackTest(argv[1]);
     IndependentClock(argv[1]);
@@ -723,6 +1258,7 @@ int main(int argc, char** argv) {
     EmptyDeadline();
     CachedEdge();
     TangentBiasAndFisher();
+    LongRotationEdge();
     TiltObservability();
     SquareRootPrior();
     GravityWindow(PreintegrationMethod::kTangent);

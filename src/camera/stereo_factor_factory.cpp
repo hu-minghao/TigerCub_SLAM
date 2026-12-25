@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "tiger_vslam/bundle_solver_internal.h"
+#include "tiger_vslam/rectified_projection_internal.h"
 #include "tiger_vslam/reprojection_jacobian_internal.h"
 namespace keyframe {
 namespace {
@@ -34,24 +35,11 @@ class RectifiedProjection final : public ceres::SizedCostFunction<Residuals, 6, 
     local += Eigen::Map<const Vector3>(p[0] + 3);
     const auto& camera = projection_.camera;
     const auto& measurement = projection_.feature;
-    const double px = camera.fx;
-    const double py = camera.fy;
-    const double z = local.z() > .01 ? local.z() : .01;
-    const double u = px * local.x() / z + camera.cx;
-    residuals[0] = (u - measurement.pixel.x) * measurement.weight;
-    residuals[1] = (py * local.y() / z + camera.cy - measurement.pixel.y) *
-                   measurement.weight;
-    if constexpr (Residuals == 3)
-      residuals[2] = (u - px * camera.baseline / z - measurement.right) *
-                     measurement.weight;
-    if (!jacobians || (!jacobians[0] && !jacobians[1])) return true;
-    const double dz = local.z() > .01 ? 1. / (z * z) : 0.;
     Eigen::Matrix<double, Residuals, 3> derivative;
-    derivative.row(0) << px / z, 0., -px * local.x() * dz;
-    derivative.row(1) << 0., py / z, -py * local.y() * dz;
-    if constexpr (Residuals == 3)
-      derivative.row(2) << px / z, 0., px * (camera.baseline - local.x()) * dz;
-    derivative *= measurement.weight;
+    const bool need_jacobian = jacobians && (jacobians[0] || jacobians[1]);
+    RectifiedPixel(camera, local, measurement.pixel, measurement.weight,
+                   measurement.right, residuals, need_jacobian ? &derivative : nullptr);
+    if (!need_jacobian) return true;
     WriteReprojectionJacobians(derivative, p[0],
                                Eigen::Map<const Vector3>(p[1]), jacobians);
     return true;
@@ -247,7 +235,7 @@ bool StereoFactorFactory::Inlier(const CameraPose& pose, const Observation& o,
 }
 bool StereoFactorFactory::InlierForValidatedMeasurement(
     const CameraPose& pose, const Observation& o, const Landmark& point,
-    double threshold) const {
+    double threshold, double squared_scale) const {
   if (geometry_) {
     const Vector3 local = pose.Transform(point.position);
     Eigen::Vector2d left, right;
@@ -281,7 +269,7 @@ bool StereoFactorFactory::InlierForValidatedMeasurement(
         dof = 3;
       }
     }
-    return std::isfinite(squared) && squared < noise_->ChiSquareThreshold(dof);
+    return std::isfinite(squared) && squared < squared_scale * noise_->ChiSquareThreshold(dof);
   }
   return BundleInlier(camera_, pose, o, point, threshold);
 }

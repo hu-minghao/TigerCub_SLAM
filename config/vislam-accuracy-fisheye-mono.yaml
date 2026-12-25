@@ -1,0 +1,30 @@
+# Native KB4 cam0 + imu0. Select --monocular. The causal history feeds the
+# body odometry at image and IMU times. Terminal smoothing is independent
+# and can be requested with --imu --imu-solver multiview.
+use_imu: true
+mono_fast_init: true
+preintegration: tangent
+vislam_window_hz: 10
+recent_full_states: 6
+historical_ba: false
+multiview_odometry: true
+# Tune the sparse history and final relinearization separately from the 10 Hz short window.
+multiview_gyro_rotation_sigma_rad: 0.002
+multiview_history_noise: {accel: 3.0}
+# Longer history when the initial accelerometer bias is implausible.
+# Keep the two bias walks tighter while separating tilt from bias.
+multiview_weak_history_noise: {gyro: 0.8, gyro_walk: 0.6, accel_walk: 0.25}
+multiview_refinement_noise: {gyro: 1.5, accel: 2.0, gyro_walk: 0.6, accel_walk: 0.45}
+multiview_gyro_response_sigma: 0.001
+
+# Sensor density multipliers, applied before covariance propagation.
+gyro_noise_scale: 1.0
+accel_noise_scale: 1.0
+gyro_walk_scale: 1.0
+accel_walk_scale: 1.0
+
+online_calibration: false
+estimate_time_offset: false
+estimate_extrinsic_rotation: false
+estimate_extrinsic_translation: false
+time_offset: 0.0

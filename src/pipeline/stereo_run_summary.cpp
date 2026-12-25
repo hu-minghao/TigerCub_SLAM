@@ -19,6 +19,11 @@ void WritePixelNoise(std::ostream& out, const PixelNoiseConfig& config,
       << covariance(0, 0) << ',' << covariance(0, 1) << "],["
       << covariance(1, 0) << ',' << covariance(1, 1) << "]]}";
 }
+void WriteImuScale(std::ostream& out, const ImuNoiseScale& n) {
+  out << "{\"gyro\":" << n.gyro << ",\"accel\":" << n.accel
+      << ",\"gyro_walk\":" << n.gyro_walk
+      << ",\"accel_walk\":" << n.accel_walk << '}';
+}
 }  // namespace
 void WriteStereoRunSummary(const std::filesystem::path& output,
                            const StereoRunSummaryContext& c) {
@@ -39,12 +44,14 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
   if (!summary) throw std::runtime_error("Cannot write run manifest");
   summary.imbue(std::locale::classic());
   summary << std::setprecision(17);
-  const int global_accepted =
-      c.async_session ? c.async_session->applied_corrections() : 0;
+  const auto vi = c.metric_loops ? *c.metric_loops : MetricLoopStats{};
+  const bool loops = c.async_session || c.metric_loops;
+  const auto global_accepted =
+      c.async_session ? c.async_session->applied_corrections() : vi.published;
   const AsyncLoopStatistics async_stats =
       c.async_session ? c.async_session->Statistics() : AsyncLoopStatistics{};
   summary << "{\"mode\":\"" << (config.monocular ? "monocular" : "stereo")
-          << "\",\"metric_scale\":" << (config.monocular ? "false" : "true")
+          << "\",\"metric_scale\":" << (config.monocular && !c.gravity_aligned ? "false" : "true")
           << ",\"image_processing\":\"" << (raw ? "raw" : "rectified")
           << "\",\"pose_frame\":\"physical_cam0\",\"state_pose_frame\":\""
           << (raw ? "physical_cam0" : "rectified_cam0")
@@ -161,6 +168,13 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"keyframe_gap\":" << config.keyframe_gap
       << ",\"ba_window\":" << config.ba_window
       << ",\"ba_iterations\":" << EffectiveLocalBaIterations(config)
+      << ",\"rolling_shutter\":" << (config.rolling_shutter.value_or(false) ? "true" : "false")
+      << ",\"track_ray_check\":" << (config.track_ray_check.value_or(false) ? "true" : "false")
+      << ",\"track_ray_use_imu\":" << (config.track_ray_use_imu ? "true" : "false")
+      << ",\"image_rate_hz\":" << config.image_rate_hz
+      << ",\"track_outliers\":" << (config.track_outliers ? "true" : "false")
+      << ",\"track_ray_window_s\":" << config.track_ray_window_s
+      << ",\"track_ray_threshold_deg\":" << config.track_ray_threshold_deg
       << ",\"temporal_orb_check\":" << (config.temporal_orb_check ? "true" : "false")
       << ",\"temporal_orb_max_hamming\":" << config.temporal_orb_max_hamming
       << ",\"global_iterations\":" << config.global_iterations
@@ -172,7 +186,13 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << (config.local_map_tracking ? "true" : "false")
       << ",\"local_map_observations\":" << c.local_map_observations
       << ",\"loop_closures\":" << global_accepted
-      << ",\"async_loop_closure\":" << (c.async_session ? "true" : "false")
+      << ",\"async_loop_closure\":" << (loops ? "true" : "false")
+      << ",\"loop_model\":\"" << LoopModelName(ResolveLoopModel(config)) << '"'
+      << ",\"compare_loop_models\":" << (config.compare_loop_models ? "true" : "false")
+      << ",\"async_history\":" << (config.async_history ? "true" : "false")
+      << ",\"metric_loop_verified\":" << vi.verified
+      << ",\"metric_loop_accepted\":" << vi.accepted
+      << ",\"metric_loop_dropped\":" << vi.dropped
       << ",\"realtime_priority\":"
       << (config.realtime_priority.value_or(false) ? "true" : "false")
       << ",\"async_loop_keyframe_stride\":"
@@ -182,20 +202,23 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"async_pgo_time_ms\":" << config.async_pgo_time_ms
       << ",\"profile_frontend\":"
       << (config.profile_frontend ? "true" : "false")
+      << ",\"vi_relative_covariance\":"
+      << (config.vi_relative_covariance ? "true" : "false")
       << ",\"record_optimization_stages\":"
       << (config.record_optimization_stages ? "true" : "false")
       << ",\"record_online_odometry\":"
       << (config.record_online_odometry ? "true" : "false")
-      << ",\"async_queued_tasks\":" << async_stats.enqueued
-      << ",\"async_processed_tasks\":" << async_stats.processed
+      << ",\"async_queued_tasks\":" << (vi.submitted + async_stats.enqueued)
+      << ",\"async_processed_tasks\":" << (vi.processed + async_stats.processed)
       << ",\"async_applied_corrections\":"
-      << (c.async_session ? global_accepted : 0)
-      << ",\"async_epoch\":" << (c.async_session ? c.async_session->epoch() : 0)
+      << global_accepted
+      << ",\"async_epoch\":" << (c.async_session ? c.async_session->epoch() : vi.epoch)
       << ",\"global_loop_closures_accepted\":" << global_accepted
       << ",\"loop_vocabulary_version\":\""
-      << (c.async_session ? LoopVocabulary::Version() : "disabled")
+      << (loops ? LoopVocabulary::Version() : "disabled")
       << "\",\"loop_vocabulary_sha256\":\""
-      << (c.async_session ? c.async_session->vocabulary_sha256() : "") << '"'
+      << (c.async_session ? c.async_session->vocabulary_sha256()
+                          : c.metric_loops ? LoopVocabularySha256(config.loop_vocabulary) : "") << '"'
       << ",\"temporal_cycle\":{\"enabled\":"
       << (config.stereo_temporal_cycle ? "true" : "false")
       << ",\"right_tracks_attempted\":" << c.cycle_stats.right_tracks_attempted
@@ -232,6 +255,7 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"cross_keyframe_association\":"
       << (config.cross_keyframe_association ? "true" : "false")
       << ",\"recent_full_states\":" << config.recent_full_states
+      << ",\"mono_fast_init\":" << (config.mono_fast_init ? "true" : "false")
       << ",\"vislam_window_hz\":" << config.vislam_window_hz
       << ",\"online_calibration\":" << (config.online_calibration ? "true" : "false")
       << ",\"estimate_time_offset\":" << (config.estimate_time_offset ? "true" : "false")
@@ -242,6 +266,17 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"accel_noise_scale\":" << config.imu_noise_scale
       << ",\"gyro_walk_scale\":" << config.gyro_walk_scale
       << ",\"accel_walk_scale\":" << config.accel_walk_scale
+      << ",\"multiview_history_noise\":";
+  WriteImuScale(summary, config.multiview_history_noise);
+  if (config.multiview_weak_history_noise) {
+    summary << ",\"multiview_weak_history_noise\":";
+    WriteImuScale(summary, *config.multiview_weak_history_noise);
+  }
+  summary << ",\"multiview_refinement_noise\":";
+  WriteImuScale(summary, config.multiview_refinement_noise);
+  summary << ",\"multiview_gyro_rotation_sigma_rad\":" << config.multiview_gyro_rotation_sigma_rad
+      << ",\"multiview_gyro_response_sigma\":" << config.multiview_gyro_response_sigma
+      << ",\"multiview_right_yaw_sigma_rad\":" << config.multiview_right_yaw_sigma_rad
       << ",\"time_offset_prior_sigma\":" << config.time_offset_prior_sigma
       << ",\"camera_imu_offset_s\":" << config.camera_imu_offset_s
       << ",\"historical_ba\":" << (config.historical_ba ? "true" : "false")
@@ -260,6 +295,11 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << (config.inertial_stationary ? "true" : "false")
       << ",\"inertial_rounds\":" << config.inertial_rounds
       << ",\"inertial_solver\":\"" << config.inertial_solver << '\"'
+      << ",\"multiview_odometry\":" << (config.multiview_odometry ? "true" : "false")
+      << ",\"synchronized_replay_mapping\":"
+      << (c.synchronized_replay_mapping ? "true" : "false")
+      << ",\"stereo_pitch_calibration\":"
+      << (config.stereo_pitch_calibration ? "true" : "false")
       << ",\"visual_sigma_px\":" << config.visual_sigma
       << ",\"photometric_stereo\":"
       << (config.photometric_stereo ? "true" : "false")

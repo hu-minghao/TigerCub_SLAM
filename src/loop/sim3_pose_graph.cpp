@@ -8,6 +8,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include "tiger_vslam/bundle_solver_internal.h"
 
 namespace keyframe {
@@ -88,10 +89,10 @@ Sim3PoseGraphResult OptimizeSim3PoseGraph(
   }
   ceres::Problem problem;
   for (size_t i = 0; i < n; ++i) {
-    ceres::LocalParameterization* quat =
-        new ceres::QuaternionParameterization();
     problem.AddParameterBlock(centers[i].data(), 3);
-    problem.AddParameterBlock(quaternions[i].data(), 4, quat);
+    problem.AddParameterBlock(quaternions[i].data(), 4);
+    ceres_compat::SetManifold(problem, quaternions[i].data(),
+                              ceres_compat::Quaternion());
     problem.AddParameterBlock(log_scales[i].data(), 1);
   }
   problem.SetParameterBlockConstant(centers[0].data());

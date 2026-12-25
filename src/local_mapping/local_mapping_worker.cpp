@@ -27,6 +27,7 @@ namespace keyframe {
 namespace {
 std::shared_ptr<const DisplayMapSample> CaptureDisplayMap(
     const LocalMapReadView& map, const LocalMappingBackend& owner) {
+  const auto started = std::chrono::steady_clock::now();
   constexpr size_t kTrajectorySamples = 2048;
   constexpr size_t kRecentPoses = 120;
   constexpr size_t kAssociationFrames = 8;
@@ -61,6 +62,8 @@ std::shared_ptr<const DisplayMapSample> CaptureDisplayMap(
     sample->frames.push_back(std::move(display));
   }
   sample->landmarks = owner.SampleLandmarksForDisplay(768, 64);
+  sample->capture_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - started).count();
   return sample;
 }
 }  // namespace
@@ -96,7 +99,7 @@ struct LocalMappingWorker::LandmarkCreation {
 
 void LocalMappingWorker::LaunchLandmarkCreation(
     const CrossKeyframeTracker& tracker, const cv::Mat& image,
-    const OnlineVislam* vi) {
+    const cv::Mat& mask, const OnlineVislam* vi) {
   if (!landmark_creation_) {
     landmark_creation_ = std::make_unique<LandmarkCreation>();
     auto& log = landmark_creation_->log;
@@ -136,7 +139,8 @@ void LocalMappingWorker::LaunchLandmarkCreation(
                                            : (behind ? 1 : 3);
   creation.pending = std::async(
       std::launch::async,
-      [work = std::move(work), gray = image.clone(), frame, factory = factory_,
+      [work = std::move(work), gray = image.clone(),
+       current_mask = mask.clone(), frame, factory = factory_,
        deferred = backend_->DeferredStereoPixels(),
        orb_threshold, reservation = std::move(lease)]() mutable {
         // A future can retain its callable past completion.
@@ -144,7 +148,8 @@ void LocalMappingWorker::LaunchLandmarkCreation(
         const auto started = std::chrono::steady_clock::now();
         auto& current = work.frames.back();
         auto lk = work.tracker.Propose(gray, current, work.frames, work.points,
-                                       *factory, deferred, work.candidates);
+                                       *factory, deferred, work.candidates,
+                                       current_mask);
         for (const auto& match : lk) {
           work.frames[match.host].observations.push_back(
               {-1, match.host_pixel});
@@ -156,7 +161,7 @@ void LocalMappingWorker::LaunchLandmarkCreation(
         if (lk.size() < orb_threshold)
           orb = work.tracker.ProposeOrb(
               gray, current, work.frames, work.points, *factory,
-              kCrossKeyframeBirthLimit - lk.size(), deferred);
+              kCrossKeyframeBirthLimit - lk.size(), deferred, current_mask);
         for (auto* batch : {&lk, &orb})
           for (auto& match : *batch) {
             match.host = work.frame_ids.at(match.host);
@@ -179,7 +184,9 @@ void LocalMappingWorker::LaunchLandmarkCreation(
 void LocalMappingWorker::ApplyLandmarkCreation(bool drain) {
   if (!landmark_creation_) return;
   auto& creation = *landmark_creation_;
-  creation.Collect(drain);
+  // Creation runs on an immutable snapshot. The next offline transaction
+  // observes these validated matches even when the host is under load.
+  creation.Collect(drain || SynchronizeReplayMapping(config_, hooks_));
   if (creation.ready.empty()) return;
   if (!drain) {
     const auto load = local_ba_->Load();
@@ -271,7 +278,10 @@ LocalMappingWorker::~LocalMappingWorker() {
 }
 
 void LocalMappingWorker::Construct() {
-  const bool has_loop = reader_ && IsLiveStereoMapping(config_);
+  // Only visual mapping fuses landmarks into the live map here. VISLAM
+  // owns its metric graph separately, after gravity initialization.
+  const bool has_loop = reader_ && !config_.online_vislam &&
+                        ResolveLoopModel(config_) != LoopModel::kOff;
   const bool loop_fusion = has_loop && !config_.monocular;
   if (config_.reclaim_retired_payloads)
     retired_observation_archive_ =
@@ -616,6 +626,7 @@ void LocalMappingWorker::Loop() {
         result.frame_count = map.frames.size();
         result.point_count = map.points.size();
         if (m->frames) result.frames = map.frames;
+        if (m->poses) result.poses = CaptureTrajectoryPoseRows(map.frames);
         if (m->points) result.points = map.points;
         if (m->landmark_display)
           result.landmark_display = backend_->SampleLandmarksForDisplay();
@@ -694,6 +705,10 @@ AsyncLoopPumpResult LocalMappingWorker::ApplyBoundary(
         PreviousPublishedFrameIndex(frame), global_epoch_,
         [&]() -> std::optional<uint64_t> {
           pump = telemetry.Measure(FrontendStage::kMapUpdate, [&] {
+            if (SynchronizeReplayMapping(config_, hooks_))
+              return async_session_->PumpUntilIdle(
+                  *backend_, *relocalizer_, hooks_.loop,
+                  hooks_.cancel_checkpoint, frame);
             return async_session_->Pump(*backend_, *relocalizer_, hooks_.loop,
                                         hooks_.cancel_checkpoint, frame);
           });
@@ -734,7 +749,8 @@ void UpdateLandmarks(const EurocPipelineUpdates& c, const StereoImages& images,
     const auto token = c.backend.CurrentToken();
     const auto map = c.backend.Read();
     const auto links = c.cross_keyframe->ProposeLinks(
-        images.left, map.frames.back(), map.frames, map.points, *c.factory);
+        images.left, map.frames.back(), map.frames, map.points, *c.factory,
+        images.left_mask);
     link_stats = c.cross_keyframe->link_statistics();
     if (!links.empty())
       linked = c.backend.CommitCrossKeyframeLinks(token, links);
@@ -744,7 +760,8 @@ void UpdateLandmarks(const EurocPipelineUpdates& c, const StereoImages& images,
     const auto map = c.backend.Read();
     const auto matches =
         c.cross_keyframe->Propose(images.left, map.frames.back(), map.frames,
-                                  map.points, *c.factory, deferred, candidates);
+                                  map.points, *c.factory, deferred, candidates,
+                                  images.left_mask);
     cross_stats = c.cross_keyframe->statistics();
     if (!matches.empty())
       created = c.backend.CommitCrossKeyframeLandmarks(token, matches);
@@ -753,7 +770,7 @@ void UpdateLandmarks(const EurocPipelineUpdates& c, const StereoImages& images,
       const auto updated = c.backend.Read();
       const auto orb_matches = c.cross_keyframe->ProposeOrb(
           images.left, updated.frames.back(), updated.frames, updated.points,
-          *c.factory, remaining, deferred);
+          *c.factory, remaining, deferred, images.left_mask);
       orb_stats = c.cross_keyframe->orb_statistics();
       if (!orb_matches.empty())
         orb_created = c.backend.CommitCrossKeyframeLandmarks(
@@ -768,7 +785,8 @@ void UpdateLandmarks(const EurocPipelineUpdates& c, const StereoImages& images,
   }
   if (c.cross_keyframe)
     c.cross_keyframe->Remember(images.left, c.backend.Read().frames.back(),
-                               deferred, async_creation, candidates);
+                               deferred, async_creation, candidates,
+                               images.left_mask);
   size_t near_weak_stereo = 0;
   if (!deferred.empty() && created + orb_created > 0) {
     for (const auto& o : c.backend.Read().frames.back().observations) {
@@ -851,6 +869,17 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
                 std::max(0, id - c.config.ba_window * c.config.keyframe_gap));
           });
         });
+  // Only before metric alignment, refine two-view depths and keyframe
+  // rotations with the existing visual solver. Finish on the map owner
+  // before capturing the VI input so no visual job outlives the switch.
+  if (c.vislam && c.config.monocular && keyframe && c.local_ba &&
+      !c.vislam->GravityFromMap()) {
+    auto visual = c.config;
+    visual.online_vislam.reset();
+    c.local_ba->ScheduleKeyframe(c.backend, c.tracker.optimizer(),
+                                c.joint_optimizer, visual, c.hooks, true,
+                                id, c.telemetry);
+  }
   if (c.vislam && id > 0) {
     c.telemetry.Measure(Stage::kLocalBa,
                         [&] { c.vislam->Prepare(c.backend); });
@@ -938,11 +967,16 @@ void LocalMappingWorker::FinishFrame(const EurocPipelineUpdates& c,
                                  c.joint_optimizer, c.config, c.hooks, keyframe,
                                  id, c.telemetry);
   // Alternate first refusal on keyframes when both producers are enabled.
-  const bool creation_first = async_creation && budget_ &&
-                              config_.historical_ba &&
-                              c.backend.Read().keyframes.size() % 2 == 0;
+  // In offline multiview replay reserve the shared slot before enqueuing
+  // this frame for loop detection. A race for the slot can otherwise skip
+  // an entire batch of observations based on thread scheduling.
+  const bool creation_first =
+      async_creation && budget_ &&
+      (SynchronizeReplayMapping(config_, hooks_) ||
+       (config_.historical_ba && c.backend.Read().keyframes.size() % 2 == 0));
   if (creation_first)
-    LaunchLandmarkCreation(*c.cross_keyframe, images.left, c.vislam);
+    LaunchLandmarkCreation(*c.cross_keyframe, images.left, images.left_mask,
+                           c.vislam);
   if (c.vislam && c.local_ba && config_.historical_ba)
     c.local_ba->ScheduleHistory(
         c.backend, *c.vislam, c.config, c.telemetry,
@@ -959,6 +993,7 @@ void LocalMappingWorker::FinishFrame(const EurocPipelineUpdates& c,
     });
   }
   if (async_creation && !creation_first)
-    LaunchLandmarkCreation(*c.cross_keyframe, images.left, c.vislam);
+    LaunchLandmarkCreation(*c.cross_keyframe, images.left, images.left_mask,
+                           c.vislam);
 }
 }  // namespace keyframe

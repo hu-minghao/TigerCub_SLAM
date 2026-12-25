@@ -33,7 +33,7 @@ class RecentMapTracker {
              const std::function<void(StereoFrame&)>& prepare,
              TrackingWorkStatistics* statistics = nullptr,
              const std::unordered_set<int>& excluded_points = {},
-             PoseDiagnostics* recovery_pose = nullptr) const;
+             PoseDiagnostics* recovery_pose = nullptr, size_t host_limit = 0) const;
   int Refine(const StereoImages& images, StereoFrame& current,
              const std::vector<StereoFrame>& history,
              const std::vector<Landmark>& points) const;

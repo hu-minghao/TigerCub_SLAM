@@ -69,7 +69,7 @@ struct TrajectoryPoseRow;
 class OnlineOdometryLog {
  public:
   OnlineOdometryLog(const std::filesystem::path& output,
-                    const Matrix3& rectification);
+                    const Matrix3& rectification, bool delayed_start = false);
   void Append(const StereoFrame& first_output, const CameraPose& odometry_pose,
               const OnlinePoseSample& sample);
   void Append(int frame_id, TrajectoryPoseRow row,
@@ -80,6 +80,7 @@ class OnlineOdometryLog {
   void CheckStreams() const;
   std::ofstream csv_, tum_, state_, poses_;
   Matrix3 rectification_ = Matrix3::Identity();
+  bool delayed_start_ = false;
   int previous_frame_ = -1;
   int64_t previous_timestamp_ = -1;
   uint64_t previous_sequence_ = 0;

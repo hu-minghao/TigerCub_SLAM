@@ -40,7 +40,7 @@ TemporalCycleStatistics& TemporalCycleStatistics::operator+=(
 StereoTemporalCycle::StereoTemporalCycle(
     const cv::Mat& previous_right, const cv::Mat& current_right,
     const std::vector<Observation>& previous, bool raw_mode,
-    double exposure_gain)
+    double exposure_gain, TemporalPyramids* pyramids)
     : raw_mode_(raw_mode), image_size_(current_right.size()) {
   if (previous_right.empty() || current_right.empty() ||
       previous_right.type() != CV_8UC1 || current_right.type() != CV_8UC1 ||
@@ -69,7 +69,7 @@ StereoTemporalCycle::StereoTemporalCycle(
   statistics_.right_tracks_attempted = before.size();
   if (raw_mode_) {
     auto flow = exposure_gain == 1.
-                    ? ImageTemporalFlow(previous_right, current_right, before, true)
+                    ? ImageTemporalFlow(previous_right, current_right, before, true, {}, .6, pyramids)
                     : ExposureTemporalFlow(previous_right, current_right, before,
                                            true, exposure_gain);
     for (size_t i = 0; i < before.size(); ++i)
@@ -85,9 +85,11 @@ StereoTemporalCycle::StereoTemporalCycle(
   std::vector<float> errors;
   const cv::Size window(21, 21);
   constexpr int levels = 3;
-  std::vector<cv::Mat> previous_pyramid, current_pyramid;
-  cv::buildOpticalFlowPyramid(previous_right, previous_pyramid, window, levels);
-  cv::buildOpticalFlowPyramid(current_right, current_pyramid, window, levels);
+  TemporalPyramids local;
+  auto& pair = pyramids ? *pyramids : local;
+  pair.Prepare(previous_right, current_right);
+  const auto& previous_pyramid = pair.previous;
+  const auto& current_pyramid = pair.current;
   cv::calcOpticalFlowPyrLK(previous_pyramid, current_pyramid, before, forward,
                            status, errors, window, levels, kCriteria);
   std::vector<size_t> indices;

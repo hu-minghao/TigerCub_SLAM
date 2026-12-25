@@ -19,7 +19,8 @@ class StereoTemporalCycle {
   StereoTemporalCycle(const cv::Mat& previous_right,
                       const cv::Mat& current_right,
                       const std::vector<Observation>& previous,
-                      bool raw_mode = false, double exposure_gain = 1);
+                      bool raw_mode = false, double exposure_gain = 1,
+                      TemporalPyramids* pyramids = nullptr);
   void Filter(std::vector<Observation>& current);
   void FilterRecovered(std::vector<Observation>& current);
   const TemporalCycleStatistics& statistics() const { return statistics_; }

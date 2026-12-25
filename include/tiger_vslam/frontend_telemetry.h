@@ -31,6 +31,7 @@ enum class FrontendStage {
   kRelocalizerIndex,
   kEnqueue,
   kHooksOutput,
+  kCandidateTracking,
   kSnapshot,
   kUnattributed,
   kCount

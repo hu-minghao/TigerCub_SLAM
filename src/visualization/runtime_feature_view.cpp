@@ -61,15 +61,6 @@ void FeatureView::SetSnapshot(std::shared_ptr<const RuntimeSnapshot> snapshot) {
     setToolTip(raw ? "左右原始传感器图像，连线使用真实左右像素坐标，最多显示120"
                      "对；颜色表示连续追踪时长。"
                    : "左右校正图像，连线最多显示120对；颜色表示连续追踪时长。");
-  auto convert = [](const cv::Mat& image) {
-    return image.empty()
-               ? QImage{}
-               : QImage(image.data, image.cols, image.rows,
-                        static_cast<int>(image.step), QImage::Format_Grayscale8)
-                     .copy();
-  };
-  left_ = snapshot_ ? convert(snapshot_->images.left) : QImage{};
-  right_ = snapshot_ ? convert(snapshot_->images.right) : QImage{};
   update();
 }
 void FeatureView::SetAgeMaximum(double seconds) {
@@ -81,6 +72,15 @@ void FeatureView::SetTailsVisible(bool visible) {
   update();
 }
 void FeatureView::paintEvent(QPaintEvent*) {
+  const auto started = std::chrono::steady_clock::now();
+  // The recorder already owns a snapshot of the pixels. Borrow its immutable
+  // storage only during this paint instead of copying both images per pane.
+  const auto image = [](const cv::Mat& source) {
+    if (source.empty()) return QImage{};
+    return QImage(source.ptr<uchar>(), source.cols, source.rows,
+                  static_cast<int>(source.step), QImage::Format_Grayscale8);
+  };
+  const QImage left = snapshot_ ? image(snapshot_->images.left) : QImage{};
   QPainter p(this);
   p.setRenderHint(QPainter::Antialiasing);
   p.fillRect(rect(), QColor("#111c2d"));
@@ -90,26 +90,32 @@ void FeatureView::paintEvent(QPaintEvent*) {
   p.setFont(title);
   const bool raw =
       snapshot_ && snapshot_->image_mode == StereoImageMode::kRawModel;
+  const bool preview = snapshot_ && snapshot_->phase == "mono_preview";
   p.drawText(QRect(14, 8, width() - 28, 24), Qt::AlignVCenter,
-             raw ? (stereo_ ? "原始双目匹配" : "原始图像追踪")
-                 : (stereo_ ? "左右匹配" : "特征追踪"));
+             preview ? "单目初始化 · 图像预览"
+             : raw   ? (stereo_ ? "原始双目匹配" : "原始图像追踪")
+                     : (stereo_ ? "左右匹配" : "特征追踪"));
   p.setFont(font());
-  if (left_.isNull()) {
+  if (left.isNull()) {
     p.setPen(QColor("#8fa6c0"));
     p.drawText(rect(), Qt::AlignCenter, "等待图像");
     return;
   }
-  const double source_width = left_.width() * (stereo_ ? 2.0 : 1.0);
+  const double source_width = left.width() * (stereo_ ? 2.0 : 1.0);
   const QRectF area(8, 38, width() - 16, height() - 66);
   const double scale =
-      std::min(area.width() / source_width, area.height() / left_.height());
+      std::min(area.width() / source_width, area.height() / left.height());
   const QPointF origin(area.center().x() - source_width * scale / 2,
-                       area.center().y() - left_.height() * scale / 2);
+                       area.center().y() - left.height() * scale / 2);
   p.save();
   p.translate(origin);
   p.scale(scale, scale);
-  p.drawImage(QPointF(0, 0), left_);
-  if (stereo_) p.drawImage(QPointF(left_.width(), 0), right_);
+  p.drawImage(QPointF(0, 0), left);
+  if (preview) {
+    p.restore();
+    return;
+  }
+  if (stereo_) p.drawImage(QPointF(left.width(), 0), image(snapshot_->images.right));
   const int matches = std::max(1, snapshot_->stereo_matches);
   const int stride = std::max(1, (matches + 119) / 120);
   int matched = 0;
@@ -121,8 +127,8 @@ void FeatureView::paintEvent(QPaintEvent*) {
       if (feature.state != FeatureState::kTracked || feature.tail.size() < 2 ||
           !std::isfinite(feature.pixel.x) || !std::isfinite(feature.pixel.y))
         continue;
-      const int x = std::clamp(int(feature.pixel.x * 10 / left_.width()), 0, 9);
-      const int y = std::clamp(int(feature.pixel.y * 8 / left_.height()), 0, 7);
+      const int x = std::clamp(int(feature.pixel.x * 10 / left.width()), 0, 9);
+      const int y = std::clamp(int(feature.pixel.y * 8 / left.height()), 0, 7);
       auto& selected = tails[y * 10 + x];
       if (!selected || feature.age_seconds > selected->age_seconds ||
           (feature.age_seconds == selected->age_seconds &&
@@ -138,7 +144,7 @@ void FeatureView::paintEvent(QPaintEvent*) {
     p.setPen(QPen(color, 1.3 / scale));
     if (stereo_) {
       if (!f.stereo) continue;
-      const QPointF right(f.right.x + left_.width(), f.right.y);
+      const QPointF right(f.right.x + left.width(), f.right.y);
       if (matched++ % stride == 0) {
         QColor line = color;
         line.setAlpha(100);
@@ -185,5 +191,10 @@ void FeatureView::paintEvent(QPaintEvent*) {
   p.drawText(QRect(width() - 110, bar_y - 7, 96, 20), Qt::AlignRight,
              stereo_ ? QString("%1 对").arg(snapshot_->stereo_matches)
                      : QString("%1 点").arg(snapshot_->observations));
+  if (painted_) {
+    p.end();
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    painted_(*snapshot_, std::chrono::duration<double, std::milli>(elapsed).count());
+  }
 }
 }  // namespace keyframe

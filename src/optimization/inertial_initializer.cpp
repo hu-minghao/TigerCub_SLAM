@@ -3,6 +3,7 @@
 #include <Eigen/Cholesky>
 #include <iostream>
 
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include "tiger_vslam/inertial_batch.h"
 #include "tiger_vslam/inertial_residuals.h"
 namespace keyframe {
@@ -68,8 +69,8 @@ Vector3 InitializeNavigation(
     problem.AddParameterBlock(state.pose.data(), dimension);
     auto fixed = std::vector<int>{0, 1, 2, 3, 4, 5};
     if (!config.constant_inertial_bias) fixed.insert(fixed.end(), {9, 10, 11});
-    problem.SetParameterization(
-        state.pose.data(), new ceres::SubsetParameterization(dimension, fixed));
+    ceres_compat::SetManifold(problem, state.pose.data(),
+                              ceres_compat::Subset(dimension, fixed));
     if (!i) continue;
     const auto delta =
         Preintegrate(intervals[i - 1], imu.noise(), states[i - 1].BiasValues());
@@ -86,11 +87,10 @@ Vector3 InitializeNavigation(
           nullptr, states[i - 1].pose.data(), state.pose.data(),
           gravity.data());
   }
-  problem.SetParameterization(gravity.data(),
-                              new ceres::HomogeneousVectorParameterization(3));
+  ceres_compat::SetManifold(problem, gravity.data(), ceres_compat::Sphere(3));
   if (config.constant_inertial_bias) {
-    problem.SetParameterization(
-        shared.data(), new ceres::SubsetParameterization(6, {0, 1, 2}));
+    ceres_compat::SetManifold(problem, shared.data(),
+                              ceres_compat::Subset(6, {0, 1, 2}));
     problem.AddResidualBlock(
         new ceres::AutoDiffCostFunction<BiasPrior, 6, 6>(new BiasPrior),
         nullptr, shared.data());

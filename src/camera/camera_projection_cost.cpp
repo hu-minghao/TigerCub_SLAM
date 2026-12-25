@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "tiger_vslam/model_projection_internal.h"
 #include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/reprojection_jacobian_internal.h"
 
@@ -56,36 +57,17 @@ class Reprojection final : public ceres::SizedCostFunction<Stereo ? 4 : 2, 6, 3>
     const double* pose = parameters[0];
     const Eigen::Map<const Vector3> point(parameters[1]);
     const bool derivatives = jacobians && (jacobians[0] || jacobians[1]);
-    const auto& rig = context_->rig();
     Eigen::Matrix<double, Stereo ? 4 : 2, 3> derivative;
-    Eigen::Matrix<double, 2, 3> projection;
     Vector3 local;
-    Eigen::Vector2d pixel;
     ceres::AngleAxisRotatePoint(pose, point.data(), local.data());
     local += Eigen::Map<const Vector3>(pose + 3);
-    if (!(derivatives ? rig.left().ProjectWithJacobian(local, pixel, projection)
-                      : rig.left().project(local, pixel)))
+    if (!ModelPixel(context_->rig(), local, observation_.pixel,
+                    observation_.weight, observation_.right,
+                    observation_.right_y, residual,
+                    derivatives ? &derivative : nullptr))
       return false;
-    residual[0] = observation_.weight * (pixel.x() - observation_.pixel.x);
-    residual[1] = observation_.weight * (pixel.y() - observation_.pixel.y);
-    if (derivatives) derivative.template topRows<2>() = projection;
-    if constexpr (Stereo) {
-      Vector3 other;
-      for (int i = 0; i < 3; ++i) {
-        other[i] = rig.translation()[i];
-        for (int j = 0; j < 3; ++j) other[i] += rig.rotation()(i, j) * local[j];
-      }
-      if (!(derivatives ? rig.right().ProjectWithJacobian(other, pixel, projection)
-                        : rig.right().project(other, pixel)))
-        return false;
-      residual[2] = observation_.weight * (pixel.x() - observation_.right);
-      residual[3] = observation_.weight * (pixel.y() - observation_.right_y);
-      if (derivatives) derivative.template bottomRows<2>() = projection * rig.rotation();
-    }
-    if (derivatives) {
-      derivative *= observation_.weight;
+    if (derivatives)
       WriteReprojectionJacobians(derivative, pose, point, jacobians);
-    }
     return true;
   }
 

@@ -12,10 +12,12 @@
 #include <unordered_map>
 
 #include "tiger_vslam/camera_projection_cost.h"
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include "tiger_vslam/inertial_batch.h"
 #include "tiger_vslam/inertial_residuals.h"
 #include "tiger_vslam/vislam_calibration.h"
 #include "tiger_vslam/vislam_observability.h"
+#include "vislam_batch.h"
 
 namespace keyframe {
 namespace {
@@ -106,28 +108,7 @@ class ModelReprojectionCost final : public ceres::CostFunction {
   int state_size_;
 };
 
-// With fixed gravity the gauge is translation and yaw. Only release tilt
-// directions distinguishable from a constant accelerometer bias.
-struct NavigationAnchor {
-  State initial;
-  Eigen::Matrix2d weak_tilt;
-  template <class T>
-  bool operator()(const T* state, T* residual) const {
-    T inverse[3], q0[4], q[4], error[4], world[3];
-    for (int i = 0; i < 3; ++i) inverse[i] = T(-initial.pose[i]);
-    ceres::AngleAxisToQuaternion(inverse, q0);
-    ceres::AngleAxisToQuaternion(state, q);
-    ceres::QuaternionProduct(q, q0, error);
-    ceres::QuaternionToAngleAxis(error, world);
-    residual[0] = T(1e4) * world[2];
-    for (int k = 0; k < 2; ++k)
-      residual[7 + k] = T(1e4) * (T(weak_tilt(k, 0)) * world[0] +
-                                  T(weak_tilt(k, 1)) * world[1]);
-    for (int i = 9; i < 15; ++i)
-      residual[i - 8] = (state[i] - T(initial.pose[i])) / T(i < 12 ? .02 : .5);
-    return true;
-  }
-};
+using inertial::NavigationAnchor;
 class Checkpoint : public ceres::IterationCallback {
  public:
   Checkpoint(const std::function<void()>& callback,
@@ -160,7 +141,9 @@ class Checkpoint : public ceres::IterationCallback {
   std::function<void(int)> progress_;
   std::ostream& diagnostics_;
 };
+
 }  // namespace
+
 inertial::Solution SolveInertialBatch(
     const EurocReader& reader, const std::filesystem::path& dataset,
     const std::filesystem::path& output, std::vector<StereoFrame>& frames,
@@ -172,6 +155,30 @@ inertial::Solution SolveInertialBatch(
     throw std::runtime_error("Inertial optimization needs three frames");
   if (calibrated && (!config.online_vislam || config.constant_inertial_bias))
     throw std::invalid_argument("Invalid calibrated IMU batch configuration");
+  if (config.inertial_solver == "multiview") {
+    if (!calibrated || reader.imageMode() != config.image_mode)
+      throw std::invalid_argument(
+          "Multiview VI needs calibration in the working camera model");
+    return inertial::SolveMultiviewBatch(reader, dataset, output, frames,
+                                         points, config, stationary,
+                                         checkpoint, *calibrated);
+  }
+  if (calibrated && config.monocular &&
+      frames.front().status == "placeholder") {
+    // A verified takeoff pair may start after both sensors start recording.
+    // These leading slots have no visual anchor and can precede imu0. Keep
+    // their frame IDs, but never integrate or publish measurements for them.
+    const auto first = std::find_if(frames.begin(), frames.end(),
+                                    [](const StereoFrame& f) {
+                                      return f.status != "placeholder";
+                                    });
+    std::vector<StereoFrame> supported(first, frames.end());
+    auto result = SolveInertialBatch(reader, dataset, output, supported, points,
+                                     config, stationary, checkpoint, calibrated);
+    result.states.insert(result.states.begin(), first - frames.begin(), State{});
+    std::move(supported.begin(), supported.end(), first);
+    return result;
+  }
   const int iterations = config.global_iterations;
   const double visual_sigma = config.visual_sigma;
   const bool constant_bias = config.constant_inertial_bias;
@@ -231,6 +238,10 @@ inertial::Solution SolveInertialBatch(
           d.dt;
     }
     states.back().Velocity() = states[states.size() - 2].Velocity();
+    if (config.monocular)
+      inertial::SeedMonocularGaps(frames, [&](size_t k) {
+        return integrate(intervals[k], imu.noise(), calibrated->bias);
+      }, gravity, states);
   } else {
     gravity = inertial::InitializeNavigation(states, frames, intervals, imu,
                                              config, stationary);
@@ -243,9 +254,19 @@ inertial::Solution SolveInertialBatch(
   std::unordered_map<int, size_t> point_slots;
   std::vector<int> point_ids;
   std::vector<Vector3> positions;
+  // A lone monocular ray has no depth. Such points have no reduced
+  // information for the poses and would make a Schur block singular.
+  std::unordered_map<int, int> first_view;
+  if (config.monocular)
+    for (const auto& frame : frames)
+      for (const auto& obs : frame.observations) {
+        auto [it, inserted] = first_view.emplace(obs.point, frame.id);
+        if (!inserted && it->second != frame.id) it->second = -1;
+      }
   if (config.inertial_rounds > 0)
     for (const auto& frame : frames)
       for (const auto& feature : frame.observations) {
+        if (config.monocular && first_view.at(feature.point) >= 0) continue;
         const auto inserted =
             point_slots.emplace(feature.point, positions.size());
         if (!inserted.second) continue;
@@ -253,18 +274,72 @@ inertial::Solution SolveInertialBatch(
         positions.push_back(scale * points.at(feature.point).position);
       }
   bool geometry_changed = false, points_changed = false;
+  if (calibrated && config.inertial_solver == "staged" && frames.size() >= 12) {
+    // Solve the long-wavelength motion first. Prefer real keyframes,
+    // inserting an ordinary IMU state when the chronological gap grows.
+    // There is no coarse pose factor or marginalized prior in the final BA.
+    std::vector<size_t> indices{0};
+    for (size_t i = 1; i + 1 < frames.size(); ++i) {
+      const auto elapsed = frames[i].timestamp - frames[indices.back()].timestamp;
+      if ((frames[i].keyframe && elapsed >= 199999000) || elapsed >= 399999000)
+        indices.push_back(i);
+    }
+    indices.push_back(frames.size() - 1);
+    if (indices.size() >= 3 && indices.size() < frames.size()) {
+      std::vector<StereoFrame> selected;
+      for (size_t i : indices) selected.push_back(frames[i]);
+      auto reduced = config;
+      reduced.inertial_solver = indices.size() <= 750 ? "sparse" : "jacobi";
+      reduced.inertial_rounds = 1;
+      auto seed_points = points;
+      const auto coarse_output = output / "coarse";
+      std::filesystem::create_directories(coarse_output);
+      const auto seed = SolveInertialBatch(
+          reader, dataset, coarse_output, selected, seed_points, reduced,
+          stationary, checkpoint, calibrated);
+      inertial::ExpandBatchSeed(frames, indices, seed,
+                      [&](size_t k, const Bias& bias) {
+                        return integrate(intervals[k], imu.noise(), bias);
+                      }, states);
+      // Short tracks absent from the sparse problem follow their host.
+      // Check depth and displacement at the host before reusing a coarse point.
+      std::vector<bool> seeded(positions.size(), false);
+      for (size_t i = 0; i < frames.size(); ++i) {
+        const auto& s = states[i];
+        const Matrix3 rotation = s.Rotation() * body_from_rectified;
+        const Vector3 center = s.Position() + s.Rotation() * camera_in_body;
+        for (const auto& feature : frames[i].observations) {
+          const auto it = point_slots.find(feature.point);
+          if (it == point_slots.end() || seeded[it->second]) continue;
+          const size_t slot = it->second;
+          seeded[slot] = true;
+          const auto& original = points.at(feature.point).position;
+          const Vector3 local = scale * frames[i].pose.Transform(original);
+          const auto& candidate = seed_points.at(feature.point).position;
+          const Vector3 projected = rotation.transpose() * (scale * candidate - center);
+          positions[slot] = (candidate != original && projected.z() > .01 &&
+                             (projected - local).norm() < .5 * local.norm())
+                                ? Vector3(scale * candidate)
+                                : Vector3(rotation * local + center);
+        }
+      }
+    }
+  }
   // Reintegrate at the updated biases between outer rounds; first-order bias
   // corrections then remain local even when raw sensor biases are substantial.
   for (int round = 0; round < config.inertial_rounds; ++round) {
     if (checkpoint) checkpoint();
     ceres::Problem problem;
+    size_t visual_observations = 0;
     auto ordering = std::make_shared<ceres::ParameterBlockOrdering>();
     for (size_t i = 0; i < frames.size(); ++i) {
       auto& state = states[i];
       problem.AddParameterBlock(state.pose.data(), constant_bias ? 9 : 15);
       ordering->AddElementToGroup(state.pose.data(), 1);
       for (const auto& feature : frames[i].observations) {
-        double* point = positions.at(point_slots.at(feature.point)).data();
+        const auto slot = point_slots.find(feature.point);
+        if (slot == point_slots.end()) continue;
+        double* point = positions.at(slot->second).data();
         ceres::CostFunction* visual = nullptr;
         if (config.image_mode == StereoImageMode::kRawModel) {
           visual = new ModelReprojectionCost(
@@ -290,6 +365,7 @@ inertial::Solution SolveInertialBatch(
                                  DepthWeightedHuber(
                                      2., points.at(feature.point).depth_information),
                                  state.pose.data(), point);
+        ++visual_observations;
         ordering->AddElementToGroup(point, 0);
       }
       if (!i) continue;
@@ -347,21 +423,19 @@ inertial::Solution SolveInertialBatch(
     ordering->AddElementToGroup(gravity.data(), 1);
     if (calibrated) {
       problem.SetParameterBlockConstant(gravity.data());
-      problem.SetParameterization(
-          states.front().pose.data(),
-          new ceres::SubsetParameterization(15, {3, 4, 5}));
+      ceres_compat::SetManifold(problem, states.front().pose.data(),
+                                ceres_compat::Subset(15, {3, 4, 5}));
       problem.AddResidualBlock(
           new ceres::AutoDiffCostFunction<NavigationAnchor, 9, 15>(
               new NavigationAnchor(anchor)),
           nullptr, states.front().pose.data());
     } else {
-      problem.SetParameterization(
-          states.front().pose.data(),
-          new ceres::SubsetParameterization(constant_bias ? 9 : 15,
-                                            {0, 1, 2, 3, 4, 5}));
+      ceres_compat::SetManifold(
+          problem, states.front().pose.data(),
+          ceres_compat::Subset(constant_bias ? 9 : 15, {0, 1, 2, 3, 4, 5}));
       if (gravity_sigma == 0)
-        problem.SetParameterization(
-            gravity.data(), new ceres::HomogeneousVectorParameterization(3));
+        ceres_compat::SetManifold(problem, gravity.data(),
+                                  ceres_compat::Sphere(3));
       else
         problem.AddResidualBlock(
             new ceres::AutoDiffCostFunction<GravityNorm, 1, 3>(
@@ -428,15 +502,20 @@ inertial::Solution SolveInertialBatch(
     options.callbacks.push_back(&callback);
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
-    std::cout << "Stereo inertial round " << round + 1 << ": "
+    std::cout << (config.monocular ? "Mono" : "Stereo") << " inertial round "
+              << round + 1 << ": "
               << summary.BriefReport() << std::endl;
     std::ofstream report(
         output / ("inertial_solver_round_" + std::to_string(round) + ".txt"));
-    report << summary.FullReport();
+    report << summary.FullReport()
+           << "\nVI states: " << states.size()
+           << "\nVisual observations: " << visual_observations
+           << "\nLandmarks: " << positions.size()
+           << "\nIMU intervals: " << intervals.size() << "\n";
     if (!report)
       throw std::runtime_error("Cannot write inertial solver report");
     if (!summary.IsSolutionUsable())
-      throw std::runtime_error("Stereo inertial optimization failed");
+      throw std::runtime_error("Visual inertial optimization failed");
     for (size_t slot = 0; slot < positions.size(); ++slot) {
       auto& position = points[point_ids[slot]].position;
       const Vector3 map_point = positions[slot] / scale;
@@ -456,7 +535,7 @@ inertial::Solution SolveInertialBatch(
     }
   }
   inertial::Solution result{std::move(states), gravity,
-                            geometry_changed || points_changed, points_changed};
+                            geometry_changed || points_changed, points_changed, {}};
   WriteInertialSolution(output / "inertial_states.csv", frames, result);
   return result;
 }

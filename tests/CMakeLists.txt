@@ -97,6 +97,10 @@ vslam_test(extra_local_map_model_test keyframe_local_map_model_test.cpp tiger_vs
 add_test(NAME extra_local_map_model COMMAND extra_local_map_model_test "${test_output}/local_map_model")
 vslam_test(extra_snapshot_tracking_test keyframe_snapshot_tracking_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_snapshot_tracking COMMAND extra_snapshot_tracking_test "${test_output}/snapshot_tracking")
+vslam_test(extra_rolling_shutter_test keyframe_rolling_shutter_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_rolling_shutter COMMAND extra_rolling_shutter_test "${test_output}/rolling_shutter")
+vslam_test(extra_track_ray_outlier_test keyframe_track_ray_outlier_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_track_ray_outlier COMMAND extra_track_ray_outlier_test)
 vslam_test(extra_frame_tracker_test keyframe_frame_tracker_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_frame_tracker COMMAND extra_frame_tracker_test "${test_output}/frame_tracker")
 vslam_test(extra_mono_initializer_test keyframe_mono_initializer_test.cpp tiger_vslam_stereo)
@@ -157,6 +161,10 @@ add_test(NAME extra_fisheye_rig COMMAND extra_fisheye_rig_test)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME extra_euroc_evaluation COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/euroc_evaluation_test.py")
+add_test(NAME extra_worldcode_evaluation COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/worldcode_evaluation_test.py")
+add_test(NAME extra_worldcode_mocap COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/worldcode_mocap_test.py")
 add_test(NAME extra_euroc_distance_evaluation COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/euroc_distance_evaluation_test.py")
 if(VSLAM_ENABLE_QT_GUI)
@@ -272,6 +280,13 @@ vslam_test(extra_async_loop_correction_test keyframe_async_loop_correction_test.
 add_test(NAME extra_async_loop_correction COMMAND extra_async_loop_correction_test)
 vslam_test(extra_async_loop_correction_gauge_test keyframe_async_loop_correction_gauge_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_async_loop_correction_gauge COMMAND extra_async_loop_correction_gauge_test)
+vslam_test(extra_online_worker_test keyframe_online_worker_test.cpp Threads::Threads)
+add_test(NAME extra_online_worker COMMAND extra_online_worker_test)
+set_tests_properties(extra_online_worker PROPERTIES TIMEOUT 10)
+vslam_test(extra_metric_loop_geometry_test keyframe_metric_loop_geometry_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_metric_loop_geometry COMMAND extra_metric_loop_geometry_test)
+vslam_test(extra_metric_loop_test keyframe_metric_loop_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_metric_loop COMMAND extra_metric_loop_test)
 vslam_test(extra_async_loop_graph_test keyframe_async_loop_graph_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_async_loop_graph COMMAND extra_async_loop_graph_test)
 vslam_test(extra_async_loop_integration_test
@@ -285,10 +300,42 @@ vslam_test(extra_map_export_test keyframe_map_export_test.cpp tiger_vslam_stereo
 add_test(NAME extra_map_export COMMAND extra_map_export_test)
 vslam_test(extra_imu_test keyframe_imu_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_imu_preintegration COMMAND extra_imu_test)
+vslam_test(extra_gyro_response_test keyframe_gyro_response_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_gyro_response COMMAND extra_gyro_response_test)
+add_test(NAME extra_vislam_repeats COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/compare_vislam_repeats_test.py")
+add_test(NAME extra_vislam_runtime_report COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/vislam_runtime_report_test.py")
+add_test(NAME extra_tumvi_adapter COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/prepare_tumvi_mav0_test.py")
+add_test(NAME extra_worldcode_adapter COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/prepare_worldcode_test.py")
+add_test(NAME extra_imu_axes COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/imu_axes_test.py")
+vslam_test(extra_vislam_projection_test keyframe_vislam_projection_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_vislam_projection COMMAND extra_vislam_projection_test)
 vslam_test(extra_vislam_test keyframe_vislam_test.cpp tiger_vslam_stereo)
 target_sources(extra_vislam_test PRIVATE vislam_window_test.cpp)
 add_test(NAME extra_vislam COMMAND extra_vislam_test "${test_output}/vislam")
 if(VSLAM_ENABLE_FBOW)
+  set(accuracy_check_options --monocular --check-config)
+  if(VSLAM_ENABLE_QT_GUI)
+    list(APPEND accuracy_check_options --gui)
+  endif()
+  add_test(NAME extra_vislam_accuracy_config COMMAND ${CMAKE_COMMAND} -E env
+    "TIGER_VSLAM_BIN=$<TARGET_FILE:tiger_vslam>"
+    "${PROJECT_SOURCE_DIR}/scripts/run_vislam_accuracy.sh" ${accuracy_check_options}
+    "${PROJECT_SOURCE_DIR}/data/demo/euroc_mh01/mav0" "${test_output}/config_only")
+  set_tests_properties(extra_vislam_accuracy_config PROPERTIES
+    PASS_REGULAR_EXPRESSION "multiview_odometry=true imu_solver=multiview")
+  foreach(model 4dof se3)
+    add_test(NAME extra_vi_compare_${model} COMMAND tiger_vslam
+      --euroc-dir "${PROJECT_SOURCE_DIR}/data/demo/euroc_mh01/mav0"
+      --monocular --config "${PROJECT_SOURCE_DIR}/config/vislam-accuracy-mono.yaml"
+      --history-mode async --loop-model ${model} --compare-loop-models --check-config)
+    set_tests_properties(extra_vi_compare_${model} PROPERTIES
+      PASS_REGULAR_EXPRESSION "loop_model=${model} async_history=true compare_loop_models=true")
+  endforeach()
   add_test(NAME extra_online_vislam COMMAND ${Python3_EXECUTABLE}
     "${PROJECT_SOURCE_DIR}/tests/online_vislam_test.py"
     $<TARGET_FILE:tiger_vslam> "${PROJECT_SOURCE_DIR}/data/demo/euroc_mh01/mav0")
@@ -307,7 +354,21 @@ add_test(NAME extra_gyro_calibration COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/gyro_calibration_test.py")
 set_tests_properties(extra_gyro_calibration PROPERTIES TIMEOUT 120)
 add_test(NAME extra_stereo_geometry COMMAND extra_stereo_test "${PROJECT_SOURCE_DIR}/tests/data/keyframe_refinement.txt")
+if(VSLAM_TUMVI_ROOM1_MAV0_DIR)
+  add_test(NAME extra_fisheye_monocular_slow_start COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/fisheye_vislam_dataset_test.py"
+    $<TARGET_FILE:tiger_vslam> "${VSLAM_TUMVI_ROOM1_MAV0_DIR}" --slow-start)
+  set_tests_properties(extra_fisheye_monocular_slow_start PROPERTIES TIMEOUT 240 LABELS dataset)
+endif()
 if(VSLAM_TUMVI_MAV0_DIR)
+  add_test(NAME extra_fisheye_stereo_vislam COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/fisheye_vislam_dataset_test.py"
+    $<TARGET_FILE:tiger_vslam> "${VSLAM_TUMVI_MAV0_DIR}" --stereo)
+  set_tests_properties(extra_fisheye_stereo_vislam PROPERTIES TIMEOUT 240 LABELS dataset)
+  add_test(NAME extra_fisheye_monocular_vislam COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/fisheye_vislam_dataset_test.py"
+    $<TARGET_FILE:tiger_vslam> "${VSLAM_TUMVI_MAV0_DIR}")
+  set_tests_properties(extra_fisheye_monocular_vislam PROPERTIES TIMEOUT 240 LABELS dataset)
   add_test(NAME extra_fisheye_monocular_online_loop COMMAND ${Python3_EXECUTABLE}
     "${PROJECT_SOURCE_DIR}/tests/monocular_online_loop_test.py"
     $<TARGET_FILE:tiger_vslam> "${VSLAM_TUMVI_MAV0_DIR}" raw)
@@ -315,10 +376,20 @@ if(VSLAM_TUMVI_MAV0_DIR)
     TIMEOUT 900 LABELS dataset)
 endif()
 if(VSLAM_EUROC_MAV0_DIR)
+  if(VSLAM_ENABLE_FBOW)
+    add_test(NAME extra_async_vislam COMMAND ${Python3_EXECUTABLE}
+      "${PROJECT_SOURCE_DIR}/tests/async_vislam_test.py"
+      $<TARGET_FILE:tiger_vslam> "${VSLAM_EUROC_MAV0_DIR}")
+    set_tests_properties(extra_async_vislam PROPERTIES TIMEOUT 90 LABELS dataset)
+  endif()
   add_test(NAME extra_monocular_pipeline COMMAND ${Python3_EXECUTABLE}
     "${PROJECT_SOURCE_DIR}/tests/monocular_pipeline_test.py"
     $<TARGET_FILE:tiger_vslam> "${VSLAM_EUROC_MAV0_DIR}")
   set_tests_properties(extra_monocular_pipeline PROPERTIES TIMEOUT 180 LABELS dataset)
+  add_test(NAME extra_monocular_vislam COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/monocular_vislam_test.py"
+    $<TARGET_FILE:tiger_vslam> "${VSLAM_EUROC_MAV0_DIR}")
+  set_tests_properties(extra_monocular_vislam PROPERTIES TIMEOUT 180 LABELS dataset)
   add_test(NAME extra_monocular_online_loop COMMAND ${Python3_EXECUTABLE}
     "${PROJECT_SOURCE_DIR}/tests/monocular_online_loop_test.py"
     $<TARGET_FILE:tiger_vslam> "${VSLAM_EUROC_MAV0_DIR}")

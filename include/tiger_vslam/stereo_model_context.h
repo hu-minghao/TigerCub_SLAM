@@ -1,5 +1,7 @@
 #ifndef TIGER_VSLAM_STEREO_MODEL_CONTEXT_H_
 #define TIGER_VSLAM_STEREO_MODEL_CONTEXT_H_
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 
@@ -34,9 +36,25 @@ class StereoModelContext {
   const std::string& canonicalRecord() const { return canonical_; }
   const std::string& fingerprint() const { return fingerprint_; }
   bool legacyCompatible() const { return legacy_compatible_; }
+  // Only the RS input path opts into close-range wrist tracking.
+  bool rollingShutter() const { return rolling_shutter_; }
+  double minLandmarkRange() const { return rolling_shutter_ ? .1 : .3; }
+  // Extending the range before VI alignment admits weak background
+  // triangulations in an arbitrary gauge. Only extend a known short scale.
+  double maxLandmarkRange(double meters_per_unit = 0.) const {
+    if (!rolling_shutter_ || !monocular() || meters_per_unit <= 0. ||
+        !std::isfinite(meters_per_unit))
+      return 65.;
+    return std::clamp(3. / meters_per_unit, 65., 180.);
+  }
+  double minKeyframeBaseline() const {
+    return rig_->baseline() * (rolling_shutter_ ? .25 : 1.);
+  }
   bool monocular() const { return rig_->baseline() == 0; }
 
  private:
+  friend class StereoSequence;
+  bool rolling_shutter_ = false;
   StereoModelContext(std::shared_ptr<const CameraModel> left,
                      std::shared_ptr<const CameraModel> right,
                      const Eigen::Matrix4d& body_from_left,

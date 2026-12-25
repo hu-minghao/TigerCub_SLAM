@@ -7,6 +7,18 @@
 #include "tiger_vslam/stereo_pipeline_config.h"
 
 namespace keyframe {
+namespace {
+// At startup there is no temporal support. A weak stereo pair may yield
+// only a few valid depths even when many left corners are available.
+// Search more candidates without increasing the accepted feature budget.
+int CandidateTarget(const StereoConfig& config, bool initial, int target) {
+  if (initial && config.online_vislam &&
+      config.image_mode == StereoImageMode::kRectified)
+    return std::min(config.tracking_budget.max_observations, std::max(400, target));
+  return target;
+}
+}  // namespace
+
 FrameCommitDecision PrepareFrameCommit(
     const LocalMapSnapshot& snapshot,
     const std::optional<StereoFrame>& last_keyframe,
@@ -19,6 +31,13 @@ FrameCommitDecision PrepareFrameCommit(
   const StereoFrame* last = last_keyframe ? &*last_keyframe : nullptr;
   decision.gap = last ? tracked.frame.id - last->id : 0;
   decision.pre_add_count = tracked.frame.observations.size();
+  if (config.online_vislam && (tracked.frame.status == "imu_bridge" ||
+                               tracked.frame.status == "imu_supported")) {
+    // Keep the image timestamp and predicted pose, without seeding the map
+    // from missing or sparse evidence.
+    decision.ordinary = tracked.frame;
+    return decision;
+  }
   decision.demand =
       policy.Evaluate(tracked, last, config.keyframe_gap, {}, false, resources);
   const int feature_target = std::min(EffectiveFeatureTarget(config),
@@ -36,7 +55,8 @@ FrameCommitDecision PrepareFrameCommit(
             ? std::min(config.tracking_budget.max_observations,
                        std::max(400, feature_target))
             : feature_target;
-    decision.stereo_seed_request = StereoKeyframeSeedRequest{seed_target, probe};
+    decision.stereo_seed_request = StereoKeyframeSeedRequest{
+        seed_target, probe, CandidateTarget(config, !last, seed_target)};
   }
   decision.fallback_eligible = last && tracked.frame.id > 0 &&
                                tracked.pose_valid &&
@@ -51,6 +71,7 @@ FrameCommitDecision PrepareFrameCommit(
         {images.left_exposure_seconds, images.right_exposure_seconds}, {}};
     if (config.monocular || config.cross_keyframe_landmarks.value_or(false))
       proposal.candidates = frontend.monoCandidates();
+    if (config.monocular) proposal.temporal_matches = tracked.temporal_matches;
     decision.keyframe = std::move(proposal);
   }
   // A requested promotion can still fail after stereo seed validation.
@@ -66,7 +87,11 @@ bool PrepareStereoKeyframeSeeds(KeyframeProposal& proposal,
                                 StereoLkPyramids& stereo_flow,
                                 FrontendTelemetry& telemetry) {
   proposal.seeds = telemetry.Measure(FrontendStage::kKeyframeMapping, [&] {
-    return frontend.PrepareSeeds(stereo_flow, proposal.frame, request.target);
+    auto seeds = frontend.PrepareSeeds(stereo_flow, proposal.frame,
+                                       std::max(request.target, request.candidate_target));
+    if (seeds.size() > static_cast<size_t>(request.target))
+      seeds.resize(request.target);
+    return seeds;
   });
   if (request.require_near_supply)
     policy.AddNearSupply(proposal.demand, proposal.seeds);
@@ -126,7 +151,11 @@ TrackingResult CommitTrackedFrame(
     if (demand.requested || probe) {
       seeds = telemetry.Measure(FrontendStage::kKeyframeMapping, [&] {
         if (config.monocular) return std::vector<StereoSeed>{};
-        return frontend.PrepareSeeds(images, tracked.frame, feature_target);
+        auto seeds = frontend.PrepareSeeds(
+            images, tracked.frame, CandidateTarget(config, !last, feature_target));
+        if (seeds.size() > static_cast<size_t>(feature_target))
+          seeds.resize(feature_target);
+        return seeds;
       });
       if (probe) policy.AddNearSupply(demand, seeds);
     }

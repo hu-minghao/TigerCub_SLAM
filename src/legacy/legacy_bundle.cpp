@@ -1,3 +1,4 @@
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include "tiger_vslam/legacy.h"
 
 struct BAResidual {
@@ -26,10 +27,38 @@ struct BAResidual {
 };
 
 class FixedDistanceParameterization final
-    : public ceres::LocalParameterization {
+    : public keyframe::ceres_compat::CustomParameterization {
  public:
   FixedDistanceParameterization(Vec3 anchor, double distance)
       : anchor_(anchor), distance_(distance) {}
+#if CERES_VERSION_MAJOR >= 2
+  bool PlusJacobian(const double* x, double* jacobian) const override {
+    return Jacobian(x, jacobian);
+  }
+  bool Minus(const double* y, const double* x, double* delta) const override {
+    // Two tangent coordinates spanning the fixed-distance sphere at x.
+    Vec3 direction = Vec3(x[0], x[1], x[2]) - anchor_;
+    if (direction.norm() < 1e-12) direction = Vec3::UnitX();
+    direction.normalize();
+    Vec3 first, second;
+    basis(direction, first, second);
+    const Vec3 offset =
+        Vec3(y[0], y[1], y[2]) - Vec3(x[0], x[1], x[2]);
+    delta[0] = offset.dot(first);
+    delta[1] = offset.dot(second);
+    return true;
+  }
+  bool MinusJacobian(const double*, double* j) const override {
+    j[0] = 1.; j[1] = 0.; j[2] = 0.; j[3] = 1.;
+    return true;
+  }
+#else
+  int GlobalSize() const override { return 3; }
+  int LocalSize() const override { return 2; }
+  bool ComputeJacobian(const double* x, double* jacobian) const override {
+    return Jacobian(x, jacobian);
+  }
+#endif
   bool Plus(const double* x, const double* delta,
             double* output) const override {
     Vec3 direction = Vec3(x[0], x[1], x[2]) - anchor_;
@@ -44,7 +73,9 @@ class FixedDistanceParameterization final
     for (int i = 0; i < 3; ++i) output[i] = updated[i];
     return true;
   }
-  bool ComputeJacobian(const double* x, double* jacobian) const override {
+
+ private:
+  bool Jacobian(const double* x, double* jacobian) const {
     Vec3 direction = Vec3(x[0], x[1], x[2]) - anchor_;
     if (direction.norm() < 1e-12) direction = Vec3::UnitX();
     direction.normalize();
@@ -56,8 +87,6 @@ class FixedDistanceParameterization final
     }
     return true;
   }
-  int GlobalSize() const override { return 3; }
-  int LocalSize() const override { return 2; }
 
  private:
   static void basis(const Vec3& direction, Vec3& first, Vec3& second) {
@@ -131,8 +160,8 @@ KeyframeVslam::BAStats KeyframeVslam::local_bundle_adjustment() {
     const Vec3 second(poses[1].center[0], poses[1].center[1],
                       poses[1].center[2]);
     if ((second - anchor).norm() > 1e-9)
-      problem.SetParameterization(
-          poses[1].center.data(),
+      keyframe::ceres_compat::SetManifold(
+          problem, poses[1].center.data(),
           new FixedDistanceParameterization(anchor, (second - anchor).norm()));
   }
   for (int point_index : points) {

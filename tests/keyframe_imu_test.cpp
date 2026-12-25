@@ -148,6 +148,32 @@ void WalkCovariance() {
     }
   }
 }
+// A fixed exposure has the same uncertainty at 200 Hz and 1000 Hz.
+// Test the actual preintegration root, including bias diffusion.
+void SampleRateInvariance() {
+  const ImuNoise noise{.002, .01, .001, .03};
+  for (auto integrate : {Preintegrate, keyframe::TangentPreintegrate}) {
+    for (const int hz : {200, 1000}) {
+      for (const double t : {.05, 1.}) {
+        std::vector<ImuSample> samples;
+        for (int k = 0; k <= std::lround(hz * t); ++k)
+          samples.push_back({1000000000LL * k / hz});
+        const auto d = integrate(samples, noise, inertial::Bias::Zero());
+        const Eigen::MatrixXd l = Eigen::MatrixXd(d.information).inverse();
+        const Eigen::MatrixXd p = l * l.transpose();
+        for (const int k : {0, 3}) {
+          const double white = k == 0 ? noise.gyro : noise.acceleration;
+          const double walk = k == 0 ? noise.gyro_walk : noise.acceleration_walk;
+          const double bias = walk * walk * t;
+          const double variance = white * white * t + bias * t * t / 3.;
+          Check(std::abs(p(k, k) / variance - 1) < 1e-5 &&
+                    std::abs(p(k + 9, k + 9) / bias - 1) < 1e-5,
+                "IMU uncertainty depends on sample rate instead of duration");
+        }
+      }
+    }
+  }
+}
 // Sample interval mean white noise and Brownian increments independently.
 // The reference integrator composes quaternions and never propagates a
 // covariance. Check all cross terms after whitening in the tangent chart.
@@ -342,6 +368,13 @@ void StationaryRequiresVisualAndImuEvidence() {
   keyframe::StationaryWindow result;
   Check(keyframe::StationaryEvidence(frames, samples, {640, 480}, result),
         "Stationary detection must tolerate a large raw gyro bias");
+  const Vector3 slow(.01, -.01, .01), moving_fast(.2, 0, 0);
+  Check(result.AllowsZeroVelocity(result.gyro_mean, slow, slow) &&
+            !result.AllowsZeroVelocity(result.gyro_mean, moving_fast, slow) &&
+            !result.AllowsZeroVelocity(result.gyro_mean, slow, moving_fast) &&
+            !result.AllowsZeroVelocity(result.gyro_mean, moving_fast, moving_fast) &&
+            !result.AllowsZeroVelocity(Vector3::Zero(), slow, slow),
+        "ZUPT must reject uniform motion, transitions and uncompensated turns");
   auto misaligned = samples;
   for (auto& sample : misaligned) sample.timestamp += 100000000;
   Check(!keyframe::StationaryEvidence(frames, misaligned, {640, 480}, result),
@@ -383,6 +416,7 @@ int main() {
   try {
     PreintegrationAndResidual();
     WalkCovariance();
+    SampleRateInvariance();
     RotatingWalkMonteCarlo();
     BodyCameraProjection();
     PropagationUsesRawMotion();

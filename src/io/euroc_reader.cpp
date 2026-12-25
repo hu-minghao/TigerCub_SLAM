@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -15,6 +16,7 @@
 #include "tiger_vslam/image_geometry.h"
 #include "tiger_vslam/raw_stereo_input.h"
 #include "tiger_vslam/stereo_input.h"
+#include "tiger_vslam/rolling_shutter.h"
 #include "tiger_vslam/stereo_model_context.h"
 
 namespace keyframe {
@@ -141,9 +143,11 @@ StereoSequence::StereoSequence(const std::filesystem::path& directory,
   if (monocular) {
     if (left.empty()) throw std::runtime_error("Monocular image list is empty");
     const auto calibration = ReadCalibration(directory / "cam0/sensor.yaml");
-    Configure({PhysicalCalibration(calibration), {},
-               calibration.body_from_camera, Eigen::Matrix4d::Identity(),
-               mode, true});
+    StereoRigCalibration rig{PhysicalCalibration(calibration), {},
+                             calibration.body_from_camera,
+                             Eigen::Matrix4d::Identity(), mode, true};
+    rig.mask_left = directory / "mask0.png";
+    Configure(rig);
     const bool raw = mode == StereoImageMode::kRawModel;
     std::vector<std::string> names;
     for (const auto& [timestamp, name] : left) {
@@ -190,8 +194,11 @@ StereoSequence::StereoSequence(const std::filesystem::path& directory,
                  timestamps_.size(), left.size(), right.size());
   const auto a = ReadCalibration(directory / "cam0/sensor.yaml");
   const auto b = ReadCalibration(directory / "cam1/sensor.yaml");
-  Configure({PhysicalCalibration(a), PhysicalCalibration(b), a.body_from_camera,
-             b.body_from_camera, mode});
+  StereoRigCalibration rig{PhysicalCalibration(a), PhysicalCalibration(b),
+                           a.body_from_camera, b.body_from_camera, mode};
+  rig.mask_left = directory / "mask0.png";
+  rig.mask_right = directory / "mask1.png";
+  Configure(rig);
   const bool raw = mode == StereoImageMode::kRawModel;
   auto left_exposures =
       raw ? ReadRawExposures(directory / "cam0/exposure.csv", timestamps_)
@@ -231,6 +238,55 @@ StereoSequence::StereoSequence(const StereoRigCalibration& calibration,
   Configure(calibration);
 }
 
+StereoSequence StereoSequence::WithImageRateLimit(double hz) const {
+  if (!std::isfinite(hz) || hz < 0)
+    throw std::invalid_argument("image_rate_hz must be finite and nonnegative");
+  auto result = *this;
+  if (hz == 0 || timestamps_.size() <= 1) return result;
+
+  // Accumulate fractional camera periods, retaining the timing remainder
+  // after each accepted exposure. Restart after a gap instead of catching up.
+  // Allow 5% timestamp jitter so a nominally 20 Hz stream stays at 20 Hz.
+  std::vector<int> indices{0};
+  long double phase = 0;
+  for (size_t i = 1; i < timestamps_.size(); ++i) {
+    const auto dt = timestamps_[i] - timestamps_[i - 1];
+    phase += dt * static_cast<long double>(hz) / 1e9L;
+    if (phase < .95L) continue;
+    phase = phase >= 1.95L ? 0 : phase - 1;
+    indices.push_back(static_cast<int>(i));
+  }
+  if (indices.size() == timestamps_.size()) return result;
+  result.timestamps_.resize(indices.size());
+  for (size_t i = 0; i < indices.size(); ++i)
+    result.timestamps_[i] = timestamps_[indices[i]];
+  // Apply the same index to both images and exposure metadata, including
+  // random reads from loop detection, initialization and batch refinement.
+  result.loader_ = [load = std::move(result.loader_), ids = std::move(indices)](int i) {
+    return load(ids.at(i));
+  };
+  return result;
+}
+
+StereoSequence StereoSequence::WithRightPitch(double radians) const {
+  if (monocular() || imageMode() != StereoImageMode::kRectified ||
+      !std::isfinite(radians) || std::abs(radians) > .02)
+    throw std::invalid_argument("Invalid rectified stereo pitch correction");
+  const auto& rig = physical_model_->rig();
+  auto body_from_right = physical_model_->bodyFromRight();
+  const Matrix3 source_from_rect =
+      rightGeometry().sourceFromWorkingRotation();
+  body_from_right.topLeftCorner<3, 3>() *=
+      Eigen::AngleAxisd(radians, source_from_rect.col(0)).toRotationMatrix();
+  StereoRigCalibration corrected{rig.left().calibration(),
+                                 rig.right().calibration(), body_from_camera_,
+                                 body_from_right, image_mode_};
+  corrected.rolling_shutter = rs_spec_;
+  corrected.mask_left = mask_left_path_;
+  corrected.mask_right = mask_right_path_;
+  return StereoSequence(corrected, timestamps_, loader_);
+}
+
 void StereoSequence::Configure(const StereoRigCalibration& calibration) {
   if (image_mode_ != StereoImageMode::kRectified &&
       image_mode_ != StereoImageMode::kRawModel)
@@ -246,6 +302,30 @@ void StereoSequence::Configure(const StereoRigCalibration& calibration) {
         "Rectified image mode is unavailable for fisheye cameras; use --image-mode raw");
   physical_model_is_mono_ = calibration.monocular;
   body_from_camera_ = calibration.body_from_left;
+  rs_spec_ = calibration.rolling_shutter;
+  mask_left_path_ = calibration.mask_left;
+  mask_right_path_ = calibration.mask_right;
+  const auto load_mask = [](const std::filesystem::path& mask_path,
+                            int width, int height) {
+    if (mask_path.empty() || !std::filesystem::exists(mask_path))
+      return cv::Mat();
+    cv::Mat mask = cv::imread(mask_path.string(), cv::IMREAD_GRAYSCALE);
+    if (mask.empty()) return cv::Mat();
+    if (mask.cols != width || mask.rows != height)
+      cv::resize(mask, mask, cv::Size(width, height), 0, 0,
+                 cv::INTER_NEAREST);
+    cv::threshold(mask, mask, 127, 255, cv::THRESH_BINARY);
+    return mask;
+  };
+  left_mask_ = load_mask(mask_left_path_, a.width, a.height);
+  right_mask_ = calibration.monocular
+                    ? cv::Mat()
+                    : load_mask(mask_right_path_, b.width, b.height);
+  if (!left_mask_.empty() || !right_mask_.empty())
+    std::fprintf(stderr,
+                 "[TigerVSLAM INFO] camera masks loaded: left=%s right=%s\n",
+                 left_mask_.empty() ? "none" : "yes",
+                 right_mask_.empty() ? "none" : "yes");
   physical_model_ = calibration.monocular
       ? std::make_shared<StereoModelContext>(a, body_from_camera_)
       : std::make_shared<StereoModelContext>(a, b, body_from_camera_,
@@ -374,12 +454,33 @@ const ImageGeometry& StereoSequence::leftGeometry() const {
 const ImageGeometry& StereoSequence::rightGeometry() const {
   return *right_geometry_;
 }
+StereoSequence StereoSequence::WithRollingShutter(
+    std::shared_ptr<const RollingShutterModel> correction) const {
+  if (!correction) throw std::invalid_argument("Missing rolling shutter model");
+  auto result = *this;
+  result.rs_correction_ = std::move(correction);
+  auto corrected = std::make_shared<StereoModelContext>(*model());
+  corrected->rolling_shutter_ = true;
+  if (image_mode_ == StereoImageMode::kRawModel)
+    result.physical_model_ = corrected;
+  else
+    result.rectified_model_ = corrected;
+  return result;
+}
+
 StereoImages StereoSequence::Read(int index) const {
-  timestamps_.at(index);
+  const auto stamp = timestamps_.at(index);
   auto input = loader_(index);
   const cv::Size size(physical_model_->width(), physical_model_->height());
   input.left = NormalizeSensorImage(input.left, size);
   if (!monocular()) input.right = NormalizeSensorImage(input.right, size);
+  input.left_mask = left_mask_;
+  input.right_mask = right_mask_;
+  if (rs_correction_ && rs_correction_->Covered(stamp)) {
+    rs_correction_->Correct(0, stamp, input.left, input.left_mask);
+    if (!monocular())
+      rs_correction_->Correct(1, stamp, input.right, input.right_mask);
+  }
   if (image_mode_ == StereoImageMode::kRawModel) return input;
   StereoImages result;
   cv::remap(input.left, result.left, left_x_, left_y_, cv::INTER_LINEAR);
@@ -387,6 +488,14 @@ StereoImages StereoSequence::Read(int index) const {
     cv::remap(input.right, result.right, right_x_, right_y_, cv::INTER_LINEAR);
   result.left_exposure_seconds = input.left_exposure_seconds;
   result.right_exposure_seconds = input.right_exposure_seconds;
+  if (rs_correction_ && !input.left_mask.empty())
+    cv::remap(input.left_mask, result.left_mask, left_x_, left_y_, cv::INTER_NEAREST);
+  else
+    result.left_mask = input.left_mask;
+  if (rs_correction_ && !input.right_mask.empty())
+    cv::remap(input.right_mask, result.right_mask, right_x_, right_y_, cv::INTER_NEAREST);
+  else
+    result.right_mask = input.right_mask;
   return result;
 }
 }  // namespace keyframe

@@ -4,6 +4,8 @@
 #include <ceres/rotation.h>
 
 #include <Eigen/Geometry>
+
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -14,6 +16,52 @@
 
 namespace keyframe {
 namespace {
+// q maps the body into the world. A left increment around world +Z
+// preserves q^-1 * g for every node, including vertical camera views.
+class YawParameterization final : public ceres_compat::CustomParameterization {
+ public:
+#if CERES_VERSION_MAJOR >= 2
+  int AmbientSize() const override { return 4; }
+  int TangentSize() const override { return 1; }
+  bool PlusJacobian(const double* q, double* j) const override {
+    Jacobian(q, j);
+    return true;
+  }
+  bool Minus(const double* y, const double* x, double* delta) const override {
+    const double inverse[4] = {x[0], -x[1], -x[2], -x[3]};
+    double relative[4];
+    ceres::QuaternionProduct(y, inverse, relative);
+    delta[0] = 2. * std::atan2(relative[3], relative[0]);
+    return true;
+  }
+  bool MinusJacobian(const double*, double* j) const override {
+    j[0] = 1.;
+    return true;
+  }
+#else
+  int GlobalSize() const override { return 4; }
+  int LocalSize() const override { return 1; }
+  bool ComputeJacobian(const double* q, double* j) const override {
+    Jacobian(q, j);
+    return true;
+  }
+#endif
+  bool Plus(const double* q, const double* delta, double* output) const override {
+    const double h = .5 * delta[0];
+    const double yaw[4] = {std::cos(h), 0., 0., std::sin(h)};
+    ceres::QuaternionProduct(yaw, q, output);
+    return true;
+  }
+
+ private:
+  static void Jacobian(const double* q, double* j) {
+    j[0] = -.5 * q[3];
+    j[1] = -.5 * q[2];
+    j[2] =  .5 * q[1];
+    j[3] =  .5 * q[0];
+  }
+};
+
 struct GraphNode {
   std::array<double, 3> center{};
   std::array<double, 4> camera_to_world{};  // Ceres order: w, x, y, z.
@@ -32,8 +80,24 @@ void ValidatePose(const CameraPose& pose, const char* description) {
                                 " pose in stereo pose graph");
 }
 
+// Freeze the measured tilt at both endpoints of a gravity graph. The
+// nearest admissible relative rotation is a twist about world +Z. Solving
+// in the world basis works even for a vertical optical axis and avoids
+// extracting Euler headings. Tilt is checked by the loop verifier. Its
+// irreducible error must not dilute the Huber weight on xyz and yaw.
+Matrix3 GravityRelativeRotation(const Matrix3& from, const Matrix3& to,
+                                const Matrix3& measurement) {
+  const Matrix3 delta = from.transpose() * measurement * to;
+  const double x = delta(0, 0) + delta(1, 1);
+  const double y = delta(1, 0) - delta(0, 1);
+  if (std::hypot(x, y) < 1.e-10)
+    throw std::invalid_argument("Ambiguous yaw for opposite gravity directions");
+  const auto yaw = Eigen::AngleAxisd(std::atan2(y, x), Vector3::UnitZ());
+  return from * yaw.toRotationMatrix() * to.transpose();
+}
+
 struct RelativePoseResidual {
-  explicit RelativePoseResidual(const StereoPoseGraphEdge& edge)
+  RelativePoseResidual(const StereoPoseGraphEdge& edge, const Matrix3& rotation)
       : translation(edge.measurement.translation) {
     for (size_t axis = 0; axis < sqrt_information.size(); ++axis) {
       sqrt_information[axis] =
@@ -42,7 +106,7 @@ struct RelativePoseResidual {
               : 1.0 / (axis < 3 ? edge.translation_sigma_m
                                 : edge.rotation_sigma_rad);
     }
-    const Eigen::Quaterniond measured(edge.measurement.rotation);
+    const Eigen::Quaterniond measured(rotation);
     measured_inverse = {measured.w(), -measured.x(), -measured.y(),
                         -measured.z()};
   }
@@ -171,18 +235,8 @@ void ValidateGraph(const std::vector<CameraPose>& initial,
   if (std::find(reached.begin(), reached.end(), false) != reached.end())
     throw std::invalid_argument("Stereo pose graph must be connected");
 }
-}  // namespace
-
-StereoPoseGraphResult OptimizeStereoPoseGraph(
-    const std::vector<CameraPose>& initial,
-    const std::vector<StereoPoseGraphEdge>& edges, int iterations,
-    const std::function<void()>& checkpoint,
-    const std::function<void(int, int)>& progress) {
-  return OptimizeStereoPoseGraph(initial, edges, iterations, checkpoint,
-                                 progress, 0.0);
-}
-
-StereoPoseGraphResult OptimizeStereoPoseGraph(
+StereoPoseGraphResult SolvePoseGraph(
+    LoopModel model,
     const std::vector<CameraPose>& initial,
     const std::vector<StereoPoseGraphEdge>& edges, int iterations,
     const std::function<void()>& checkpoint,
@@ -223,13 +277,20 @@ StereoPoseGraphResult OptimizeStereoPoseGraph(
   ceres::Problem problem;
   for (auto& node : nodes) {
     problem.AddParameterBlock(node.center.data(), 3);
-    problem.AddParameterBlock(node.camera_to_world.data(), 4,
-                              new ceres::QuaternionParameterization);
+    problem.AddParameterBlock(node.camera_to_world.data(), 4);
+    ceres_compat::SetManifold(
+        problem, node.camera_to_world.data(),
+        model == LoopModel::kGravity4DoF ? new YawParameterization
+                                         : ceres_compat::Quaternion());
   }
   for (const auto& edge : edges) {
+    Matrix3 rotation = edge.measurement.rotation;
+    if (model == LoopModel::kGravity4DoF)
+      rotation = GravityRelativeRotation(initial[edge.from].rotation,
+                                         initial[edge.to].rotation, rotation);
     auto* cost =
         new ceres::AutoDiffCostFunction<RelativePoseResidual, 6, 3, 4, 3, 4>(
-            new RelativePoseResidual(edge));
+            new RelativePoseResidual(edge, rotation));
     ceres::LossFunction* loss = edge.loop ? new ceres::HuberLoss(3.0) : nullptr;
     problem.AddResidualBlock(cost, loss, nodes[edge.from].center.data(),
                              nodes[edge.from].camera_to_world.data(),
@@ -291,5 +352,35 @@ StereoPoseGraphResult OptimizeStereoPoseGraph(
   result.poses = std::move(optimized);
   result.usable = true;
   return result;
+}
+}  // namespace
+
+StereoPoseGraphResult OptimizeStereoPoseGraph(
+    const std::vector<CameraPose>& initial,
+    const std::vector<StereoPoseGraphEdge>& edges, int iterations,
+    const std::function<void()>& checkpoint,
+    const std::function<void(int, int)>& progress) {
+  return OptimizeStereoPoseGraph(initial, edges, iterations, checkpoint,
+                                 progress, 0.0);
+}
+
+StereoPoseGraphResult OptimizeStereoPoseGraph(
+    const std::vector<CameraPose>& initial,
+    const std::vector<StereoPoseGraphEdge>& edges, int iterations,
+    const std::function<void()>& checkpoint,
+    const std::function<void(int, int)>& progress, double time_budget_ms) {
+  return SolvePoseGraph(LoopModel::kSE3, initial, edges, iterations, checkpoint,
+                        progress, time_budget_ms);
+}
+
+StereoPoseGraphResult OptimizeMetricPoseGraph(
+    const std::vector<CameraPose>& initial,
+    const std::vector<StereoPoseGraphEdge>& edges, LoopModel model,
+    int iterations, const std::function<void()>& checkpoint,
+    double time_budget_ms) {
+  if (model != LoopModel::kGravity4DoF && model != LoopModel::kSE3)
+    throw std::invalid_argument("Invalid metric loop model");
+  return SolvePoseGraph(model, initial, edges, iterations, checkpoint, {},
+                        time_budget_ms);
 }
 }  // namespace keyframe

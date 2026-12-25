@@ -15,10 +15,12 @@ int64_t SteadyNs(std::chrono::steady_clock::time_point t) {
 }  // namespace
 
 ImuPlayback::ImuPlayback(const ImuData& imu, ImuOdometryCallback publish,
-                         std::function<double()> speed, ImuOdometryCallback record)
+                         std::function<double()> speed, ImuOdometryCallback record,
+                         ClockPolicy policy)
     : imu_(imu),
       packets_(imu.packets()),
       speed_(std::move(speed)),
+      policy_(policy),
       subscriber_(std::move(publish)),
       recorder_(std::move(record)) {
   try {
@@ -100,8 +102,10 @@ void ImuPlayback::Invalidate() {
 void ImuPlayback::Correct(int64_t time_ns, const inertial::State& state,
                           uint64_t segment, int64_t end_ns,
                           const std::optional<CameraPose>& rebase,
-                          const ImuDisplayAnchor& display) {
-  ImuPropagation candidate{imu_.At(time_ns), state};
+                          const ImuDisplayAnchor& display,
+                          const Matrix3& gyro_response,
+                          const CameraPose& loop_correction) {
+  ImuPropagation candidate{imu_.At(time_ns), state, gyro_response};
   if (!candidate.Valid()) throw std::logic_error("Invalid IMU playback state");
   size_t cursor = std::upper_bound(
       packets_.begin(), packets_.end(), time_ns,
@@ -111,12 +115,16 @@ void ImuPlayback::Correct(int64_t time_ns, const inertial::State& state,
   if (stopping_ || segment < segment_ ||
       (segment == segment_ && propagation_ && time_ns <= anchor_))
     return;
-  if (!propagation_ || segment != segment_) {
+  // A visual-only window rebuild can leave the packet clock running.
+  // Reintegrate to its head without rewinding deadlines or republishing.
+  const bool continuous = propagation_ && time_ns > anchor_ && cursor <= next_;
+  bool reanchored = false;
+  if (!propagation_ || (segment != segment_ && !continuous)) {
     frame_ = {};
     latest_.reset();
     segment_ = segment;
     next_ = cursor;
-    requested_ = clock_ns_ = time_ns;
+    requested_ = lookahead_ns_ = clock_ns_ = time_ns;
     deadline_ = Clock::now();
   } else {
     // Immutable input allows arbitrarily late corrections without locking
@@ -147,12 +155,23 @@ void ImuPlayback::Correct(int64_t time_ns, const inertial::State& state,
     }
     if (cursor > next_)
       throw std::logic_error("IMU correction ahead of packet clock");
+    if (segment != segment_) {
+      // Both cursors now describe the same instant, even for a late solve.
+      // Keep the odometry pose continuous. The gravity pose still carries
+      // the complete correction and the segment marker remains visible.
+      reanchored = candidate.AlignOutput(*propagation_, frame_);
+      if (!reanchored) frame_ = {};
+      segment_ = segment;
+      latest_.reset();
+    }
   }
   // Install navigation, gravity rebase and display anchor as one revision.
   propagation_ = candidate;
   ++revision_;
-  if (rebase) frame_.Rebase(*rebase, std::max(time_ns, last_sent_));
+  if (rebase && !reanchored)
+    frame_.Rebase(*rebase, std::max(time_ns, last_sent_));
   display_ = display;
+  loop_correction_ = loop_correction;
   anchor_ = time_ns;
   end_ = end_ns;
   changed_.notify_all();
@@ -173,9 +192,42 @@ int64_t ImuPlayback::PredictionAgeNs() const {
   return propagation_ ? std::max<int64_t>(0, last_sent_ - anchor_) : 0;
 }
 
-void ImuPlayback::WaitForImage(int64_t time_ns) {
+void ImuPlayback::WaitForImage(int64_t time_ns, int64_t horizon_ns,
+                               bool pace_startup) {
   std::unique_lock<std::mutex> lock(mutex_);
+  // The IMU worker has nothing to propagate until Correct() receives the
+  // first metric state. Use the actual selected timestamps in the meantime.
+  // Correct() resets the clock, so the two pacing mechanisms never overlap.
+  if (pace_startup && policy_ == ClockPolicy::kImageSynchronized &&
+      !propagation_ && !last_sent_) {
+    const auto previous = requested_;
+    const auto base = deadline_;
+    while (!error_ && !stopping_ && !propagation_) {
+      const auto now = Clock::now();
+      const double speed = speed_ ? speed_() : 1.;
+      if (!std::isfinite(speed))
+        throw std::invalid_argument("Nonfinite image playback rate");
+      if (base == Clock::time_point{} || speed <= 0 || time_ns <= previous ||
+          time_ns - previous > 250000000) {
+        deadline_ = now;
+        break;
+      }
+      const auto period = std::chrono::nanoseconds(
+          std::llround((time_ns - previous) / speed));
+      const auto due = base + period;
+      if (now >= due) {
+        // Until the first metric state, a slow visual initialization
+        // frame must not delay every later exposure by the same amount.
+        // Keep the selected camera clock during short overruns. Rebase
+        // after a long pause, without changing the IMU packet clock below.
+        deadline_ = now - due > std::chrono::seconds(1) ? now : due;
+        break;
+      }
+      changed_.wait_until(lock, std::min(due, now + kControlPoll));
+    }
+  }
   requested_ = time_ns;
+  lookahead_ns_ = std::max(time_ns, horizon_ns);
   changed_.notify_all();
   changed_.wait(lock, [&] {
     return error_ || stopping_ || !propagation_ || next_ == packets_.size() ||
@@ -197,7 +249,14 @@ void ImuPlayback::Run() {
       const double speed = speed_ ? speed_() : 1.;
       if (!std::isfinite(speed))
         throw std::invalid_argument("Nonfinite IMU playback rate");
-      // Only explicit pause/step or unpaced file playback is camera driven.
+      // A bounded lead lets the packet clock run during image processing.
+      // Correct() replays a late anchor internally, with no duplicate output.
+      const auto limit = speed > 0 ? lookahead_ns_ : requested_;
+      if (policy_ == ClockPolicy::kImageSynchronized &&
+          packet.timestamp > std::max(requested_, limit)) {
+        changed_.wait(lock);
+        continue;
+      }
       if (speed <= 0 && packet.timestamp > requested_) {
         changed_.wait_for(lock, kControlPoll);
         deadline_ = Clock::now();
@@ -232,6 +291,7 @@ void ImuPlayback::Run() {
       }
       const auto raw = propagation_->Sample(anchor_, segment_);
       auto sample = frame_.Project(raw);
+      sample.Reexpress(loop_correction_);
       sample.reference_frame = display_.frame;
       sample.reference_from_body =
           Compose(display_.camera_from_gravity, raw.odom_from_body);

@@ -39,6 +39,13 @@ StereoPoseGraphResult OptimizeStereoPoseGraph(
     const std::vector<StereoPoseGraphEdge>& edges, int iterations,
     const std::function<void()>& checkpoint,
     const std::function<void(int, int)>& progress, double time_budget_ms);
+// Each pose maps gravity-aligned world coordinates into the body. The
+// relative measurement maps the target body into the source body.
+StereoPoseGraphResult OptimizeMetricPoseGraph(
+    const std::vector<CameraPose>& initial,
+    const std::vector<StereoPoseGraphEdge>& edges, LoopModel model,
+    int iterations = 20, const std::function<void()>& checkpoint = {},
+    double time_budget_ms = 0.);
 }  // namespace keyframe
 
 #endif

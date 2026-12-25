@@ -61,6 +61,51 @@ void PreferReliableStereo(bool raw) {
             owner.Read().points.size() == 60,
         "weak stereo vetoed a recovery keyframe or entered the map");
 }
+void SparseStereoRefill() {
+  // Exercise the admission boundary itself. Two new good depths can
+  // complement a surviving visual pose. Neither creates the pose.
+  const auto check = [](int tracked, int strong, int weak, bool vi,
+                        bool history, const char* status, bool expected) {
+    Fixture fixture;
+    fixture.config.stereo_depth_filter = true;
+    fixture.config.weak_depth_rescue = true;
+    if (vi) fixture.config.online_vislam = PreintegrationMethod::kTangent;
+    fixture.config.multiview_odometry = history;
+    LocalMappingBackend owner(fixture.camera, fixture.config, fixture.session,
+                              fixture.factory);
+    fixture.Initialize(owner);
+    auto proposal = fixture.Proposal(owner.CurrentToken(), strong);
+    proposal.frame.status = status;
+    const auto& previous = owner.Read().frames.back().observations;
+    proposal.frame.observations.assign(previous.end() - tracked, previous.end());
+    for (int i = 0; i < weak; ++i) {
+      const Vector3 p(i + 1., -1., 25.);
+      const auto& rig = fixture.factory->geometry()->workingModel()->rig();
+      Eigen::Vector2d a, b;
+      Check(rig.ProjectLeft(p, a) && rig.ProjectRight(p, b), "weak seed");
+      proposal.seeds.push_back({{-1, {float(a.x()), float(a.y())},
+                                 float(b.x()), float(b.y())}, p});
+    }
+    const auto ticket = owner.Admit(std::move(proposal)).ticket;
+    Check(ticket.has_value(), "sparse proposal unexpectedly rejected");
+    try {
+      const auto& frame = owner.Process(*ticket);
+      Check(expected && frame.observations.size() == size_t(tracked + strong + weak),
+            "invalid sparse keyframe promotion");
+      Consistent(owner, 30 + strong + weak, 2);
+    } catch (const InsufficientKeyframeSupport&) {
+      Check(!expected, "useful stereo refill discarded");
+      Consistent(owner, 30, 1);
+    }
+  };
+  check(16, 2, 0, true, true, "tracking", true);
+  check(16, 1, 1, true, true, "tracking", false);
+  check(15, 2, 0, true, true, "tracking", false);
+  check(14, 4, 0, true, true, "tracking", false);
+  check(16, 2, 0, true, true, "imu_supported", false);
+  check(16, 2, 0, true, false, "tracking", false);
+  check(16, 2, 0, false, false, "tracking", false);
+}
 void WeakDepthRescue(bool raw) {
   Fixture fixture(raw);
   fixture.config.cross_keyframe_landmarks = false;
@@ -321,6 +366,7 @@ int main() {
     DelayedRelocalizerIndex();
     PreferReliableStereo(false);
     PreferReliableStereo(true);
+    SparseStereoRefill();
     WeakDepthRescue(false);
     WeakDepthRescue(true);
     AtomicBirth(false);

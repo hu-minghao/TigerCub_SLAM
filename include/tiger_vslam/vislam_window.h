@@ -21,12 +21,14 @@ class ImuEdgeCache {
  public:
   const Preintegration& Get(const std::vector<ImuSample>& samples,
                             const ImuNoise& noise, PreintegrationMethod method,
-                            const Bias& bias, bool* reused = nullptr);
+                            const Bias& bias, bool* reused = nullptr,
+                            const Matrix3& gyro_response = Matrix3::Identity());
  private:
   struct Entry {
     std::vector<ImuSample> samples;
     ImuNoise noise;
     PreintegrationMethod method;
+    Matrix3 gyro_response;
     Preintegration delta;
   };
   std::shared_ptr<const Entry> entry_;
@@ -46,6 +48,10 @@ struct WindowFrame {
     integration = {};
   }
   std::unordered_set<uint64_t> absorbed, rejected;
+  // Age ordinary views by accepted observations. Unobserved images still
+  // advance the IMU clock, but cannot replace real visual constraints.
+  int visual_index = -1;
+  int VisualIndex() const { return visual_index < 0 ? id : visual_index; }
 };
 uint64_t MeasurementKey(const Observation& obs);
 // One set of corrections relative to the same rig throughout a segment.
@@ -100,6 +106,12 @@ struct WindowTrack {
            std::any_of(boundary.begin(), boundary.end(), stereo);
   }
 };
+// Right perturbation of T_WBi^-1 T_WBj in Bj, ordered [metres, radians].
+using RelativeCovariance = Eigen::Matrix<double, 6, 6>;
+struct RelativeMotionReport {
+  int from = -1, to = -1;
+  std::optional<RelativeCovariance> covariance;
+};
 struct WindowGeometry {
   const StereoFactorFactory* factory = nullptr;
   CameraPose body_from_camera;
@@ -111,6 +123,7 @@ struct WindowGeometry {
                 const std::deque<WindowFrame>& live) const;
   void SelectBoundary(WindowTrack& track, const State& latest, size_t room);
   std::vector<State> solved;  // includes the departing frame for writeback
+  RelativeMotionReport* relative = nullptr;  // Optional, joint solves only.
 };
 // Count fractional periods on the sensor clock. Taking a frame never
 // discards the remainder (20 Hz input and 15 Hz target give 3 of every 4).
@@ -192,7 +205,8 @@ struct VislamWindow {
              double time_budget_ms = 0,
              const std::function<void()>& checkpoint = {},
              WindowUpdate update = WindowUpdate::kJoint,
-             int backend_threads = 1);
+             int backend_threads = 1,
+             const Matrix3& gyro_response = Matrix3::Identity());
 };
 
 // Keep alternative checkpoints for a gravity refit. Each one summarizes

@@ -1,8 +1,20 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace keyframe::inertial {
+// Let an independent packet clock cover one late image. The frontend
+// still waits for each exposure in order. No packet from a future time
+// is passed to a visual prediction or fused into that exposure.
+inline int64_t ReplayHorizon(int64_t now, int64_t next, int64_t last) {
+  if (next <= now || last <= now || next > last) return now;
+  const int64_t period = next - now;
+  constexpr int64_t limit = 100000000;
+  if (period > limit) return now;
+  return now + std::min({2 * period, limit, last - now});
+}
+
 // Tracking owns this state. Read only during the mapping handoff.
 struct FisheyeLoad {
   bool behind = false;

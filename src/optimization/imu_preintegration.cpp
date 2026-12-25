@@ -66,10 +66,25 @@ void Whiten(Joint& p, Preintegration& result) {
   result.information = llt.matrixL().solve(Joint::Identity());
 }
 
+// G differentiates the discrete step with respect to calibrated omega.
+// Each row of M sees the same uncorrected sample (gyro - bg). Transform
+// G to the input axes only *after* updating the response derivative.
+void ApplyResponse(const Matrix3& response, const Vector3& rate,
+                   const Motion& f, Input& g, GyroResponseJacobian* jacobian) {
+  if (jacobian) {
+    *jacobian = (f * *jacobian).eval();
+    for (int k = 0; k < 3; ++k)
+      jacobian->middleCols<3>(3 * k).noalias() += g.col(k) * rate.transpose();
+  }
+  g.leftCols<3>() = (g.leftCols<3>() * response).eval();
+}
+
 Preintegration Integrate(const std::vector<ImuSample>& samples,
                          const ImuNoise& noise,
                          const Eigen::Matrix<double, 6, 1>& bias,
-                         bool covariance) {
+                         bool covariance, const Matrix3* response = nullptr,
+                         GyroResponseJacobian* jacobian = nullptr) {
+  if (jacobian) jacobian->setZero();
   if (samples.size() < 2)
     throw std::runtime_error("Insufficient preintegration samples");
   Preintegration result;
@@ -79,8 +94,9 @@ Preintegration Integrate(const std::vector<ImuSample>& samples,
     const double dt = (samples[i].timestamp - samples[i - 1].timestamp) * 1e-9;
     if (dt <= 0 || dt > .02)
       throw std::runtime_error("IMU gap or unordered preintegration samples");
-    const Vector3 gyro =
+    const Vector3 rate =
         .5 * (samples[i - 1].gyro + samples[i].gyro) - bias.head<3>();
+    const Vector3 gyro = response ? *response * rate : rate;
     const Vector3 acceleration =
         .5 * (samples[i - 1].acceleration + samples[i].acceleration) -
         bias.tail<3>();
@@ -104,6 +120,10 @@ Preintegration Integrate(const std::vector<ImuSample>& samples,
           -.25 * r * Skew(acceleration) * midpoint_jacobian * dt * dt * dt;
       g.block<3, 3>(3, 3) = r * dt;
       g.block<3, 3>(6, 3) = .5 * r * dt * dt;
+      if (response) {
+        ApplyResponse(*response, rate, f, g, jacobian);
+        result.bias_jacobian = (f * result.bias_jacobian - g).eval();
+      }
       Advance(p, f, g, noise, dt);
     }
     result.position += result.velocity * dt + .5 * r * acceleration * dt * dt;
@@ -136,9 +156,12 @@ Preintegration Preintegrate(const std::vector<ImuSample>& samples,
   return result;
 }
 
-Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
-                                   const ImuNoise& noise,
-                                   const Eigen::Matrix<double, 6, 1>& bias) {
+namespace {
+Preintegration Tangent(const std::vector<ImuSample>& samples,
+                       const ImuNoise& noise,
+                       const Eigen::Matrix<double, 6, 1>& bias,
+                       const Matrix3* response, GyroResponseJacobian* jacobian) {
+  if (jacobian) jacobian->setZero();
   if (samples.size() < 2) throw std::runtime_error("Insufficient IMU samples");
   Preintegration result;
   result.bias = bias;
@@ -148,8 +171,9 @@ Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
     const double dt = (samples[i].timestamp - samples[i - 1].timestamp) * 1e-9;
     if (dt <= 0 || dt > .02)
       throw std::runtime_error("IMU gap or unordered samples");
-    const Vector3 w =
+    const Vector3 rate =
         .5 * (samples[i].gyro + samples[i - 1].gyro) - bias.head<3>();
+    const Vector3 w = response ? *response * rate : rate;
     const Vector3 a =
         .5 * (samples[i].acceleration + samples[i - 1].acceleration) -
         bias.tail<3>();
@@ -190,24 +214,54 @@ Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
     g.block<3, 3>(6, 0) = dw * (.5 * dt * dt);
     g.block<3, 3>(3, 3) = r * dt;
     g.block<3, 3>(6, 3) = r * (.5 * dt * dt);
+    if (response) ApplyResponse(*response, rate, f, g, jacobian);
     result.bias_jacobian = (f * result.bias_jacobian - g).eval();
     Advance(p, f, g, noise, dt);
     result.position += result.velocity * dt + .5 * r * a * dt * dt;
     result.velocity += r * a * dt;
     theta += inverse * w * dt;
-    if (!theta.allFinite() || theta.norm() >= std::acos(-1.))
-      throw std::runtime_error("IMU rotation outside tangent chart");
+    if (!theta.allFinite() || w.squaredNorm() * dt * dt >= 9.)
+      throw std::runtime_error("Invalid IMU rotation increment");
+    // A sparse keyframe edge may span a half-turn even when every sample
+    // is valid. Reintegrate that edge on SO(3) before the log chart wraps.
+    // This recomputes the full covariance and both bias Jacobians in the
+    // same right perturbation used by the motion factor.
+    if (theta.squaredNorm() >= 9.) {
+      if (response)
+        return Integrate(samples, noise, bias, true, response, jacobian);
+      return Preintegrate(samples, noise, bias);
+    }
     result.dt += dt;
   }
   result.rotation = Exp(theta);
   // The shared residual uses right rotation perturbations, not additive
   // rotation-vector errors. Transport all off-diagonal blocks as well.
   const Matrix3 transport = RightJacobian(theta);
+  if (jacobian)
+    jacobian->topRows<3>() = (transport * jacobian->topRows<3>()).eval();
   result.bias_jacobian.topRows<3>() =
       (transport * result.bias_jacobian.topRows<3>()).eval();
   p.topRows<3>() = (transport * p.topRows<3>()).eval();
   p.leftCols<3>() = (p.leftCols<3>() * transport.transpose()).eval();
   Whiten(p, result);
   return result;
+}
+}  // namespace
+
+Preintegration TangentPreintegrate(const std::vector<ImuSample>& samples,
+                                   const ImuNoise& noise,
+                                   const Eigen::Matrix<double, 6, 1>& bias) {
+  return Tangent(samples, noise, bias, nullptr, nullptr);
+}
+
+Preintegration PreintegrateWithGyroResponse(
+    const std::vector<ImuSample>& samples, const ImuNoise& noise,
+    const Eigen::Matrix<double, 6, 1>& bias, PreintegrationMethod method,
+    const Matrix3& response, GyroResponseJacobian* jacobian) {
+  if (!response.allFinite() || !(response.determinant() > 0.))
+    throw std::invalid_argument("Invalid gyroscope response");
+  if (method == PreintegrationMethod::kTangent)
+    return Tangent(samples, noise, bias, &response, jacobian);
+  return Integrate(samples, noise, bias, true, &response, jacobian);
 }
 }  // namespace keyframe

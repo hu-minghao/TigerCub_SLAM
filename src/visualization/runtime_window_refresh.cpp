@@ -233,6 +233,50 @@ void RuntimeWindow::UpdateDiagnostics(const RuntimeSnapshot* snapshot) {
   backend_tasks_->setToolTip(details);
 }
 
+void RuntimeWindow::RecordPaint(const RuntimeSnapshot& s, double paint_ms) {
+  using Clock = std::chrono::steady_clock;
+  if (s.phase != "tracking" || s.frame < 0) return;
+  if (painted_generation_ != s.generation) {
+    painted_generation_ = s.generation;
+    painted_frame_ = -1;
+    last_paint_ = {};
+    render_clock_.restart();
+    renders_ = 0;
+    const auto path = controller_.DisplayTimingPath();
+    if (display_timing_.is_open()) display_timing_.close();
+    if (!path.empty()) {
+      display_timing_.open(path);
+      display_timing_ << "frame,timestamp_ns,posted_ns,painted_ns,queue_ms,"
+                         "prepare_ms,gui_ms,paint_ms,age_ms,interval_ms,skipped,sample_ms\n";
+    }
+  }
+  // A window exposure, splitter movement or repaint isn't a new camera frame.
+  if (s.frame <= painted_frame_) return;
+  const auto now = Clock::now();
+  const auto ms = [](auto delta) {
+    return std::chrono::duration<double, std::milli>(delta).count();
+  };
+  const auto ns = [](auto t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+  };
+  ++renders_;
+  if (s.display_posted != Clock::time_point{}) {
+    display_age_ms_ = ms(now - s.display_posted);
+    if (display_timing_.is_open()) {
+      display_timing_ << s.frame << ',' << s.timestamp << ',' << ns(s.display_posted)
+                      << ',' << ns(now) << ',' << ms(s.display_started - s.display_posted)
+                      << ',' << ms(s.display_ready - s.display_started) << ','
+                      << ms(now - s.display_ready) << ',' << paint_ms << ','
+                      << display_age_ms_ << ','
+                      << (painted_frame_ < 0 ? 0. : ms(now - last_paint_)) << ','
+                      << (painted_frame_ < 0 ? 0 : s.frame - painted_frame_ - 1) << ','
+                      << s.display_sample_ms << '\n';
+    }
+  }
+  painted_frame_ = s.frame;
+  last_paint_ = now;
+}
+
 void RuntimeWindow::Refresh() {
   UpdateSaveState();
   if (save_status_->toolTip() != save_status_->text())
@@ -266,13 +310,15 @@ void RuntimeWindow::Refresh() {
                           ? QString("暂停在当前帧或优化迭代边界生效。")
                           : QString::fromStdString(state.error));
   if (!snapshot) {
-    if (displayed_) {
-      features_->SetSnapshot(nullptr);
+    if (displayed_ != state.preview) {
+      if (!displayed_ || displayed_->generation != state.generation)
+        preview_clock_.start();
+      displayed_ = state.preview;
+      features_->SetSnapshot(displayed_);
       stereo_->SetSnapshot(nullptr);
       loop_match_view_->SetSnapshot(nullptr);
       trajectory_->SetSnapshot(nullptr);
     }
-    displayed_.reset();
     UpdateDiagnostics(nullptr);
     for (auto* label : {pose_, orientation_, localization_, frame_, statistics_,
                         map_counts_, performance_})
@@ -282,21 +328,26 @@ void RuntimeWindow::Refresh() {
     displacement_bar_->SetValue(0, 2.0, false);
     rotation_bar_->SetValue(0, 30.0, false);
     loop_view_->SetSnapshot(nullptr);
-    SetBadge(tracking_, "等待图像");
+    const bool initializing = state.preview && !state.finished;
+    SetBadge(tracking_, initializing ? "初始化" : "等待图像");
     translation_rmse_->setText("RMSE  N/A");
     translation_->SetRmseSamples({});
     translation_->SetSecondarySeries({}, {}, "°", QColor("#ff9f43"));
-    phase_->setText("当前估计");
-    final_loop_comparison_->setText("待收尾补检");
+    phase_->setText(initializing ? "单目初始化" : "当前估计");
+    if (initializing)
+      frame_->setText(QString("启动预览 · 第 %1 帧 · %2 s")
+                          .arg(std::max(1, state.preview->stage_progress))
+                          .arg(preview_clock_.elapsed() / 1000));
+    final_loop_comparison_->setText(controller_.vislam() ? "等待 VI 初始化" : "待收尾补检");
     phase_->setToolTip({});
-    progress_->setRange(0, 1);
+    progress_->setRange(0, initializing ? 0 : 1);
     for (auto* plot : {translation_, times_, ate_}) plot->SetSamples({});
     progress_->setValue(0);
     return;
   }
-  if (displayed_ && snapshot->frame != displayed_->frame) ++renders_;
   if (render_clock_.elapsed() >= 1000) {
     render_fps_ = renders_ * 1000.0 / render_clock_.elapsed();
+    if (display_timing_.is_open()) display_timing_.flush();
     renders_ = 0;
     render_clock_.restart();
   }
@@ -305,10 +356,12 @@ void RuntimeWindow::Refresh() {
                             .arg(current.frame_ms, 0, 'f', 1)
                             .arg(current.compute_fps, 0, 'f', 1));
   performance_->setToolTip(
-      QString("单帧耗时 / 计算 FPS；当前显示 %1 FPS。"
-              "\n计算 FPS 不含暂停、限速与显示评价。\n%2")
+      QString("单帧耗时 / 计算 FPS。当前显示 %1 FPS，最近一帧交付到绘制 %2 ms。"
+              "\n计算 FPS 不含暂停、限速与显示评价。\n%3")
           .arg(render_fps_, 0, 'f', 1)
-          .arg(QString::fromStdString(current.metrics.truth_status)));
+          .arg(display_age_ms_, 0, 'f', 1)
+          .arg(QString::fromStdString(current.online_metrics
+              ? current.online_metrics->truth_status : current.metrics.truth_status)));
   if (snapshot == displayed_) return;
   if (snapshot->generation != state.generation) return;
   displayed_ = snapshot;
@@ -321,7 +374,20 @@ void RuntimeWindow::Refresh() {
   const auto phase = PhaseName(s);
   phase_->setText(phase);
   phase_->setToolTip(phase);
-  final_loop_comparison_->setText(FinalLoopText(s));
+  const RuntimeMetrics empty;
+  const auto& metrics = controller_.vislam()
+      ? (s.online_metrics ? *s.online_metrics : empty) : s.metrics;
+  if (controller_.vislam()) {
+    final_loop_comparison_->setText(
+        QString("在线机体 ATE　<b>%1</b>　%2 帧<br/>%3 ATE　%4　%5")
+            .arg(Value(metrics.ate_cm, metrics.ate_valid, "cm", 2))
+            .arg(metrics.covered)
+            .arg(s.final ? "终局相机" : "地图相机")
+            .arg(Value(s.metrics.ate_cm, s.metrics.ate_valid, "cm", 2))
+            .arg(s.relative_scale ? "Sim3" : "SE3"));
+  } else {
+    final_loop_comparison_->setText(FinalLoopText(s));
+  }
   const auto& motion = s.motion;
   pose_->setText(motion.pose_valid ? Coordinates(motion.position, 3) : "—");
   orientation_->setText(motion.pose_valid ? Coordinates(motion.rpy_degrees, 2)
@@ -338,17 +404,17 @@ void RuntimeWindow::Refresh() {
   SetBadge(tracking_, s.relocalized ? "重定位" : TrackingName(s.tracking_state),
            TrackingTone(s));
   tracking_->setToolTip(details);
-  const bool rpe = s.metrics.pairs > 0;
+  const bool rpe = metrics.pairs > 0;
   translation_rmse_->setText(
       QString("平移 RMSE %1 · 旋转 RMSE %2")
-          .arg(Value(s.metrics.translation_cm, rpe, "cm"),
-               Value(s.metrics.rotation_deg, rpe, "°")));
-  translation_->SetSamples(s.metrics.translation_errors);
-  translation_->SetRmseSamples(s.metrics.translation_rmse);
-  translation_->SetSecondarySeries(s.metrics.rotation_errors,
-                                   s.metrics.rotation_rmse, "°",
+          .arg(Value(metrics.translation_cm, rpe, "cm"),
+               Value(metrics.rotation_deg, rpe, "°")));
+  translation_->SetSamples(metrics.translation_errors);
+  translation_->SetRmseSamples(metrics.translation_rmse);
+  translation_->SetSecondarySeries(metrics.rotation_errors,
+                                   metrics.rotation_rmse, "°",
                                    QColor("#ff9f43"));
-  ate_->SetSamples(s.metrics.ate);
+  ate_->SetSamples(metrics.ate);
   times_->SetSamples(s.frame_times);
   const QString ratio =
       s.pose.inputs
@@ -381,7 +447,7 @@ void RuntimeWindow::Refresh() {
           .arg(s.pose.ransac_inliers)
           .arg(s.pose.refined_inliers)
           .arg(QString::fromStdString(s.tracking_status))
-          .arg(s.metrics.covered));
+          .arg(metrics.covered));
   progress_->setToolTip(
       QString("帧 %1/%2 · %3").arg(s.frame + 1).arg(s.total).arg(phase));
   if (s.phase == "final_loop_detection") {

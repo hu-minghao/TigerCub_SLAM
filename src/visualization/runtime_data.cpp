@@ -136,6 +136,13 @@ void RuntimeRecorder::RecordFinalLoopComparison(
                                   scale_align_));
 }
 
+void RuntimeRecorder::RecordOdometry(int64_t stamp, const CameraPose& odom_from_body) {
+  if (!online_.empty() && stamp <= online_.back().timestamp) return;
+  // RuntimePose is sensor-from-world. The first publication is immutable,
+  // including when later loop closures revise the live map.
+  online_.push_back({stamp, Inverse(odom_from_body)});
+}
+
 void RuntimeRecorder::Geometry(
     RuntimeSnapshot& s, const std::vector<StereoFrame>& frames,
     const std::vector<Landmark>& points, const std::vector<int>& keyframes,
@@ -159,6 +166,21 @@ void RuntimeRecorder::Geometry(
     s.metrics.ate = ate_history_;
   } else {
     s.metrics = last_->metrics;
+  }
+  if (!online_.empty()) {
+    if (refresh_metrics || !last_ || !last_->online_metrics) {
+      auto metrics = std::make_shared<RuntimeMetrics>(evaluator_->Evaluate(
+          online_, true, false, RuntimeEvaluator::Target::kBody));
+      // Even a monocular VI solution has metric scale. Keep this graph
+      // independent of the visual map's Sim3 and its terminal replacement.
+      if (metrics->ate_valid && (online_ate_history_.empty() ||
+                                 s.seconds > online_ate_history_.back().seconds))
+        online_ate_history_.push_back({s.seconds, metrics->ate_cm});
+      metrics->ate = online_ate_history_;
+      s.online_metrics = std::move(metrics);
+    } else {
+      s.online_metrics = last_->online_metrics;
+    }
   }
   s.motion = SummarizeMotion(s.trajectory);
   s.associations = BuildRuntimeAssociations(frames, keyframes);
@@ -185,6 +207,8 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(DisplayFrame packet) {
                    packet.diagnostics, packet.map->landmarks, refresh_metrics)
       : BuildFrame(packet.images, frames, {}, {}, packet.diagnostics, {},
                    refresh_metrics);
+  if (refresh_metrics && packet.map)
+    snapshot->display_sample_ms = packet.map->capture_ms;
   evaluated_map_ = std::move(packet.map);
   snapshot->keyframes = static_cast<int>(packet.keyframe_count);
   snapshot->landmarks = static_cast<int>(packet.landmark_count);

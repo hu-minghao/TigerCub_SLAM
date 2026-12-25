@@ -87,12 +87,43 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
                             healthy_config.tracking_budget, *factory);
   FrameTrackingCallbacks healthy_callbacks;
   healthy_callbacks.prepare = [&](StereoFrame& f) { publisher.Stamp(f); };
+  int projection_requests = 0;
+  healthy_callbacks.projection_snapshot = [&] {
+    ++projection_requests;
+    return selected;
+  };
   auto healthy_result = healthy.Process(
       {8, history.back().timestamp + 10000000LL, images, images}, selected,
       healthy_callbacks, telemetry);
   Check(healthy_result.tracking.pose_valid &&
             healthy_result.tracking.frame.observations.size() >= 250,
         "healthy history fixture must have reliable pose and support");
+  Check(!projection_requests, "Healthy tracking requested unused history");
+  auto projection_config = healthy_config;
+  projection_config.local_map_tracking = true;
+  const auto with_projection = [&] {
+    FrameTracker projection(
+        reader.camera(), projection_config, nullptr,
+        mode == StereoImageMode::kRawModel ? reader.model() : nullptr, factory);
+    return projection.Process(
+        {8, history.back().timestamp + 10000000LL, images, images}, selected,
+        healthy_callbacks, telemetry);
+  };
+  Check(with_projection().tracking.pose_valid && projection_requests == 1,
+        "Local projection must load its observations once");
+  auto newer = history_token;
+  ++newer.revision;
+  healthy_callbacks.projection_snapshot = [&] {
+    return BuildLocalMapSnapshot({history, points, keyframes}, newer, {},
+                                 healthy_config.tracking_budget, *factory);
+  };
+  bool rejected = false;
+  try {
+    with_projection();
+  } catch (const std::logic_error&) {
+    rejected = true;
+  }
+  Check(rejected, "Mixed map revisions during lazy projection");
   KeyframePolicy policy(reader.camera(), mode == StereoImageMode::kRawModel
                                              ? reader.model()
                                              : nullptr);

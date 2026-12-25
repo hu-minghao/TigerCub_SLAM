@@ -298,6 +298,53 @@ void RearBearingGeometry() {
         "rear ray raw matching/range must not use positive z gate");
 }
 
+void MaskFiltersTrackedAndSeedPixels() {
+  using namespace keyframe;
+  CameraCalibration calibration{CameraProjection::kPinhole,
+                                640,
+                                480,
+                                {350, 350, 320, 240},
+                                {}};
+  Eigen::Matrix4d left = Eigen::Matrix4d::Identity(), right = left;
+  right(0, 3) = .1;
+  auto context = std::make_shared<StereoModelContext>(
+      calibration, calibration, left, right);
+  cv::Mat image(480, 640, CV_8U), target;
+  for (int y = 0; y < image.rows; ++y)
+    for (int x = 0; x < image.cols; ++x)
+      image.at<unsigned char>(y, x) = cv::saturate_cast<unsigned char>(
+          128 + 70 * std::sin(x * .35) + 60 * std::cos(y * .27));
+  target = image.clone();
+  std::vector<Observation> features;
+  for (int i = 0; i < 40; ++i)
+    features.push_back(
+        {i, {static_cast<float>(70 + 14 * (i % 25)),
+             static_cast<float>(100 + 12 * (i / 25))}});
+  const auto frontend = RawStereoFrontend(context, false, nullptr);
+  const auto all =
+      frontend.Track(image, target, features, 1., {}, nullptr);
+  Check(all.size() == features.size(),
+        "unmasked raw tracking must keep valid tracks");
+  cv::Mat mask = cv::Mat::zeros(image.size(), CV_8UC1);
+  cv::rectangle(mask, cv::Rect(60, 80, 200, 100), cv::Scalar(255),
+                cv::FILLED);
+  const auto masked =
+      frontend.Track(image, target, features, 1., {}, nullptr, mask);
+  Check(!masked.empty() && masked.size() < all.size(),
+        "mask must drop tracks leaving the valid area");
+  for (const auto& observation : masked)
+    Check(mask.at<unsigned char>(cvRound(observation.pixel.y),
+                                 cvRound(observation.pixel.x)) != 0,
+          "tracked pixel outside the camera mask");
+  StereoFrame frame;
+  const cv::Mat zero_mask = cv::Mat::zeros(image.size(), CV_8UC1);
+  Check(DetectStereoSeedCorners(image, frame, 60, {}, &zero_mask).empty(),
+        "seed detection must respect an all-zero camera mask");
+  const cv::Mat open_mask(image.size(), CV_8UC1, cv::Scalar(255));
+  Check(!DetectStereoSeedCorners(image, frame, 60, {}, &open_mask).empty(),
+        "seed detection must work with an all-valid mask");
+}
+
 }  // namespace
 int main() {
   try {
@@ -307,6 +354,7 @@ int main() {
     WeakFrameFindsStereoSeedsOutsideBrightRegion();
     ContextOverridesInvalidNominal();
     InvalidLeftPixelsAreExcluded();
+    MaskFiltersTrackedAndSeedPixels();
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

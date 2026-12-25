@@ -31,6 +31,72 @@ def read_camera_times(dataset):
                          if row and not row[0].startswith("#")], dtype=np.int64)
 
 
+def selected_camera_times(camera, directory, metadata, max_frames=None):
+    """Replay the rate limiter independently, including the final selected exposure."""
+    if max_frames is not None and max_frames <= 0:
+        raise ValueError("Maximum frame count must be positive")
+    hz = metadata.get("image_rate_hz", 0)
+    if not np.isfinite(hz) or hz < 0:
+        raise ValueError("Invalid image rate")
+    if not hz:
+        return camera[:max_frames]
+    if not len(camera) or np.any(np.diff(camera) <= 0):
+        raise ValueError("Invalid camera timestamps")
+    indices = [0]
+    phase = np.longdouble(0)
+    for i, delta in enumerate(np.diff(camera), 1):
+        phase += np.longdouble(delta) * hz / 1_000_000_000
+        if phase >= np.longdouble(".95"):
+            indices.append(i)
+            phase = 0 if phase >= np.longdouble("1.95") else phase - 1
+    expected = camera[indices]
+    with (directory / "image_selection.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    # A prefix run can be scored, but is incomplete unless explicitly requested.
+    if len(rows) != metadata.get("frames") or len(rows) > len(indices):
+        raise ValueError("Image selection length does not match run")
+    for k, row in enumerate(rows):
+        if (int(row["frame"]) != k or int(row["source_frame"]) != indices[k] or
+                int(row["timestamp_ns"]) != expected[k]):
+            raise ValueError(f"Incorrect input image at frame {k}")
+    return expected[:max_frames]
+
+
+def monocular_terminal_times(directory, times, anchor, start, second):
+    """Add only measured startup poses accepted by the retrospective VI graph."""
+    if not 0 <= anchor < start <= second < len(times):
+        raise ValueError("Invalid monocular bootstrap interval")
+    original = np.r_[times[anchor], times[start:]]
+    log = directory / "startup_recovery.csv"
+    if not log.exists():
+        return original
+    seen, added = set(), set()
+    with log.open() as f:
+        for row in csv.DictReader(f):
+            i = int(row["frame"])
+            before, after = float(row["initial_cost"]), float(row["final_cost"])
+            if (i in seen or not 0 <= i < second or i == anchor or
+                    int(row["timestamp_ns"]) != times[i] or
+                    int(row["observations"]) < 30 or int(row["imu_edges"]) <= 0 or
+                    int(row["pixels"]) < 30 or
+                    not np.isfinite([before, after]).all() or not 0 <= after <= before):
+                raise ValueError("Invalid startup VI evidence")
+            seen.add(i)
+            if row["status"] == "mono_backfilled" and i < start:
+                added.add(i)
+            elif row["status"] != "mono_verified" or i < start:
+                raise ValueError("Unexpected startup frame status")
+    for i in added:
+        if i + 1 not in added and i + 1 not in (anchor, start):
+            raise ValueError("Disconnected startup VI recovery")
+    with (directory / "trajectory_imu.csv").open() as f:
+        published = {int(row["timestamp_ns"]) for row in csv.DictReader(f)
+                     if row.get("status") == "mono_backfilled" and row.get("valid") == "1"}
+    if published != {int(times[i]) for i in added}:
+        raise ValueError("Startup evidence and terminal trajectory differ")
+    return np.sort(np.concatenate((original, times[sorted(added)])))
+
+
 def read_estimates(path):
     with Path(path).open() as stream:
         rows = list(csv.DictReader(stream))
@@ -120,6 +186,16 @@ def summarize(errors):
 def relative_errors(times, positions, rotations, truth_positions, truth_rotations,
                     interval_ns=1_000_000_000, tolerance_ns=1_000_000,
                     scale=1.0, segments=None):
+    delta, _, angles = relative_error_vectors(
+        times, positions, rotations, truth_positions, truth_rotations,
+        interval_ns, tolerance_ns, scale, segments)
+    return np.linalg.norm(delta, axis=1), angles
+
+
+def relative_error_vectors(times, positions, rotations, truth_positions, truth_rotations,
+                           interval_ns=1_000_000_000, tolerance_ns=1_000_000,
+                           scale=1.0, segments=None):
+    """Return translation error and truth displacement in each start frame, and angles."""
     ends = np.searchsorted(times, times + interval_ns)
     previous = np.maximum(ends - 1, 0)
     ends = np.minimum(ends, len(times) - 1)
@@ -132,15 +208,14 @@ def relative_errors(times, positions, rotations, truth_positions, truth_rotation
         starts = starts[segments[starts] == segments[ends[starts]]]
     ends = ends[starts]
     if len(starts) == 0:
-        return np.array([]), np.array([])
+        return np.empty((0, 3)), np.empty((0, 3)), np.array([])
     rt = np.swapaxes(truth_rotations[starts], 1, 2)
     re = np.swapaxes(rotations[starts], 1, 2)
     truth_delta = np.einsum("nij,nj->ni", rt, truth_positions[ends] - truth_positions[starts])
     estimate_delta = np.einsum("nij,nj->ni", re, positions[ends] - positions[starts])
-    translation = np.linalg.norm(scale * estimate_delta - truth_delta, axis=1)
     rotation = np.swapaxes(rt @ truth_rotations[ends], 1, 2) @ (re @ rotations[ends])
     angles = np.rad2deg(np.linalg.norm(rotation_from_matrix(rotation).as_rotvec(), axis=1))
-    return translation, angles
+    return scale * estimate_delta - truth_delta, truth_delta, angles
 
 
 def trajectory_alignment(estimate, truth, mono):
@@ -161,16 +236,18 @@ def trajectory_alignment(estimate, truth, mono):
 
 
 def evaluate(dataset, trajectory, *, rpe_interval_ns=1_000_000_000, mono=False,
-             max_frames=None):
-    expected = read_camera_times(dataset)
-    if max_frames is not None:
-        if max_frames <= 0:
-            raise ValueError("Maximum frame count must be positive")
-        expected = expected[:max_frames]
+             max_frames=None, adjacent_interval_ns=50_000_000,
+             timestamp_tolerance_ns=1_000_000):
     times, positions, rotations, valid, statuses = read_estimates(trajectory)
     manifest = Path(trajectory).parent / "run.json"
     metadata = json.loads(manifest.read_text()) if manifest.exists() else {}
     completed = metadata.get("completed", not manifest.exists())
+    camera = read_camera_times(dataset)
+    if metadata.get("image_rate_hz") and metadata.get("mode") == "stereo":
+        with (dataset / "cam1/data.csv").open() as stream:
+            right = {int(r[0]) for r in csv.reader(stream) if r and not r[0].startswith("#")}
+        camera = camera[np.isin(camera, list(right))]
+    expected = selected_camera_times(camera, manifest.parent, metadata, max_frames)
     bootstrap_unposed = 0
     required_times = expected
     if mono and metadata.get("mode") == "monocular" and len(times) >= 2:
@@ -189,9 +266,11 @@ def evaluate(dataset, trajectory, *, rpe_interval_ns=1_000_000_000, mono=False,
     segments = reference_segments(dataset, times[selected])
     t, r = relative_errors(times[selected], positions[selected], rotations[selected],
                            truth_positions, truth_rotations, rpe_interval_ns,
+                           tolerance_ns=timestamp_tolerance_ns,
                            scale=scale, segments=segments)
     t_frame, r_frame = relative_errors(times[selected], positions[selected], rotations[selected],
-                                       truth_positions, truth_rotations, 50_000_000,
+                                       truth_positions, truth_rotations, adjacent_interval_ns,
+                                       tolerance_ns=timestamp_tolerance_ns,
                                        scale=scale, segments=segments)
     ate = np.linalg.norm(aligned - truth_positions, axis=1)
     result = {
@@ -286,6 +365,14 @@ def main():
     parser.add_argument("trajectory", type=Path, help="trajectory.csv from the keyframe executable")
     parser.add_argument("--mono", action="store_true",
                         help="Sim3 (scale) alignment for monocular trajectories")
+    parser.add_argument("--rpe-interval-s", type=float, default=1.0,
+                        help="RPE interval in seconds (default 1.0, EuRoC style)")
+    parser.add_argument("--adjacent-interval-s", type=float, default=0.05,
+                        help="Short-interval RPE in seconds (default 0.05; "
+                             "use ~1/camera_rate for 30 Hz worldcode)")
+    parser.add_argument("--timestamp-tolerance-s", type=float, default=0.001,
+                        help="Pair matching tolerance in seconds (default 0.001; "
+                             "worldcode 30 Hz jitter needs ~0.02)")
     parser.add_argument("--max-frames", type=int,
                         help="Check coverage of the requested input prefix")
     parser.add_argument("--output", type=Path)
@@ -293,7 +380,10 @@ def main():
     parser.add_argument("--plot", type=Path, help="Save trajectory and RPE plots")
     args = parser.parse_args()
     result = evaluate(args.dataset, args.trajectory, mono=args.mono,
-                      max_frames=args.max_frames)
+                      max_frames=args.max_frames,
+                      rpe_interval_ns=int(round(args.rpe_interval_s * 1e9)),
+                      adjacent_interval_ns=int(round(args.adjacent_interval_s * 1e9)),
+                      timestamp_tolerance_ns=int(round(args.timestamp_tolerance_s * 1e9)))
     report = json.dumps(result, indent=2, allow_nan=False)
     if args.output:
         args.output.write_text(report + "\n")

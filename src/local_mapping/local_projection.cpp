@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "../frontend/seeded_flow.h"
 #include "tiger_vslam/keyframe_neighborhood.h"
 #include "tiger_vslam/exposure_temporal_flow.h"
 #include "tiger_vslam/feature_parallel.h"
@@ -111,7 +112,7 @@ int RecentMapTracker::Refine(
     const std::function<void(StereoFrame&)>& prepare,
     TrackingWorkStatistics* statistics,
     const std::unordered_set<int>& excluded_points,
-    PoseDiagnostics* recovery_pose) const {
+    PoseDiagnostics* recovery_pose, size_t host_limit) const {
   if (!factory_ || !prepare)
     throw std::invalid_argument(
         "Local projection requires preparation and bound factory");
@@ -175,13 +176,15 @@ int RecentMapTracker::Refine(
   const auto& images = stereo_pyramids.images();
   const cv::Size window(21, 21);
   constexpr int levels = 3;
-  const cv::TermCriteria criteria(
-      cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 40, .001);
-  // Keep pyramids for the best-ranked raw hosts across recovery attempts.
+  if (host_limit && ranked_hosts.size() > host_limit) {
+    work.skipped_hosts += ranked_hosts.size() - host_limit;
+    ranked_hosts.resize(host_limit);
+  }
+  // Keep pyramids for the best-ranked hosts across recovery attempts.
   // Each entry belongs to its immutable image and expires with it.
   constexpr size_t kCachedHostPyramids = 8;
   const auto cached_end = ranked_hosts.begin() +
-      (context_ ? std::min(ranked_hosts.size(), kCachedHostPyramids) : 0);
+      std::min(ranked_hosts.size(), kCachedHostPyramids);
   for (const auto& [id, cached] : images_)
     if (!cached.pyramid.empty() &&
         std::find(ranked_hosts.begin(), cached_end, id) == cached_end)
@@ -210,10 +213,11 @@ int RecentMapTracker::Refine(
       ++candidates;
       ++work.projection_attempts;
       const Vector3 local = current.pose.Transform(point->position);
-      Eigen::Vector2d left, right;
-      if (!context.rig().ProjectLeft(local, left) ||
-          !context.rig().ProjectRight(local, right) ||
-          !Inside(left, images.left) || !Inside(right, images.right))
+      Eigen::Vector2d left, right(-1., -1.);
+      if (!context.rig().ProjectLeft(local, left) || !Inside(left, images.left))
+        continue;
+      if (!context.monocular() &&
+          (!context.rig().ProjectRight(local, right) || !Inside(right, images.right)))
         continue;
       before.push_back(observation.pixel);
       after.emplace_back(left.x(), left.y());
@@ -223,27 +227,27 @@ int RecentMapTracker::Refine(
     }
     if (!before.empty()) {
       const auto projected = after;
-      std::vector<unsigned char> valid, back;
       stereo_pyramids.BuildLeftIfNeeded();
       const auto& current_pyramid = stereo_pyramids.left_;
       auto& host_pyramid = it < cached_end ? cached.pyramid : scratch_host_pyramid;
       if (it >= cached_end || host_pyramid.empty())
         cv::buildOpticalFlowPyramid(host_image, host_pyramid, window, levels);
-      cv::calcOpticalFlowPyrLK(host_pyramid, current_pyramid, before, after, valid,
-                               cv::noArray(), window, levels, criteria,
-                               cv::OPTFLOW_USE_INITIAL_FLOW);
+      const auto valid = SeededFlow(host_pyramid, current_pyramid,
+                                    before, after, parallel_);
       std::vector<size_t> reverse_indices;
       std::vector<cv::Point2f> reverse_from, reverse;
+      // At recovery the seed is an inertial prediction across an outage.
+      // It need not be accurate to two pixels. Still require reverse flow,
+      // the perspective patch check and the independent robust pose solve.
+      const double search = recovery_pose && context.monocular() ? 10. : 2.;
       for (size_t i = 0; i < ids.size(); ++i)
-        if (valid[i] && !(cv::norm(after[i] - projected[i]) > 2)) {
+        if (valid[i] && cv::norm(after[i] - projected[i]) <= search) {
           reverse_indices.push_back(i);
           reverse_from.push_back(after[i]);
           reverse.push_back(before[i]);
         }
-      if (!reverse.empty())
-        cv::calcOpticalFlowPyrLK(current_pyramid, host_pyramid, reverse_from,
-                                 reverse, back, cv::noArray(), window, levels, criteria,
-                                 cv::OPTFLOW_USE_INITIAL_FLOW);
+      const auto back = SeededFlow(current_pyramid, host_pyramid,
+                                   reverse_from, reverse, parallel_);
       std::vector<unsigned char> flow_ok(ids.size(), 0), accepted(ids.size(), 0);
       for (size_t j = 0; j < reverse_indices.size(); ++j) {
         const size_t i = reverse_indices[j];
@@ -279,13 +283,13 @@ int RecentMapTracker::Refine(
         if (accepted[i])
           observations.push_back({ids[i], after[i], right_predictions[i].x,
                                   right_predictions[i].y});
-      frontend.MatchStereo(stereo_pyramids, observations);
+      if (!context.monocular()) frontend.MatchStereo(stereo_pyramids, observations);
       for (const auto& observation : observations) {
         if (added.size() >= addition_cap) {
           work.truncated = true;
           break;
         }
-        if ((!recovery_pose && observation.right < 0) ||
+        if ((!context.monocular() && !recovery_pose && observation.right < 0) ||
             !present.insert(observation.point).second)
           continue;
         merged.observations.push_back(observation);

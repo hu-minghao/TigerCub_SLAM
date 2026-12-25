@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <unordered_set>
 
+#include "tiger_vslam/depth_loss.h"
+#include "tiger_vslam/landmark_quality.h"
 #include "vislam_factors.h"
 
 namespace keyframe::inertial {
@@ -79,7 +81,9 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
                  const std::vector<size_t>& drops,
                  const std::vector<ceres::ResidualBlockId>& previous,
                  const std::vector<TrackRows>& tracks,
-                 const std::vector<MotionRows>& motion) {
+                 const std::vector<MotionRows>& motion,
+                 const WindowGeometry* mono) {
+  const bool deferred = mono && window.stats.latest_only;
   auto& frames = window.frames;
   ceres::Problem::EvaluateOptions options;
   const size_t compact = window.PoseOnlyCount();
@@ -149,6 +153,23 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
     for (int j = 0; j < 7; ++j) dest_col.push_back(keep_col++);
   }
   if (keep_col != cols || motion_col != eliminate) return false;
+  // Conditional monocular solves omit constant historical pixels. Restore
+  // only departing fixed-point rows and every view of each retiring XYZ.
+  const auto materialize = [&](const TrackRows& rows, size_t j) {
+    if (rows.rows[j]) return rows.rows[j];
+    auto& track = *rows.track;
+    const auto& [i, obs] = track.observations[j];
+    return problem.AddResidualBlock(
+        PixelCost(*mono, obs), DepthWeightedHuber(2.5, track.depth_information),
+        frames.at(i).state.pose.data(), track.position.data());
+  };
+  if (deferred) {
+    for (const auto& t : tracks) {
+      if (!t.track->fixed) continue;
+      for (size_t j = 0; j < t.rows.size(); ++j)
+        if (departing[t.track->observations[j].first]) materialize(t, j);
+    }
+  }
   // For an interior removal both adjacent IMU factors go into the same
   // prior. Never also add a re-integrated edge across this interval.
   // Adjacent departures can share an IMU edge and the previous prior.
@@ -186,7 +207,7 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   FixedView released;
   for (const auto& t : tracks) {
     if (t.track->fixed || t.rows.empty()) continue;
-    variable_pixels.insert(t.rows.begin(), t.rows.end());
+    if (!deferred) variable_pixels.insert(t.rows.begin(), t.rows.end());
     const auto& views = t.track->observations;
     // A released keyframe can remain a fixed-pose observer. Keep its
     // pixels nonlinear, outside QR, while the point still has a live view.
@@ -224,9 +245,11 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   };
   int nav_rows = 0;
   for (auto b : blocks) nav_rows += rows(b);
+  size_t pixel_block = blocks.size();
   for (const auto* t : retiring) {
     options.parameter_blocks.push_back(t->track->position.data());
-    blocks.insert(blocks.end(), t->rows.begin(), t->rows.end());
+    for (size_t j = 0; j < t->rows.size(); ++j)
+      blocks.push_back(materialize(*t, j));
   }
   ceres::CRSMatrix jac;
   std::vector<double> residual;
@@ -254,11 +277,31 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   dest = nav_rows;
   for (const auto* t : retiring) {
     int count = 0;
-    for (auto b : t->rows) count += rows(b);
+    for (size_t j = 0; j < t->rows.size(); ++j)
+      count += rows(blocks[pixel_block++]);
     Eigen::MatrixXd point = Eigen::MatrixXd::Zero(count, 3);
     system.middleRows(dest, count).setZero();
     read(count, &point);
     const auto qr = point.colPivHouseholderQr();
+#ifndef VSLAM_EXPERIMENTAL_MONO_INVERSE_DEPTH
+    // Condition on the current poses only for this observability test.
+    // For Jp P = Q R, the radial variance is ||R^-T P^T ray||^2.
+    // Never freeze a weak two-view linearization into the navigation prior.
+    // Skipped surviving pixels remain available for later triangulation.
+    if (mono && t->rows.size() == 2) {
+      if (qr.rank() != 3) continue;
+      const auto& host = frames.at(t->track->observations.front().first).state;
+      const Vector3 delta = t->track->position - host.Position() -
+                            host.Rotation() * mono->body_from_camera.translation;
+      const double range = delta.norm();
+      if (!(range > 0)) continue;
+      const Vector3 direction = qr.colsPermutation().transpose() * (delta / range);
+      const Vector3 sigma = qr.matrixR().topLeftCorner<3, 3>().transpose()
+                                .triangularView<Eigen::Lower>().solve(direction);
+      if (!sigma.allFinite() || sigma.norm() > kWeakDepthRelativeSigma * range)
+        continue;
+    }
+#endif
     const int keep = count - qr.rank();
     auto track_rows = system.middleRows(dest, count);
     system.middleRows(dest, keep) =

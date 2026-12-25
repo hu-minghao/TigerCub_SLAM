@@ -1,3 +1,10 @@
+option(VSLAM_EXPERIMENTAL_MONO_INVERSE_DEPTH
+  "Use an anchored log inverse-depth chart on variable monocular VI tracks" OFF)
+if(VSLAM_EXPERIMENTAL_MONO_INVERSE_DEPTH)
+  set_property(SOURCE src/optimization/vislam_window.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS VSLAM_EXPERIMENTAL_MONO_INVERSE_DEPTH=1)
+endif()
+
 add_executable(tiger_vslam src/app/tiger_vslam.cpp)
 if(VSLAM_ENABLE_QT_GUI)
   set_target_properties(tiger_vslam PROPERTIES AUTORCC ON)
@@ -48,6 +55,8 @@ add_library(tiger_vslam_stereo STATIC
   include/tiger_vslam/keyframe_policy.h
   include/tiger_vslam/local_mapping_types.h
   src/frontend/frame_tracker.cpp
+  src/frontend/temporal_recovery.cpp
+  src/frontend/track_ray_outlier.cpp
   src/frontend/temporal_orb_appearance.cpp
   src/frontend/mono_initializer.cpp
   include/tiger_vslam/mono_initializer.h
@@ -69,6 +78,8 @@ add_library(tiger_vslam_stereo STATIC
   src/camera/pinhole_camera.cpp
   src/camera/fisheye/camera_model.cpp
   src/io/euroc_reader.cpp
+  src/io/gyro_rotation.cpp
+  src/io/rolling_shutter.cpp
   src/io/stereo_input.cpp
   src/io/stereo_image_prefetch.cpp
   src/io/image_input_log.cpp
@@ -121,6 +132,8 @@ add_library(tiger_vslam_stereo STATIC
   src/map/observation_read_view.cpp
   src/map/canonical_observations.cpp
   src/loop/loop_fusion_matches.cpp
+  src/loop/metric_loop.cpp
+  src/loop/metric_loop_geometry.cpp
   src/loop/async_loop_worker.cpp
   src/loop/async_loop_correction.cpp
   src/loop/async_loop_graph.cpp
@@ -148,12 +161,26 @@ add_library(tiger_vslam_stereo STATIC
   src/optimization/vislam_window.cpp
   src/optimization/vislam_rig.cpp
   src/optimization/vislam_factors.cpp
+  src/optimization/vislam_tracking.cpp
   src/optimization/vislam_selection.cpp
   src/optimization/vislam_marginalization.cpp
   src/optimization/vislam_calibration.cpp
   src/optimization/imu_stationary.cpp
   src/optimization/inertial_initializer.cpp
   src/optimization/stereo_inertial.cpp
+  src/optimization/vislam_multiview.cpp
+  src/optimization/vislam_startup_scale.cpp
+  src/optimization/vislam_startup_recovery.cpp
+  src/optimization/vislam_projection.cpp
+  src/optimization/vislam_landmark_precision.cpp
+  src/optimization/vislam_motion_scale.cpp
+  src/optimization/vislam_wide_revisit.cpp
+  src/optimization/vislam_revisit_registration.cpp
+  src/optimization/vislam_gyro_response.cpp
+  src/optimization/vislam_right_yaw.cpp
+  src/optimization/vislam_history.cpp
+  src/optimization/vislam_history_tracking.cpp
+  src/optimization/vislam_reobservation.cpp
   src/optimization/inertial_propagation.cpp
   src/frontend/stereo_relocalization.cpp
   src/loop/loop_bow.cpp
@@ -173,6 +200,8 @@ add_library(tiger_vslam_stereo STATIC
   src/loop/final_loop_optimization.cpp
   src/loop/final_loop_refinement.cpp
   src/pipeline/euroc_pipeline_finish.cpp
+  src/pipeline/mono_vi_seed.cpp
+  src/pipeline/stereo_vi_seed.cpp
   src/pipeline/euroc_pipeline.cpp)
 target_link_libraries(tiger_vslam_stereo
   PUBLIC tiger_vslam_options tiger_vslam_ceres Threads::Threads

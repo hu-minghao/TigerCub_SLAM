@@ -16,6 +16,9 @@ struct Calibration {
   bool acceleration_observable = false;
   bool stationary = false;
   Vector3 gravity_local = Vector3::Zero();
+  // Earliest metric exposure. Batch initialization may only change the
+  // visual scale of the preceding, unaligned monocular map.
+  std::optional<int64_t> mono_alignment_ns;
 };
 
 // Only the optional final BA retains accepted zero-velocity timestamps.
@@ -25,14 +28,26 @@ struct BatchSeed {
   std::vector<StationaryWindow> stationary;
 };
 
-// Metric camera poses in the current gravity frame. Refine only tilt and
-// accelerometer bias after sufficient rotation, keeping rig and clock fixed.
-std::optional<Vector3> RefineGravity(const std::vector<StereoFrame>& poses,
-                                     const ImuData& imu,
-                                     const StereoConfig& config,
-                                     Calibration& calibration);
+// Metric camera poses in the current gravity frame. Refine tilt and
+// accelerometer bias with fixed rig and clock. Monocular VI can also recover
+// a scale correction from excited motion with a separate validation interval.
+std::optional<Vector3> RefineGravity(
+    const std::vector<StereoFrame>& poses, const ImuData& imu,
+    const StereoConfig& config, Calibration& calibration,
+    const Matrix3& gyro_response = Matrix3::Identity());
 
-enum class CalibrationMode { kMonocular, kStereo };
+// Displacement after profiling out gravity, velocity and observable biases.
+// Report the uncommitted candidate as well, including weak-motion trials.
+struct ScaleDiagnostics {
+  double candidate = 0.;
+  double residual_m = 0., excitation_m = 0., required_m = 0.;
+  double gravity_norm = 0., accel_bias_norm = 0.;
+  int accel_rank = 0;
+};
+
+// The short monocular fit uses the calibrated clock and rig. It estimates
+// gyro bias first and propagates attitude for the displacement fit.
+enum class CalibrationMode { kMonocular, kStereo, kMonocularShort };
 // Stereo baseline already fixes the metric scale. This many metric poses are
 // enough to initialize gyro bias, gravity, velocity and observable bias.
 constexpr size_t kStereoStartupFrames = 15;
@@ -42,6 +57,7 @@ constexpr size_t kStereoStartupFrames = 15;
 std::optional<Calibration> Calibrate(
     const std::vector<StereoFrame>& poses, const ImuData& imu,
     const StereoConfig& config, const CameraPose& nominal,
-    CalibrationMode mode = CalibrationMode::kMonocular);
+    CalibrationMode mode = CalibrationMode::kMonocular,
+    ScaleDiagnostics* diagnostics = nullptr);
 }  // namespace keyframe::inertial
 #endif

@@ -5,6 +5,8 @@
 
 namespace keyframe {
 class LocalMappingBackend;
+class MetricLoopSession;
+class ImuData;
 namespace inertial {
 struct BatchSeed;
 }  // namespace inertial
@@ -27,6 +29,13 @@ struct ImuOdometrySample {
   int64_t scheduled_steady_ns = 0;
   int64_t received_steady_ns = 0;
   int64_t dispatched_steady_ns = 0;
+  // Re-express only the publication. Propagation and the exact inverse
+  // transform to the gravity frame are independent of the loop model.
+  void Reexpress(const CameraPose& next_from_current) {
+    odom_from_body = Compose(next_from_current, odom_from_body);
+    velocity = (next_from_current.rotation * velocity).eval();
+    gravity_from_odom = Compose(gravity_from_odom, Inverse(next_from_current));
+  }
   bool InertialOnly() const { return timestamp_ns - last_update_ns > 500000000; }
   Vector3 BodyVelocity() const {
     return odom_from_body.rotation.transpose() * velocity;
@@ -54,28 +63,43 @@ class OnlineVislam {
   OnlineVislam(const std::filesystem::path& dataset,
                const std::filesystem::path& output,
                std::shared_ptr<const StereoFactorFactory> factory,
-               const StereoConfig& config, ImuOdometryCallback callback = {});
+               const StereoConfig& config, ImuOdometryCallback callback = {},
+               const StereoSequence* sequence = nullptr);
   ~OnlineVislam();
   void CheckClockOverlap(int64_t first_camera_ns, int64_t last_camera_ns) const;
   void StartPlayback(int64_t last_camera_ns, std::function<double()> speed);
-  void WaitForImage(int64_t camera_ns);
+  void WaitForImage(int64_t camera_ns, int64_t next_camera_ns = 0);
   void StopPlayback();
+  MetricLoopSession* Loops() const;
   bool RealtimeFisheye() const;
   bool Behind() const;
   std::optional<ViFlow> PredictNextFlow(int target, int64_t timestamp);
   const inertial::BatchSeed* FinalSeed() const;
+  const ImuData& Measurements() const;
   double Scale() const;
   CameraPose BodyFromCamera() const;
+  // Called once per published exposure. Both camera poses are in metres.
+  CameraPose PublishCameraOdometry(int64_t camera_ns,
+                                   const CameraPose& camera_from_visual);
   std::optional<CameraPose> GravityFromMap() const;
   std::optional<CameraPose> Predict(const StereoFrame& reference,
                                     int64_t timestamp,
                                     const CameraPose& constant_motion);
   // Only valid between Predict and Prepare on the same tracking snapshot.
+  bool CanBridge() const;
+  // A previous visual update failed and has not yet been replaced by
+  // an accepted state. Does not by itself authorize IMU propagation.
+  bool WeakVisualRejectionPending() const;
+  // Recover pixels from recently fitted VI views before the visual pose
+  // solver runs. All IDs must still belong to this map snapshot.
+  size_t RecoverHistoryTracks(StereoFrame& frame, const LocalMapSnapshot& map,
+                              const cv::Mat& allowed_mask = {});
+  void RefineTracking(StereoFrame& frame, const LocalMapSnapshot& map);
   bool RecoverTranslation(StereoFrame& frame, const LocalMapSnapshot& map);
   void Prepare(LocalMappingBackend& backend);
   void Solve(const std::function<void()>& checkpoint = {});
   void Commit(LocalMappingBackend& backend);
-  void Finish();
+  void Finish(const std::function<void()>& checkpoint = {});
   // Keyframe released by the latest committed VI update, or -1.
   int ReleasedKeyframe() const;
   std::vector<int> ActiveFrames() const;

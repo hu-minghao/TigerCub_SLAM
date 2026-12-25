@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare EuRoC stereo runs, keeping camera and IMU coverage separate."""
+"""Compare EuRoC stereo and monocular VI runs, keeping camera and IMU coverage separate."""
 
 import argparse
 import csv
@@ -38,13 +38,18 @@ def body_errors(dataset, stamps, positions, rotations, segment, refits=None):
     reference = evaluate_euroc.reference_segments(dataset, stamps[mask])
     _, groups = np.unique(np.column_stack((segment[mask], reference)), axis=0,
                           return_inverse=True)
-    t, r = evaluate_euroc.relative_errors(stamps[mask], positions, rotations,
-                                          truth, truth_rotation, segments=groups.ravel())
     result = dict(truth_samples=len(truth), tilt_rmse_deg=evaluate_euroc.summarize(tilt)["rmse"])
-    if len(t):
-        result.update(translation_rpe_1s_cm=100 * evaluate_euroc.summarize(t)["rmse"],
-                      rotation_rpe_1s_deg=evaluate_euroc.summarize(r)["rmse"])
-    if refits is not None and len(r):
+    for seconds in (1, 2):
+        t, r = evaluate_euroc.relative_errors(
+            stamps[mask], positions, rotations, truth, truth_rotation,
+            interval_ns=seconds * 10**9, segments=groups.ravel())
+        result[f"pairs_{seconds}s"] = len(t)
+        if not len(t):
+            continue
+        result[f"translation_rpe_{seconds}s_cm"] = 100 * evaluate_euroc.summarize(t)["rmse"]
+        result[f"rotation_rpe_{seconds}s_deg"] = evaluate_euroc.summarize(r)["rmse"]
+        if refits is None or seconds != 1:
+            continue
         # Keep the headline score intact. Stratify the exact same 1 s pairs
         # by whether the estimator has changed gravity frame between them.
         same = np.unique(np.column_stack((groups.ravel(), refits[mask])),
@@ -59,26 +64,127 @@ def body_errors(dataset, stamps, positions, rotations, segment, refits=None):
         if len(within):
             result["within_refit_rotation_rpe_1s_deg"] = float(
                 np.sqrt(np.mean(within**2)))
-    if len(set(segment)) == 1:
+    # A late reset can occur outside the ground-truth interval. Preserve
+    # the full-run continuity requirement and label the partial ATE explicitly.
+    truth_segments = np.unique(segment[mask])
+    if len(truth_segments) == 1:
         aligned, _ = evaluate_euroc.trajectory_alignment(positions, truth, False)
         errors = np.linalg.norm(aligned - truth, axis=1)
-        result["ate_cm"] = 100 * evaluate_euroc.summarize(errors)["rmse"]
+        ate = 100 * evaluate_euroc.summarize(errors)["rmse"]
+        if len(set(segment)) == 1:
+            result["ate_cm"] = ate
+        else:
+            result["truth_segment"] = int(truth_segments[0])
+            result["truth_segment_ate_cm"] = ate
+    return result
+
+
+def accepted_body_samples(poses, states):
+    """Return first-published body poses on the committed IMU clock."""
+    offsets = {int(s["timestamp_ns"]): int(s["offset_ns"]) for s in states
+               if s["status"] in ("initialized", "fused")}
+    samples = [p for p in poses if int(p["timestamp_ns"]) in offsets]
+    camera = np.array([int(p["timestamp_ns"]) for p in samples], dtype=np.int64)
+    query = camera + np.array([offsets[t] for t in camera], dtype=np.int64)
+    if (np.diff(query) <= 0).any():
+        raise ValueError("Non-monotonic calibrated image clock")
+    return samples, query
+
+
+def bridge_errors(dataset, poses, states):
+    """Measure each unobserved interval relative to the last trusted body pose."""
+    if not any(s["status"] == "imu_bridge" for s in states):
+        return []
+    by_time = {int(p["timestamp_ns"]): p for p in poses}
+    times = np.array([int(s["timestamp_ns"]) + int(s["offset_ns"]) for s in states])
+    missing = np.array([s["status"] == "imu_bridge" for s in states])
+    bounds = np.flatnonzero(np.diff(np.r_[False, missing, False])).reshape(-1, 2)
+    mask, truth, rotations = evaluate_euroc.read_truth(dataset, times, body=True)
+    segments = evaluate_euroc.reference_segments(dataset, times)
+    rows = []
+    for start, end in bounds:
+        anchor = start - 1
+        first = by_time[int(states[start]["timestamp_ns"])]
+        joint = (end < len(states) and states[end]["status"] == "fused" and
+                 states[end]["latest_only"] == "0")
+        row = dict(first_frame=int(first["frame"]), frames=int(end - start),
+                   recovered_next_joint=bool(joint))
+        rows.append(row)
+        if anchor < 0 or states[anchor]["status"] not in ("initialized", "fused"):
+            continue
+        row["duration_ms"] = float(times[end - 1] - times[anchor]) * 1e-6
+        if (not mask[anchor:end].all() or
+                np.any(segments[anchor:end] != segments[anchor])):
+            continue
+        path = [by_time[int(s["timestamp_ns"])] for s in states[anchor:end]]
+        xyz = np.array([[float(p["odom_from_body_t" + k]) for k in "xyz"] for p in path])
+        r0 = Rotation.from_quat([float(path[0]["odom_from_body_q" + k]) for k in "xyzw"])
+        estimated = r0.inv().apply(xyz[1:] - xyz[0])
+        i = int(mask[:anchor].sum())
+        reference = (truth[i+1:i+len(path)] - truth[i]) @ rotations[i]
+        error = 100 * np.linalg.norm(estimated - reference, axis=1)
+        row.update(max_relative_cm=float(error.max()), end_relative_cm=float(error[-1]))
+    return rows
+
+
+def imu_vi_separation(poses, states, stamps, positions, rotations, segments, updates,
+                      mono_vi=False):
+    """Compare each published IMU packet to the 20 Hz online body path, without GT."""
+    samples, query = accepted_body_samples(poses, states)
+    if len(query) < 2 or not len(stamps):
+        return {}
+    frames = np.array([int(p["frame"]) for p in samples])
+    xyz = np.array([[float(p["odom_from_body_t" + k]) for k in "xyz"] for p in samples])
+    hi = np.searchsorted(query, stamps).clip(0, len(query) - 1)
+    lo = np.where(query[hi] == stamps, hi, np.maximum(hi - 1, 0))
+    span = query[hi] - query[lo]
+    # Don't interpolate across visual rejections, missing images, or a rebuild.
+    first = np.r_[0, np.flatnonzero(np.diff(segments)) + 1]
+    origin = updates[first]
+    epoch = np.searchsorted(origin, query, side="right") - 1
+    packet_epoch = np.cumsum(np.r_[False, np.diff(segments) != 0])
+    valid = ((query[lo] <= stamps) & (stamps <= query[hi]) &
+             (frames[hi] - frames[lo] <= 1) & (span <= 75_000_000) &
+             (epoch[lo] == packet_epoch) & (epoch[hi] == packet_epoch))
+    idx = np.flatnonzero(valid)
+    if not len(idx):
+        return {}
+    fraction = (stamps[idx] - query[lo[idx]]) / np.maximum(1, span[idx])
+    visual = xyz[lo[idx]] + fraction[:, None] * (xyz[hi[idx]] - xyz[lo[idx]])
+    predicted = positions[idx].copy()
+    # Monocular startup already publishes both streams in the same gauge.
+    # Stereo and independent restart segments can have different origins.
+    # Fix one SE(3) at their first shared packet. Never fit away later drift.
+    bounds = np.r_[0, np.flatnonzero(np.diff(segments[idx])) + 1, len(idx)]
+    for start, end in zip(bounds, bounds[1:]):
+        i = idx[start]
+        if mono_vi and packet_epoch[i] == 0 and origin[0] == query[0]:
+            continue
+        a, b = Rotation.from_quat([[float(samples[j]["odom_from_body_q" + k])
+                                    for k in "xyzw"] for j in (lo[i], hi[i])])
+        attitude = a * Rotation.from_rotvec(fraction[start] * (a.inv() * b).as_rotvec())
+        align = attitude * Rotation.from_matrix(rotations[i]).inv()
+        predicted[start:end] = (visual[start] +
+                                align.apply(predicted[start:end] - positions[i]))
+    distance = 100 * np.linalg.norm(predicted - visual, axis=1)
+    age = (stamps[idx] - updates[idx]) * 1e-6
+    peak = int(np.argmax(distance))
+    result = dict(paired_packets=len(idx), skipped_packets=len(stamps) - len(idx),
+                  p95_cm=float(np.percentile(distance, 95)), max_cm=float(distance[peak]),
+                  peak_timestamp_ns=int(stamps[idx[peak]]), peak_frame=int(frames[hi[idx[peak]]]),
+                  peak_age_ms=float(age[peak]), peak_segment=int(segments[idx[peak]]))
+    for key, mask in (("age_le_500_ms", age <= 500), ("age_gt_500_ms", age > 500)):
+        if mask.any():
+            result[key] = dict(packets=int(mask.sum()), max_cm=float(distance[mask].max()),
+                               p95_cm=float(np.percentile(distance[mask], 95)))
     return result
 
 
 def common_body_errors(dataset, poses, states, stamps, positions, segments):
     """Compare first publications at the same IMU origin and sensor times."""
-    if len(stamps) < 2:
+    samples, query = accepted_body_samples(poses, states)
+    if len(stamps) < 2 or not samples:
         return {}
-    offsets = {int(s["timestamp_ns"]): int(s["offset_ns"]) for s in states
-               if s["status"] in ("initialized", "fused")}
-    samples = [p for p in poses if int(p["timestamp_ns"]) in offsets]
-    if not samples:
-        return {}
-    camera = np.array([int(p["timestamp_ns"]) for p in samples], dtype=np.int64)
-    query = camera + np.array([offsets[t] for t in camera], dtype=np.int64)
-    if (np.diff(query) <= 0).any():
-        raise ValueError("Non-monotonic calibrated image clock")
     hi = np.searchsorted(stamps, query).clip(0, len(stamps) - 1)
     lo = np.where(stamps[hi] == query, hi, np.maximum(0, hi - 1))
     span = stamps[hi] - stamps[lo]
@@ -147,7 +253,69 @@ def bias_errors(dataset, fused):
                 accel_bias_rmse_m_s2=float(np.sqrt(np.mean(np.sum(error[:, 3:]**2, axis=1)))))
 
 
-def inertial_summary(dataset, directory, frontend):
+def segment_transitions(stamps, segments, xyz, rotations, velocity):
+    """Report actual motion and the residual after removing packet travel."""
+    transitions = []
+    for i in np.flatnonzero(np.diff(segments)):
+        dt = (stamps[i+1] - stamps[i]) * 1e-9
+        step = xyz[i+1] - xyz[i]
+        angle = Rotation.from_matrix(rotations[i].T @ rotations[i+1]).magnitude()
+        row = dict(timestamp_ns=int(stamps[i+1]), segment=int(segments[i+1]),
+                   interval_ms=float(dt * 1000), step_cm=float(np.linalg.norm(step) * 100),
+                   rotation_deg=float(np.degrees(angle)))
+        # The IMU propagator rejects intervals longer than 20 ms. Do not
+        # extrapolate a motion residual across a sensor outage.
+        if 0 < dt <= .02:
+            travel = .5 * dt * (velocity[i] + velocity[i+1])
+            row["motion_residual_cm"] = float(np.linalg.norm(step - travel) * 100)
+        transitions.append(row)
+    return transitions
+
+
+def publication_summary(odometry, stamps, updates, segment):
+    """Measure actual IMU publication intervals within each continuous segment."""
+    if not odometry or "published_steady_ns" not in odometry[0]:
+        return {}
+    published = np.array([int(row["published_steady_ns"]) for row in odometry],
+                         dtype=np.int64)
+    if not published.any():
+        return {}
+    if (published <= 0).any() or (np.diff(published) <= 0).any():
+        raise ValueError("Invalid IMU publication clock")
+    elapsed = np.diff(published)[np.diff(segment) == 0] * 1e-6
+    if not len(elapsed):
+        return {}
+
+    def distribution(ms):
+        return dict(zip(("p50", "p95", "p99", "max"),
+                        np.percentile(ms, [50, 95, 99, 100]).tolist()))
+
+    publication = dict(
+        mean_hz=1000. / float(elapsed.mean()),
+        interval_ms=distribution(elapsed),
+        intervals_over_10_ms=int((elapsed > 10.).sum()),
+        prediction_age_p95_ms=float(np.percentile(stamps - updates, 95)) * 1e-6)
+    if "scheduled_steady_ns" in odometry[0]:
+        scheduled, received, record = (
+            np.array([int(s[key]) for s in odometry], dtype=np.int64)
+            for key in ("scheduled_steady_ns", "received_steady_ns",
+                        "record_steady_ns"))
+        if not ((scheduled > 0) & (scheduled <= received) &
+                (received <= published) & (published <= record)).all():
+            raise ValueError("Invalid IMU propagation or recording timestamps")
+        # The callback and recorder consume independently. Recorder
+        # dispatch includes queueing, but excludes file I/O itself.
+        publication.update(
+            wakeup_lag_ms=distribution((received - scheduled) * 1e-6),
+            propagation_ms=distribution((published - received) * 1e-6),
+            scheduled_to_publish_ms=distribution((published - scheduled) * 1e-6),
+            record_queue_ms=distribution((record - published) * 1e-6),
+            record_interval_ms=distribution(
+                np.diff(record)[np.diff(segment) == 0] * 1e-6))
+    return publication
+
+
+def inertial_summary(dataset, directory, frontend, mono_vi=False):
     states = read_rows(directory / "vislam.csv")
     initialized = next((s for s in states if s["status"] == "initialized"), None)
     summary = {
@@ -256,6 +424,12 @@ def inertial_summary(dataset, directory, frontend):
     final = fused[-1] if fused else initialized
     summary.update(offset_ns=int(final["offset_ns"]),
                    scale=float(initialized["metric_scale"]))
+    if mono_vi:
+        scales = np.array([float(row["metric_scale"]) for row in [initialized, *fused]])
+        if not np.isfinite(scales).all() or np.any(scales <= 0):
+            raise ValueError("Invalid monocular VI scale")
+        summary.update(final_scale=float(scales[-1]),
+                       scale_refinements=int(np.count_nonzero(np.diff(scales))))
     if "calibration_revision" in final:
         def rig_at(row):
             q = [float(row[k]) for k in ("qbc_x", "qbc_y", "qbc_z", "qbc_w")]
@@ -309,45 +483,16 @@ def inertial_summary(dataset, directory, frontend):
         body = np.einsum("nji,nj->ni", rotations, velocities[:, :3])
         if not np.isfinite(velocities).all() or not np.allclose(body, velocities[:, 3:]):
             raise ValueError("Inconsistent IMU body velocity")
+        summary["segment_transitions"] = segment_transitions(
+            stamps, segment, values[:, :3], rotations, velocities[:, :3])
     if "inertial_only" in odometry[0]:
         degraded = np.array([int(s["inertial_only"]) for s in odometry])
         if not np.array_equal(degraded, stamps - updates > 500_000_000):
             raise ValueError("Inconsistent inertial-only status")
         summary["inertial_only_packets"] = int(degraded.sum())
-    if "published_steady_ns" in odometry[0]:
-        published = np.array([int(row["published_steady_ns"]) for row in odometry],
-                             dtype=np.int64)
-        if published.any():
-            if (published <= 0).any() or (np.diff(published) <= 0).any():
-                raise ValueError("Invalid IMU publication clock")
-            elapsed = np.diff(published)[np.diff(segment) == 0] * 1e-6
-            if len(elapsed):
-                def distribution(ms):
-                    return dict(zip(("p50", "p95", "p99", "max"),
-                                    np.percentile(ms, [50, 95, 99, 100]).tolist()))
-
-                publication = summary["publication"] = dict(
-                    mean_hz=1000. / float(elapsed.mean()),
-                    interval_ms=distribution(elapsed),
-                    intervals_over_10_ms=int((elapsed > 10.).sum()),
-                    prediction_age_p95_ms=float(np.percentile(stamps - updates, 95)) * 1e-6)
-                if "scheduled_steady_ns" in odometry[0]:
-                    scheduled, received, record = (
-                        np.array([int(s[key]) for s in odometry], dtype=np.int64)
-                        for key in ("scheduled_steady_ns", "received_steady_ns",
-                                    "record_steady_ns"))
-                    if not ((scheduled > 0) & (scheduled <= received) &
-                            (received <= published) & (published <= record)).all():
-                        raise ValueError("Invalid IMU propagation or recording timestamps")
-                    # The callback and recorder consume independently. Recorder
-                    # dispatch includes queueing, but excludes file I/O itself.
-                    publication.update(
-                        wakeup_lag_ms=distribution((received - scheduled) * 1e-6),
-                        propagation_ms=distribution((published - received) * 1e-6),
-                        scheduled_to_publish_ms=distribution((published - scheduled) * 1e-6),
-                        record_queue_ms=distribution((record - published) * 1e-6),
-                        record_interval_ms=distribution(
-                            np.diff(record)[np.diff(segment) == 0] * 1e-6))
+    publication = publication_summary(odometry, stamps, updates, segment)
+    if publication:
+        summary["publication"] = publication
     refits = None
     if "refined_at" in states[0]:
         by_time = {int(s["timestamp_ns"]) + int(s["offset_ns"]): int(s["refined_at"])
@@ -367,10 +512,15 @@ def inertial_summary(dataset, directory, frontend):
     first = directory / "online_poses.csv"
     if first.exists():
         poses = read_rows(first)
-        if [p["timestamp_ns"] for p in poses[1:]] != [s["timestamp_ns"] for s in states]:
+        expected = states[states.index(initialized):] if mono_vi else states
+        if [p["timestamp_ns"] for p in poses[int(not mono_vi):]] != [
+                s["timestamp_ns"] for s in expected]:
             raise ValueError("Online body poses do not cover the VI state timeline")
         summary["common_body"] = common_body_errors(
             dataset, poses, states, stamps, values[:, :3], segment)
+        summary["imu_vi_separation"] = imu_vi_separation(
+            poses, states, stamps, values[:, :3], rotations, segment, updates, mono_vi)
+        summary["visual_outages"] = bridge_errors(dataset, poses, states)
     summary.update(imu_samples=len(stamps), segments=len(set(segment)),
                    imu_median_hz=1e9 / float(np.median(intervals)) if len(intervals) else None,
                    max_prediction_age_ms=float((stamps - updates).max()) * 1e-6,
@@ -378,7 +528,7 @@ def inertial_summary(dataset, directory, frontend):
     return summary
 
 
-def replay_summary(timeline, stages):
+def replay_summary(timeline, stages, first_frame=0):
     """Measure replay capacity including startup, excluding final map processing."""
     if not timeline or len(timeline) != len(stages):
         raise ValueError("Missing frontend timing rows")
@@ -390,7 +540,7 @@ def replay_summary(timeline, stages):
     if (not np.isfinite(clock).all() or (np.diff(clock.ravel()) < 0).any()
             or duration <= 0 or not np.isfinite(totals).all() or (totals < 0).any()
             or any(int(t["frame"]) != i or int(s["frame"]) != i
-                   for i, (t, s) in enumerate(zip(timeline, stages)))):
+                   for i, (t, s) in enumerate(zip(timeline, stages), first_frame))):
         raise ValueError("Invalid frontend replay timeline")
     # Use the original high-resolution stage measurements for the 20 Hz
     # target. The absolute CSV clock can round long sequences to whole ms.
@@ -455,19 +605,23 @@ def window_update_summary(times, timeline, stages, states, timing):
     return summary
 
 
-def handoff_summary(directory, times):
+def handoff_summary(directory, times, first_frame=0):
     """Audit the per-frame VI handoff and the independent history receipts."""
     timing = read_rows(directory / "vislam_timing.csv")
     waits = read_rows(directory / "frontend_waits.csv")
     timeline = read_rows(directory / "frontend_timeline.csv")
     states = read_rows(directory / "vislam.csv")
-    n = len(times)
-    if not (len(waits) == len(timeline) == n and len(timing) == len(states) == n - 1):
+    # A stereo trace starts with a visual frame and no VI transaction.
+    # A mono trace starts after two-view bootstrap and already has an IMU edge.
+    start = int(first_frame == 0)
+    n = len(times) - first_frame
+    if not (len(waits) == len(timeline) == n and len(timing) == len(states) == n - start):
         raise ValueError("Incomplete VI transaction log")
-    for i, row in enumerate(timing, 1):
-        if (any(int(r["frame"]) != i for r in (row, waits[i], timeline[i]))
-                or int(row["request_id"]) != i + 1
-                or int(states[i-1]["timestamp_ns"]) != times[i]
+    for i, row in enumerate(timing, start):
+        frame = first_frame + i
+        if (any(int(r["frame"]) != frame for r in (row, waits[i], timeline[i]))
+                or int(row["request_id"]) != frame + 1
+                or int(states[i-start]["timestamp_ns"]) != times[frame]
                 or not float(timeline[i]["frame_start_ms"]) <= float(row["ack_ms"])
                 <= float(timeline[i]["published_ms"])
                 or not np.isclose(float(row["prepare_wait_ms"]) + float(row["install_wait_ms"]),
@@ -501,11 +655,13 @@ def handoff_summary(directory, times):
     if timing:
         for key in ("prepare_wait_ms", "solve_ms", "install_wait_ms", "finish_ms"):
             summary[key] = percentiles([r[key] for r in timing])
-        summary["commit_wait_ms"] = percentiles([r["commit_ms"] for r in waits[1:]])
+        summary["commit_wait_ms"] = percentiles([r["commit_ms"] for r in waits[start:]])
         stages = read_rows(directory / "frontend_stages.csv")
-        summary["replay"] = replay_summary(timeline, stages)
+        summary["replay"] = replay_summary(timeline, stages, first_frame)
         if "latest_only" in states[0]:
-            summary["updates"] = window_update_summary(times, timeline, stages, states, timing)
+            # The first monocular transaction has no previous publication.
+            summary["updates"] = window_update_summary(
+                times[first_frame:], timeline, stages, states[1-start:], timing[1-start:])
         if "overlap_ms" in timing[0]:
             overlap = [float(row["overlap_ms"]) for row in timing]
             summary["overlap"] = dict(frames=sum(t > 0 for t in overlap),
@@ -546,8 +702,13 @@ def compare(dataset, directory, frontend, max_frames=None, online=False):
         name = "online_odometry.csv"
     path = directory / name
     metrics = evaluate_euroc.evaluate(dataset, path, max_frames=max_frames)
-    pairs = np.intersect1d(sensor_times(dataset, "cam0"), sensor_times(dataset, "cam1"))[:max_frames]
-    times, _, _, valid, _ = evaluate_euroc.read_estimates(path)
+    manifest = directory / "run.json"
+    info = json.loads(manifest.read_text()) if manifest.exists() else {}
+    mono_vi = info.get("mode") == "monocular" and info.get("online_vislam")
+    cam0 = sensor_times(dataset, "cam0")
+    pairs = cam0 if mono_vi else np.intersect1d(cam0, sensor_times(dataset, "cam1"))
+    pairs = evaluate_euroc.selected_camera_times(pairs, directory, info, max_frames)
+    times, positions, _, valid, _ = evaluate_euroc.read_estimates(path)
     result = {
         "run": directory.name,
         "trajectory": name,
@@ -562,10 +723,62 @@ def compare(dataset, directory, frontend, max_frames=None, online=False):
         "rotation_rpe_1s_deg": metrics["rotation_rpe_deg"]["rmse"],
         "original_evaluator_passed": metrics["passed"],
     }
+    first_frame = 0
+    if mono_vi:
+        # The metric camera stream starts at scale acceptance. Final export
+        # also includes the initial pair and pre-alignment visual estimates.
+        if frontend:
+            raise ValueError("Use --online or final export for metric monocular VI")
+        if not info.get("metric_scale") or not info.get("gravity_aligned"):
+            raise ValueError("Monocular VI has no verified metric alignment")
+        seed = json.loads((directory / "monocular_initialization.json").read_text())
+        first_frame = int(seed["second_frame"]) + 1
+        init = next((row for row in read_rows(directory / "vislam.csv")
+                     if row["status"] == "initialized"), None)
+        if init is None:
+            raise ValueError("Missing metric initialization timestamp")
+        stamp = int(init["timestamp_ns"])
+        begin = int(np.searchsorted(pairs, stamp))
+        if begin < first_frame or begin >= len(pairs) or pairs[begin] != stamp:
+            raise ValueError("Invalid monocular initialization timestamp")
+        anchor = int(seed.get("anchor_frame", 0))
+        history = int(seed.get("verified_history", 0))
+        gyro_seed = seed.get("model") == "gyro"
+        flow_seed = (info.get("mono_fast_init") and seed.get("flow_seed")
+                     and seed.get("model") == "gyro_flow")
+        if gyro_seed:
+            bias = np.asarray(seed.get("gyro_bias", []), dtype=float)
+            if bias.shape != (3,) or not np.isfinite(bias).all() or np.linalg.norm(bias) > .3:
+                raise ValueError("Invalid gyro seed bias")
+        if not 0 <= anchor < first_frame - 1 or (anchor and not (gyro_seed or flow_seed)):
+            raise ValueError("Invalid monocular initialization anchor")
+        if not 0 <= history <= min(16, first_frame - anchor - 2) or (
+                history and not (gyro_seed or
+                                 (info.get("mono_fast_init") and seed.get("flow_seed")))):
+            raise ValueError("Invalid monocular initialization history")
+        # Only final exports include the contiguous verified prefix. The
+        # synchronization log still starts one frame after the second seed.
+        expected = (pairs[begin:] if online else evaluate_euroc.monocular_terminal_times(
+            directory, pairs, anchor, first_frame - 1 - history, first_frame - 1))
+        result.pop("stereo_pairs")
+        result.pop("stereo_coverage")
+        result.update(cam0_frames=len(pairs), metric_start_frame=begin,
+                      verified_history=history, initialization_anchor_frame=anchor,
+                      cam0_coverage=bool(np.array_equal(times, expected) and valid.all()),
+                      initialization_seconds=(stamp - int(pairs[0])) * 1e-9)
+        # Diagnostic only. Neither the exported poses nor the SE(3) ATE/RPE
+        # above use this best-fit global scale from the reference trajectory.
+        overlap, truth, _ = evaluate_euroc.read_truth(dataset, times)
+        measured = positions[overlap]
+        if (len(measured) >= 3 and
+                np.sum((measured - measured.mean(axis=0))**2) > 1e-12 and
+                np.sum((truth - truth.mean(axis=0))**2) > 1e-12):
+            _, factor = evaluate_euroc.trajectory_alignment(measured, truth, True)
+            result["diagnostic_scale_to_truth"] = factor
     if metrics["run_completed"] and (directory / "vislam.csv").is_file():
-        result["inertial"] = inertial_summary(dataset, directory, frontend or online)
+        result["inertial"] = inertial_summary(dataset, directory, frontend or online, mono_vi)
         if (directory / "vislam_timing.csv").exists():
-            result["handoff"] = handoff_summary(directory, times)
+            result["handoff"] = handoff_summary(directory, pairs if mono_vi else times, first_frame)
     return result
 
 
@@ -573,6 +786,8 @@ def accuracy_checks(visual, vi):
     """Strict position ATE checks for full stereo runs, with no margin."""
     if "inertial" in visual or "inertial" not in vi:
         raise ValueError("Expected a visual baseline followed by a VI run")
+    if any("stereo_coverage" not in run for run in (visual, vi)):
+        raise ValueError("Parity checks require two stereo runs")
     inertial = vi["inertial"]
     common = inertial.get("common_body", {})
     return {

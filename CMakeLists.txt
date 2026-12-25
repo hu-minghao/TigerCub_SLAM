@@ -23,6 +23,7 @@ option(VSLAM_ENABLE_FBOW "Build live mapping with FBoW 0.0.1" ON)
 option(VSLAM_WARNINGS_AS_ERRORS "Treat project compiler warnings as errors" OFF)
 set(VSLAM_EUROC_MAV0_DIR "" CACHE PATH "EuRoC MH_01 mav0 path for dataset tests")
 set(VSLAM_TUMVI_MAV0_DIR "" CACHE PATH "TUM VI corridor4 mav0 path for dataset tests")
+set(VSLAM_TUMVI_ROOM1_MAV0_DIR "" CACHE PATH "TUM VI room1 mav0 path for slow-start tests")
 set(VSLAM_LOOP_TEST_VOCABULARY "" CACHE FILEPATH
   "Optional fixed vocabulary for synthetic loop adapter tests")
 

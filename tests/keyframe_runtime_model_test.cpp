@@ -13,6 +13,7 @@
 
 #include "keyframe_raw_runtime_fixture.h"
 #include "tiger_vslam/online_vislam.h"
+#include "tiger_vslam/runtime_controller.h"
 #include "tiger_vslam/runtime_metrics.h"
 #include "tiger_vslam/runtime_resources.h"
 #include "tiger_vslam/runtime_views.h"
@@ -46,7 +47,7 @@ void Metrics(const std::filesystem::path& directory) {
   truth.precision(17);
   for (int i = 0; i <= 40; ++i)
     truth << 1000000000LL + i * 100000000LL << "," << i * .1
-          << ",0,0,1,0,0,0\n";
+          << ",0,0," << (i == 7 ? 1.00022 : 1.) << ",0,0,0\n";
   truth.close();
   RuntimeEvaluator evaluator(directory);
   const Matrix3 alignment =
@@ -64,6 +65,8 @@ void Metrics(const std::filesystem::path& directory) {
     poses.push_back({1000000000LL + i * 50000000LL, pose, false});
   }
   const auto perfect = evaluator.Evaluate(poses);
+  Check(perfect.covered == 81 && perfect.ate_valid,
+        "A small reference quaternion norm error must not discard the sequence");
   const auto as_frames = [](const std::vector<RuntimePose>& trajectory) {
     std::vector<StereoFrame> frames;
     for (const auto& pose : trajectory) {
@@ -94,6 +97,21 @@ void Metrics(const std::filesystem::path& directory) {
   Check(std::abs(drift.translation_cm - 6) < 1e-8,
         "RPE must not fit away scale or drift");
   Check(drift.ate_cm > 1, "ATE must use rigid alignment without scale fitting");
+  RuntimeRecorder vi(directory, true);
+  for (const auto& p : poses) {
+    const double t = (p.timestamp - 1000000000LL) * 1.e-9;
+    vi.RecordOdometry(p.timestamp, {Matrix3::Identity(), {1.03 * t, 0., 0.}});
+  }
+  // A replacement at the same timestamp and a perfect terminal camera map
+  // must not edit the first publication or fit away monocular VI scale.
+  vi.RecordOdometry(poses[41].timestamp, {Matrix3::Identity(), {2., 0., 0.}});
+  const auto final_vi = vi.Finish(corrected, {}, {});
+  Check(final_vi->online_metrics && final_vi->online_metrics->covered == 81 &&
+            final_vi->online_metrics->pairs == 41 &&
+            std::abs(final_vi->online_metrics->translation_cm - 6.) < 1.e-8 &&
+            std::abs(final_vi->online_metrics->ate_cm - drift.ate_cm) < 1.e-8 &&
+            final_vi->metrics.ate_cm < 1.e-8,
+        "VI must retain rigid body-frame online metrics across terminal refinement");
   RuntimeRecorder recorder(directory);
   recorder.RecordFinalLoopComparison(FinalLoopStatus::kCommitted,
                                      as_frames(poses), corrected);
@@ -175,6 +193,13 @@ void Metrics(const std::filesystem::path& directory) {
             (overlay.truth[11] - disjoint[41].pose.Center()).norm() < 1e-9,
         "Disjoint reference overlays must register locally while ATE retains global drift");
   std::filesystem::remove(coverage);
+  {
+    std::ofstream invalid(directory / "state_groundtruth_estimate0/data.csv",
+                          std::ios::app);
+    invalid << "5100000000,4.1,0,0,1.1,0,0,0\n";
+  }
+  Check(!RuntimeEvaluator(directory).Evaluate(poses).ate_valid,
+        "Reject a malformed reference quaternion");
 }
 RuntimePose PoseAt(double seconds, const Vector3& center,
                    const Matrix3& rotation) {
@@ -241,6 +266,24 @@ void MotionSummaries() {
   Check((reconstructed - singular).norm() < 1e-8,
         "RPY must remain a valid convention at gimbal lock");
 }
+void StalledImuDisplay() {
+  ImuDisplayQueue display;
+  ImuOdometrySample sample{};
+  for (int i = 0; i < 5000; ++i) {
+    sample.reference_frame = i;
+    display.Post(sample, 0);
+  }
+  const auto packets = display.Take();
+  Check(packets.size() == 512 && packets.front().reference_frame == 4488 &&
+            packets.back().reference_frame == 4999 && display.Take().empty(),
+        "A stalled display should keep only the most recent IMU packets");
+  display.Post(sample, 0);
+  display.Reset(1);
+  display.Post(sample, 0);
+  Check(display.Take().empty(), "Old IMU segment reappeared after restart");
+  display.Post(sample, 1);
+  Check(display.Take().size() == 1, "Fresh segment not displayed");
+}
 void ImuLayerDrawing() {
   TrajectoryView view(nullptr, true);
   view.resize(760, 480);
@@ -268,6 +311,30 @@ void ImuLayerDrawing() {
   view.AppendImu({a, b}, 0);
   Check(connected != grab(), "Connected IMU poses across a tracking gap");
 }
+void LandmarkLayerDrawing() {
+  TrajectoryView view;
+  view.resize(760, 480);
+  auto snapshot = std::make_shared<RuntimeSnapshot>();
+  snapshot->trajectory = {PoseAt(0, {-3, 0, 0}, Matrix3::Identity()),
+                          PoseAt(1, {3, 0, 0}, Matrix3::Identity())};
+  snapshot->map = {{{-1, 1, 1}, LandmarkState::kConfirmed,
+                    LandmarkObservationRole::kMapOnly},
+                   {{1, 1, 1}, LandmarkState::kConfirmed,
+                    LandmarkObservationRole::kCurrentMono}};
+  view.SetSnapshot(snapshot);
+  const auto grab = [&] { return view.grab().toImage().copy(140, 70, 600, 320); };
+  const auto mono = grab();
+  auto changed = std::make_shared<RuntimeSnapshot>(*snapshot);
+  changed->map[1].role = LandmarkObservationRole::kCurrentStereo;
+  view.SetSnapshot(changed);
+  const auto stereo = grab();
+  Check(stereo != mono, "Mono and stereo observations need distinct markers");
+  changed = std::make_shared<RuntimeSnapshot>(*changed);
+  changed->map[0].state = LandmarkState::kRetired;
+  view.SetSnapshot(changed);
+  Check(stereo != grab(), "A map state change must refresh the landmark marker");
+}
+
 void TrajectoryGridDrawing() {
   TrajectoryView view;
   view.resize(520, 360);
@@ -708,8 +775,10 @@ int main(int argc, char** argv) {
     AcceptedLoopSnapshotsAndSegments();
     LoopEdgeDrawing();
     MotionSummaries();
+    StalledImuDisplay();
     ImuLayerDrawing();
     TrajectoryGridDrawing();
+    LandmarkLayerDrawing();
     CameraOrientationMarkerDrawing();
     ProcessUsage();
     std::cout << "Runtime metrics, ages and immutable display buffers passed\n";

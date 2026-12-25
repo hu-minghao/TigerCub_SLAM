@@ -122,8 +122,9 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   brand->setObjectName("brandTitle");
   brand_row->addWidget(brand);
   auto* brand_subtitle = new QLabel(
-      controller_.vislam() ? "双目视觉惯性 SLAM" :
-      controller_.monocular() ? "单目视觉 SLAM 调试台" : "双目视觉 SLAM 调试台");
+      controller_.monocular()
+          ? (controller_.vislam() ? "单目视觉惯性里程计" : "单目视觉 SLAM 调试台")
+          : (controller_.vislam() ? "双目视觉惯性 SLAM" : "双目视觉 SLAM 调试台"));
   brand_subtitle->setObjectName("brandSubtitle");
   brand_row->addWidget(brand_subtitle);
   status_ = Label("statusLabel");
@@ -146,6 +147,9 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   images->setChildrenCollapsible(false);
   images->setHandleWidth(4);
   features_ = new FeatureView(false);
+  features_->SetPaintObserver([this](const RuntimeSnapshot& s, double ms) {
+    RecordPaint(s, ms);
+  });
   stereo_ = new FeatureView(true);
   images->addWidget(features_);
   if (controller_.monocular())
@@ -232,7 +236,7 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   auto* comparison_layout = new QVBoxLayout(comparison_panel);
   comparison_layout->setContentsMargins(6, 4, 6, 4);
   comparison_layout->setSpacing(1);
-  auto* comparison_title = new QLabel("收尾回环精度");
+  auto* comparison_title = new QLabel(controller_.vislam() ? "视觉惯性精度" : "收尾回环精度");
   comparison_title->setProperty("sectionTitle", true);
   comparison_layout->addWidget(comparison_title);
   final_loop_comparison_ = Label("finalLoopComparison");
@@ -242,14 +246,18 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
       "同一套真值和时间戳，比较收尾位姿与地图点联合优化提交前后。"
       "ATE 采用 SE3 对齐，RPE 使用 2 秒帧对，差值为优化后减优化前。"
       "有真值分段文件时，只使用覆盖区间内的轨迹，RPE 在各段内配对。");
+  if (controller_.vislam())
+    final_loop_comparison_->setToolTip(
+        "在线值取每帧首次发布的 IMU 机体位姿，固定尺度 SE3 对齐。"
+        "地图值使用相机轨迹，单目按视觉地图尺度对齐。二者分别评估。");
   comparison_layout->addWidget(final_loop_comparison_);
   metrics->addWidget(comparison_panel);
 
-  translation_ = new MetricPlot("2 s RPE", "cm");
+  translation_ = new MetricPlot(controller_.vislam() ? "在线 2 s RPE" : "2 s RPE", "cm");
   translation_->setObjectName("translationRpePlot");
   times_ = new MetricPlot("单帧耗时", "ms");
   times_->setObjectName("frameTimePlot");
-  ate_ = new MetricPlot("ATE", "cm");
+  ate_ = new MetricPlot(controller_.vislam() ? "在线 ATE" : "ATE", "cm");
   ate_->setObjectName("atePlot");
   translation_rmse_ = Label("translationRmseLabel");
   translation_rmse_->setStyleSheet("color:#8fa6c0;font-size:10px;");
@@ -284,7 +292,9 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   translation_->setToolTip(
       "蓝色为平移（左轴 cm），橙色为旋转（右轴 °）。淡线为帧对误差，"
       "实线为累计 RMSE。虚线参考超出纵轴时，图底部标注参考阈值。");
-  ate_->setToolTip("ATE 随图像时间的累计曲线，采用 SE3 对齐，单位 cm。");
+  ate_->setToolTip(controller_.vislam()
+      ? "首次发布的 IMU 机体位姿累计 ATE，固定尺度 SE3 对齐。终局优化保留在线曲线。"
+      : "ATE 随图像时间的累计曲线，单位 cm。");
   times_->setToolTip("逐帧计算耗时，单位 ms。");
   split->addWidget(metric_widget);
   split->setSizes({300, 450, 250});
@@ -374,8 +384,16 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
             stereo_->SetAgeMaximum(value);
           });
   auto* timer = new QTimer(this);
-  connect(timer, &QTimer::timeout, this, &RuntimeWindow::Refresh);
-  timer->start(33);
+  // Check only the pointer between refreshes. Expensive status and plot
+  // updates remain rate limited when there is no new feature image.
+  timer->setTimerType(Qt::PreciseTimer);
+  connect(timer, &QTimer::timeout, this, [this, idle = QElapsedTimer{}]() mutable {
+    const auto latest = controller_.Latest();
+    if ((!latest || latest == displayed_) && idle.isValid() && idle.elapsed() < 32) return;
+    idle.start();
+    Refresh();
+  });
+  timer->start(5);
   render_clock_.start();
   Refresh();
 }
@@ -383,7 +401,7 @@ int RunStereoWindow(int argc, char** argv, const std::filesystem::path& dataset,
                     const std::filesystem::path& output,
                     const StereoConfig& config,
                     std::shared_ptr<const StereoSequence> sequence,
-                    LogLevel log_level, int pose_every, bool autoplay) {
+                    LogLevel log_level, int pose_every, bool autoplay, bool exit_on_finish) {
   QApplication app(argc, argv);
   app.setApplicationName("TigerCub SLAM");
   app.setFont(QFont("Noto Sans CJK SC", 10));
@@ -394,6 +412,14 @@ int RunStereoWindow(int argc, char** argv, const std::filesystem::path& dataset,
   window.resize(std::min(1600, available.width() - 40),
                 std::min(950, available.height() - 50));
   window.show();
+  QTimer finished;
+  if (exit_on_finish) {
+    QObject::connect(&finished, &QTimer::timeout, &window, [&] {
+      const auto state = controller.State();
+      if (state.finished) app.exit(state.error.empty() ? 0 : 1);
+    });
+    finished.start(100);
+  }
   if (autoplay)
     QTimer::singleShot(0, &window, [&controller] { controller.Run(); });
   return app.exec();

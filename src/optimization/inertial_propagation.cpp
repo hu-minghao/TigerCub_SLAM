@@ -18,6 +18,18 @@ State Propagate(const State& initial, const Preintegration& delta,
                       initial.Rotation() * delta.velocity;
   return result;
 }
+State PropagateBackward(const State& end, const Preintegration& delta,
+                        const Vector3& gravity) {
+  // The preintegration is still in forward sensor time and expressed in
+  // the earlier body frame. Recover the earlier velocity before position.
+  const Matrix3 r = end.Rotation() * delta.rotation.toRotationMatrix().transpose();
+  const Vector3 v = end.Velocity() - gravity * delta.dt - r * delta.velocity;
+  State start = end;
+  start.SetPose(r, end.Position() - v * delta.dt -
+                       .5 * gravity * delta.dt * delta.dt - r * delta.position);
+  start.Velocity() = v;
+  return start;
+}
 State Condition(const State& predicted, const State& predicted_end,
                 const State& start, const State& end, double alpha,
                 double duration) {
@@ -45,15 +57,15 @@ State Condition(const State& predicted, const State& predicted_end,
 }  // namespace inertial
 void WriteInertialSolution(const std::filesystem::path& path,
                            const std::vector<StereoFrame>& frames,
-                           const inertial::Solution& solution) {
-  if (frames.size() != solution.states.size())
+                           const inertial::Solution& solution, size_t first) {
+  if (frames.size() != solution.states.size() || first > frames.size())
     throw std::runtime_error("Inertial state coverage mismatch");
   std::ofstream stream(path);
   if (!stream) throw std::runtime_error("Cannot write inertial diagnostics");
   stream << "timestamp_ns,vx,vy,vz,bgx,bgy,bgz,bax,bay,baz,gx,gy,gz,px,py,pz,"
             "qw,qx,qy,qz\n"
          << std::setprecision(16);
-  for (size_t i = 0; i < frames.size(); ++i) {
+  for (size_t i = first; i < frames.size(); ++i) {
     const auto& state = solution.states[i];
     stream << frames[i].timestamp;
     for (int k = 0; k < 3; ++k) stream << ',' << state.Velocity()[k];

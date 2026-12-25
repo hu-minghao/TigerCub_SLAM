@@ -55,6 +55,25 @@ test -f "$corridor4/cam0/data/1520621175986840704.png" \
   && ln -sfnT "$corridor4/cam1/data" data/adapters/tumvi_corridor4/mav0/cam1/data
 ```
 
+## TARS worldcode（ISuit-V3 鱼眼）
+
+worldcode 目录包含 `datacore_data/` 下的多路鱼眼 mp4 与逐帧索引，以及
+`datacore_record/` 下的 IMU record。用适配脚本解码、按时间戳配对左右帧、解析 IMU，
+并把官方标定和动捕真值转换成 Tiger VSLAM 的 `mav0`（IMU 机体系）：
+
+```bash
+python3 scripts/prepare_worldcode.py \
+  --worldcode /path/worldcode_ISuit-V3-01350F61_2026-10-28-15-23-14_0_vlta_reorg_sample_1-0 \
+  --out results/datasets/isuit_v3_01350f61_fpv_960 --pair fpv --scale 0.5 \
+  --gt-tum /path/camera_center_gt/fpv/2026-10-28-15-23-14/mipi-fpv-left-camera.tum.txt
+```
+
+`--pair` 支持 `fpv`、`left-hand`、`right-hand`，`--monocular` 只解码左目。
+手腕相机默认启用 `config/fisheye_masks/ISuit-V3` 有效区域 mask。完整说明、单目
+鱼眼/双目鱼眼/VISLAM 命令与实测见
+[worldcode 数据指南](../docs/getting-started/worldcode.md)，mask 见
+[fisheye-mask.md](../docs/fisheye-mask.md)。
+
 ## 回环词典
 
 `vocabulary/orb_vocab.fbow` 与 FBoW 上游的 `vocabularies/orb_mur.fbow` 的 SHA-256 一致。词典的训练来源和单独再分发条款仍待确认。 [FBoW 上游词典目录](https://github.com/rmsalinas/fbow/tree/master/vocabularies)
