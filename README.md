@@ -278,6 +278,12 @@ python3 scripts/evaluate_euroc.py "$MH01" results/mh01_mono/trajectory.csv --mon
 
 无界面运行使用 `build-headless/extras/tiger_vslam`，把 `--gui --autoplay` 换成 `--no-gui`。[自有双目数据指南](docs/getting-started/own-stereo-data.md)有目录示例、时间戳 CSV、标定 YAML 模板，以及针孔与鱼眼的运行设置。若数据来自 TARS `worldcode_*` 采集（可直接读取 mp4、CyberRT IMU record 与官方标定接口），使用 `scripts/prepare_worldcode.py` 一键生成上述标定、时间戳、`mav0` 和鱼眼 mask，见 [worldcode 指南](docs/getting-started/worldcode.md)。
 
+## VI 轨迹离线补齐
+
+首轮运行结束后，可用 [独立 IMU 补齐与 VIBA 工具](docs/getting-started/vislam-completion.md)
+恢复缺失的机体位姿，对原帧和新增帧分别评分。工具单独运行，首轮输出保持只读。
+WorldCode 数据准备和在线显示见 [WorldCode 鱼眼回放](docs/getting-started/worldcode.md)。
+
 ## ROS1 双目 bag 与 RViz
 
 ```bash

@@ -20,7 +20,7 @@ scripts/run_vislam_accuracy.sh "${COMMON[@]}" --imu-offset-s -0.01325 \
     --rs-time-offset-ms -13.25 "$RH" "$OUT/right"
 ```
 
-默认异步维护历史图，启用 4 自由度 VI 回环，回放结束后做全程多视图 VI 联合优化。只测在线阶段时把 `--imu-solver multiview` 替换成 `--online-only`。无界面时去掉 `--gui`。双目去掉 `--monocular`，并准备含 cam1 的数据。
+默认异步维护历史图，启用 4 自由度 VI 回环，回放结束后做全程多视图 VI 联合优化。只测在线阶段时把 `--imu-solver multiview` 替换成 `--online-only`。无界面时去掉 `--gui`。双目去掉 `--monocular`，并准备含 cam1 的数据。可独立运行[补齐工具](vislam-completion.md)，补齐结果不参与在线初始化计时。
 
 ## 如何判断启动成功
 
