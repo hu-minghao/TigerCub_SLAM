@@ -28,6 +28,15 @@ class CrossKeyframeTracker;
 struct EurocPipelineUpdates;
 struct KeyframeEvent;
 
+// Accuracy replay uses exposure boundaries for map feedback. A live IMU
+// subscriber, runtime playback and independently scheduled local BA retain
+// the normal non-blocking policy.
+inline bool SynchronizeReplayMapping(const StereoConfig& config,
+                                     const PipelineHooks& hooks) {
+  return config.multiview_odometry && hooks.offline_imu && !hooks.imu_odometry &&
+         !config.historical_ba;
+}
+
 enum class LocalMappingWorkerMode { kOwnerThread, kDedicatedThread };
 
 // M4 ownership seam. kOwnerThread lets tests drive the same owner state inline.

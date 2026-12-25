@@ -117,6 +117,12 @@ std::optional<std::vector<int>> ObservationReadView::BoundedRawObservers(
       overlay_frames.size() > max_candidates - base_frames.size())
     return std::nullopt;
 
+  // Each layer maintains an exact sorted posting list. A frame lookup
+  // is only necessary when a revision in another layer can shadow it.
+  // The live VI map starts with an empty archive and writes to the overlay.
+  if (root_->frames_.empty()) return overlay_frames;
+  if (!overlay_ || overlay_->impl_->frames.empty()) return base_frames;
+
   std::vector<int> candidates;
   candidates.reserve(base_frames.size() + overlay_frames.size());
   std::set_union(base_frames.begin(), base_frames.end(), overlay_frames.begin(),

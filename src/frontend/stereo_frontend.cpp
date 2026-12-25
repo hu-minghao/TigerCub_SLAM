@@ -1,3 +1,6 @@
+#include "vi_stereo_tracks.h"
+#include "temporal_corners.h"
+
 #include <algorithm>
 #include <cmath>
 #include <opencv2/imgproc.hpp>
@@ -34,23 +37,41 @@ void StereoLkPyramids::BuildIfNeeded() {
     cv::buildOpticalFlowPyramid(images_.right, right_, kWindow, kMaxLevel);
 }
 
+TemporalFlowResult RawCandidateFlow(const cv::Mat& previous, const cv::Mat& current,
+                                    const std::vector<MonoCandidate>& candidates,
+                                    TemporalPyramids& pair,
+                                    FeatureParallelExecutor* parallel) {
+  if (candidates.empty()) return {};
+  std::vector<cv::Point2f> before;
+  before.reserve(candidates.size());
+  for (const auto& c : candidates) before.push_back(c.pixel);
+  return ImageTemporalFlow(previous, current, before, false, {}, .7, &pair, parallel);
+}
+
 std::vector<Observation> StereoFrontend::Track(
     const cv::Mat& previous, const cv::Mat& current,
     const std::vector<Observation>& features, double exposure_gain,
-    const std::vector<cv::Point2f>& predictions) const {
-  if (raw_context_)
-    return RawStereoFrontend(raw_context_, photometric_stereo_, parallel_)
-        .Track(previous, current, features, exposure_gain, predictions);
+    const std::vector<cv::Point2f>& predictions,
+    TemporalFlowResult* candidate_flow, TemporalPyramids* pyramids) const {
+  if (candidate_flow) *candidate_flow = {};
+  if (raw_context_) {
+    TemporalPyramids local;
+    auto* pair = pyramids ? pyramids : &local;
+    auto mapped = RawStereoFrontend(raw_context_, photometric_stereo_, parallel_)
+        .Track(previous, current, features, exposure_gain, predictions, pair);
+    if (candidate_flow)
+      *candidate_flow = RawCandidateFlow(previous, current, mono_candidates_,
+                                         *pair, parallel_);
+    return mapped;
+  }
   if (features.empty()) return {};
-  std::vector<cv::Point2f> before, after, reverse;
+  std::vector<cv::Point2f> before, after;
   for (const auto& feature : features) before.push_back(feature.pixel);
-  std::vector<unsigned char> forward_status, reverse_status;
-  std::vector<float> errors;
-  std::vector<cv::Mat> previous_pyramid, current_pyramid;
-  cv::buildOpticalFlowPyramid(previous, previous_pyramid, StereoLkPyramids::kWindow,
-                               StereoLkPyramids::kMaxLevel);
-  cv::buildOpticalFlowPyramid(current, current_pyramid, StereoLkPyramids::kWindow,
-                               StereoLkPyramids::kMaxLevel);
+  TemporalPyramids local;
+  auto& pair = pyramids ? *pyramids : local;
+  pair.Prepare(previous, current);
+  const auto& previous_pyramid = pair.previous;
+  const auto& current_pyramid = pair.current;
   const bool seeded = !predictions.empty();
   if (seeded) {
     if (predictions.size() != before.size())
@@ -61,6 +82,9 @@ std::vector<Observation> StereoFrontend::Track(
   }
   const auto track = [&](const std::vector<cv::Point2f>& source,
                          std::vector<cv::Point2f>& target, int flags) {
+    std::vector<cv::Point2f> reverse;
+    std::vector<unsigned char> forward_status, reverse_status;
+    std::vector<float> errors;
     if (flags) reverse = source;
     cv::calcOpticalFlowPyrLK(previous_pyramid, current_pyramid, source, target,
                              forward_status, errors, {21, 21}, 3, kCriteria, flags);
@@ -72,7 +96,51 @@ std::vector<Observation> StereoFrontend::Track(
                     Inside(target[i], current) && cv::norm(source[i] - reverse[i]) < .6;
     return accepted;
   };
-  auto valid = track(before, after, seeded ? cv::OPTFLOW_USE_INITIAL_FLOW : 0);
+  const auto candidates = [&](size_t first, size_t last) {
+    std::vector<cv::Point2f> pixels;
+    pixels.reserve(last - first);
+    for (size_t i = first; i < last; ++i)
+      pixels.push_back(mono_candidates_[i].pixel);
+    return CandidateFlow(previous_pyramid, current_pyramid, pixels);
+  };
+  const size_t count = candidate_flow ? mono_candidates_.size() : 0;
+  const int flags = seeded ? cv::OPTFLOW_USE_INITIAL_FLOW : 0;
+  std::vector<unsigned char> valid;
+  if (parallel_ && parallel_->threads() > 1 && before.size() + count >= 80) {
+    // Distribute both cohorts across workers. Each index owns its output
+    // slots, including invalid tracks, so IDs and rejection order are stable.
+    const size_t jobs = parallel_->threads();
+    after.resize(before.size());
+    valid.resize(before.size());
+    if (count) {
+      candidate_flow->forward.resize(count);
+      candidate_flow->valid.resize(count);
+    }
+    parallel_->Run(jobs, [&](size_t begin, size_t end) {
+      const auto a = before.size() * begin / jobs;
+      const auto b = before.size() * end / jobs;
+      if (a < b) {
+        std::vector<cv::Point2f> source(before.begin() + a, before.begin() + b);
+        std::vector<cv::Point2f> output;
+        if (seeded) output.assign(after.begin() + a, after.begin() + b);
+        const auto success = track(source, output, flags);
+        std::copy(output.begin(), output.end(), after.begin() + a);
+        std::copy(success.begin(), success.end(), valid.begin() + a);
+      }
+      const auto start = count * begin / jobs;
+      const auto stop = count * end / jobs;
+      if (start < stop) {
+        const auto flow = candidates(start, stop);
+        std::copy(flow.forward.begin(), flow.forward.end(),
+                  candidate_flow->forward.begin() + start);
+        std::copy(flow.valid.begin(), flow.valid.end(),
+                  candidate_flow->valid.begin() + start);
+      }
+    });
+  } else {
+    valid = track(before, after, flags);
+    if (count) *candidate_flow = candidates(0, count);
+  }
   // Retry rejected seeds using the same pyramids and the original visual test.
   if (seeded) {
     std::vector<cv::Point2f> missed, recovered;
@@ -111,9 +179,9 @@ void StereoFrontend::MatchStereo(const StereoImages& images,
   MatchStereo(stereo_flow, features, refine);
 }
 
-void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
-                                 std::vector<Observation>& features,
-                                 bool refine) const {
+void StereoFrontend::MatchStereo(
+    StereoLkPyramids& stereo_flow, std::vector<Observation>& features,
+    bool refine, const std::vector<Observation>* verified) const {
   if (raw_context_) {
     RawStereoFrontend(raw_context_, photometric_stereo_, parallel_)
         .MatchStereo(stereo_flow, features, refine);
@@ -133,20 +201,26 @@ void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
   stereo_flow.BuildIfNeeded();
   const auto& left_pyramid = stereo_flow.left_;
   const auto& right_pyramid = stereo_flow.right_;
-  auto match = [&](size_t begin, size_t end) {
+  // Fresh disparities still use the full coarse-to-fine search. When a
+  // stereo pair just passed that check and the anchor only moved by a
+  // subpixel amount, start in its local basin in both directions.
+  const auto search = [&](const std::vector<size_t>& indices, bool local) {
+    if (indices.empty()) return;
+    const int level = local ? 1 : StereoLkPyramids::kMaxLevel;
     std::vector<cv::Point2f> local_left, local_right;
-    local_left.reserve(end - begin);
-    local_right.reserve(end - begin);
-    for (size_t i = begin; i < end; ++i) {
+    local_left.reserve(indices.size());
+    local_right.reserve(indices.size());
+    for (size_t i : indices) {
       local_left.push_back(left[i]);
       local_right.push_back(right[i]);
+      if (local) local_right.back().x += left[i].x - (*verified)[i].pixel.x;
     }
     std::vector<unsigned char> local_forward(local_right.size()),
         local_backward;
     std::vector<float> local_errors(local_right.size()), local_backward_errors;
     cv::calcOpticalFlowPyrLK(
         left_pyramid, right_pyramid, local_left, local_right, local_forward,
-        local_errors, StereoLkPyramids::kWindow, StereoLkPyramids::kMaxLevel,
+        local_errors, StereoLkPyramids::kWindow, level,
         kCriteria, cv::OPTFLOW_USE_INITIAL_FLOW);
     std::vector<size_t> forward_indices;
     std::vector<cv::Point2f> reverse_input, local_reverse;
@@ -157,20 +231,46 @@ void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
           std::abs(local_left[i].y - found.y) < .8 && disparity > .8 && disparity < 180) {
         forward_indices.push_back(i);
         reverse_input.push_back(found);
+        if (local) local_reverse.push_back(local_left[i]);
       }
     }
     if (reverse_input.empty()) return;
     cv::calcOpticalFlowPyrLK(right_pyramid, left_pyramid, reverse_input,
                              local_reverse, local_backward,
                              local_backward_errors, StereoLkPyramids::kWindow,
-                             StereoLkPyramids::kMaxLevel, kCriteria);
+                             level, kCriteria,
+                             local ? cv::OPTFLOW_USE_INITIAL_FLOW : 0);
     for (size_t j = 0; j < forward_indices.size(); ++j) {
       const size_t i = forward_indices[j];
-      const size_t index = begin + i;
-      right[index] = local_right[i];
+      const size_t index = indices[i];
       accepted[index] = local_backward[j] &&
                         cv::norm(local_left[i] - local_reverse[j]) < .5;
+      if (accepted[index]) right[index] = local_right[i];
     }
+  };
+  const bool rematch = verified && verified->size() == count;
+  auto match = [&](size_t begin, size_t end) {
+    std::vector<size_t> full, local;
+    full.reserve(end - begin);
+    if (rematch) local.reserve(end - begin);
+    for (size_t i = begin; i < end; ++i) {
+      const auto how = rematch ? ViAnchorSearch((*verified)[i], features[i])
+                               : ViStereoSearch::kFull;
+      if (how == ViStereoSearch::kReuse) {
+        accepted[i] = 1;
+        right[i].y = features[i].right_y;
+      } else if (how == ViStereoSearch::kLocal) {
+        local.push_back(i);
+      } else {
+        full.push_back(i);
+      }
+    }
+    search(local, true);
+    // A failed local check falls back to the original global search
+    // using the original seed, never the rejected candidate.
+    for (size_t i : local)
+      if (!accepted[i]) full.push_back(i);
+    search(full, false);
   };
   if (parallel_ && count > 1)
     parallel_->Run(count, match);
@@ -189,14 +289,23 @@ void StereoFrontend::MatchStereo(StereoLkPyramids& stereo_flow,
 void StereoFrontend::TrackMonoCandidates(
     const StereoImages& previous, const StereoImages& current,
     const std::vector<Observation>& mapped, OrbAppearanceChecks* appearance,
-    std::vector<cv::Point2f>* drifted, int max_hamming) {
+    std::vector<cv::Point2f>* drifted, int max_hamming,
+    const TemporalFlowResult* candidate_flow) {
   if (mono_candidates_.empty()) return;
-  std::vector<cv::Point2f> before;
-  before.reserve(mono_candidates_.size());
-  for (const auto& c : mono_candidates_) before.push_back(c.pixel);
-  const auto flow = raw_context_
-      ? ImageTemporalFlow(previous.left, current.left, before, false, {}, .7)
-      : ExposureTemporalFlow(previous.left, current.left, before, false, 1., .7);
+  TemporalFlowResult local;
+  if (!candidate_flow || candidate_flow->valid.empty()) {
+    std::vector<cv::Point2f> before;
+    before.reserve(mono_candidates_.size());
+    for (const auto& c : mono_candidates_) before.push_back(c.pixel);
+    local = raw_context_
+        ? ImageTemporalFlow(previous.left, current.left, before, false, {}, .7, nullptr, parallel_)
+        : ExposureTemporalFlow(previous.left, current.left, before, false, 1., .7);
+    candidate_flow = &local;
+  }
+  const auto& flow = *candidate_flow;
+  if (flow.valid.size() != mono_candidates_.size() ||
+      flow.forward.size() != mono_candidates_.size())
+    throw std::invalid_argument("Unexpected candidate flow size");
   std::vector<MonoCandidate> kept;
   std::vector<TemporalAppearanceObservation> matches;
   kept.reserve(mono_candidates_.size());
@@ -264,7 +373,8 @@ void StereoFrontend::RefillMonoCandidates(
 }
 
 void StereoFrontend::RefillTemporalCandidates(
-    const cv::Mat& image, const std::vector<Observation>& mapped, int capacity) {
+    const cv::Mat& image, const std::vector<Observation>& mapped, int capacity,
+    const TemporalCorners* prepared) {
   if (capacity <= 0 || image.rows <= 32 || image.cols <= 32) return;
   const auto limit = static_cast<size_t>(capacity);
   if (mono_candidates_.size() >= limit) return;
@@ -275,9 +385,15 @@ void StereoFrontend::RefillTemporalCandidates(
     cv::circle(mask, candidate.pixel, 8, cv::Scalar(0), -1);
   std::vector<cv::Point2f> corners;
   const int needed = static_cast<int>(limit - mono_candidates_.size());
-  cv::goodFeaturesToTrack(image, corners, needed, .01, 8, mask);
+  const auto detect = [&](double quality) {
+    if (prepared)
+      corners = prepared->Select(mask, needed, quality);
+    else
+      cv::goodFeaturesToTrack(image, corners, needed, quality, 8, mask);
+  };
+  detect(.01);
   if (corners.size() < static_cast<size_t>(std::min(needed / 2, 100)))
-    cv::goodFeaturesToTrack(image, corners, needed, .0025, 8, mask);
+    detect(.0025);
   if (mapped.size() < kWeakTrackingObservations) {
     StereoFrame reserved;
     reserved.observations = mapped;

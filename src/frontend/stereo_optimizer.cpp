@@ -3,6 +3,7 @@
 #include <ceres/rotation.h>
 
 #include <algorithm>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <opencv2/calib3d.hpp>
@@ -12,6 +13,7 @@
 
 #include "tiger_vslam/bundle_solver.h"
 #include "tiger_vslam/bundle_solver_internal.h"
+#include "tiger_vslam/local_map_snapshot.h"
 #include "tiger_vslam/pose_refinement_internal.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 
@@ -139,6 +141,66 @@ bool RefineTrackingPose(
       inliers = std::move(polished);
     }
   }
+  return true;
+}
+
+bool TryRefineInertialPrediction(
+    const StereoFactorFactory& factory, StereoFrame& frame,
+    const LocalMapSnapshot& snapshot, const TrackingBudget& budget,
+    double meters_per_unit, PoseDiagnostics& diagnostics) {
+  const auto& prior = frame.pose;
+  const size_t inputs = frame.observations.size();
+  if (inputs < 60 || !factory.geometry() || !IsRigidPose(prior) ||
+      !std::isfinite(meters_per_unit) || meters_per_unit <= 0)
+    return false;
+
+  // The pose-only solve holds landmarks fixed. Use observation slots as
+  // dense point indices so even sparse global IDs require only O(n) storage.
+  auto measured = frame.observations;
+  std::vector<Landmark> points;
+  points.reserve(inputs);
+  std::vector<Observation> support;
+  support.reserve(inputs);
+  const auto inlier = [&](const CameraPose& pose, const Observation& obs) {
+    return factory.Inlier(pose, obs, points[obs.point], 2.5);
+  };
+  for (auto& obs : measured) {
+    const auto* point = snapshot.FindPoint(obs.point);
+    if (!point || !factory.ValidMeasurement(obs)) return false;
+    obs.point = static_cast<int>(points.size());
+    points.push_back({point->position, point->depth_information});
+    if (inlier(prior, obs)) support.push_back(obs);
+  }
+  const size_t minimum = inputs - inputs / 3;
+  // A single textured corner cannot constrain a fast rotation reliably.
+  // Verify field-of-view coverage before and after the native-pixel fit.
+  const auto supported = [&] {
+    if (support.size() < minimum) return false;
+    const auto& image = factory.geometry()->left();
+    std::bitset<16> cells;
+    for (const auto& obs : support) {
+      const int x = std::clamp(int(4 * obs.pixel.x / image.width()), 0, 3);
+      const int y = std::clamp(int(4 * obs.pixel.y / image.height()), 0, 3);
+      cells.set(4 * y + x);
+    }
+    return cells.count() >= 6;
+  };
+  if (!supported()) return false;
+
+  // Apply the full native-pixel fit and reclassify *all* tracks. Large
+  // changes require independent geometric consensus, even with many inliers.
+  auto refined = prior;
+  if (!RefineTrackingPose(factory, refined, support, measured, points, budget,
+                          inlier) ||
+      !supported() ||
+      meters_per_unit * (refined.Center() - prior.Center()).norm() > .01 ||
+      Eigen::AngleAxisd(refined.rotation * prior.rotation.transpose()).angle() >
+          .017453292519943295)
+    return false;
+  for (auto& obs : support) obs.point = frame.observations[obs.point].point;
+  diagnostics = {static_cast<int>(inputs), 0, static_cast<int>(support.size())};
+  frame.pose = refined;
+  frame.observations = std::move(support);
   return true;
 }
 

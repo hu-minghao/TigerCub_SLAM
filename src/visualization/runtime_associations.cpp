@@ -125,13 +125,32 @@ RuntimeAssociations BuildRuntimeAssociations(
   return result;
 }
 
-std::vector<RuntimeLoopSegment> ResolveLoopSegments(
+namespace {
+// In ENU an edge can only join two published GVINS epochs. A local-map
+// centre is in a different frame and cannot fill a gap before alignment.
+std::unordered_map<int, Vector3> FrameCenters(
     const std::vector<RuntimePose>& trajectory,
-    const std::vector<std::pair<int, int>>& edges) {
+    const std::vector<RuntimeGlobalPoint>* global) {
   std::unordered_map<int, Vector3> centers;
+  if (global) {
+    centers.reserve(global->size());
+    for (const auto& point : *global)
+      if (point.frame >= 0) centers.emplace(point.frame, point.position);
+    return centers;
+  }
   centers.reserve(trajectory.size());
   for (const auto& pose : trajectory)
     if (pose.frame >= 0) centers.emplace(pose.frame, pose.pose.Center());
+  return centers;
+}
+}  // namespace
+
+std::vector<RuntimeLoopSegment> ResolveLoopSegments(
+    const std::vector<RuntimePose>& trajectory,
+    const std::vector<std::pair<int, int>>& edges,
+    const std::vector<RuntimeGlobalPoint>* global) {
+  if (edges.empty()) return {};
+  const auto centers = FrameCenters(trajectory, global);
   std::vector<RuntimeLoopSegment> segments;
   segments.reserve(edges.size());
   for (const auto& edge : edges) {
@@ -145,11 +164,10 @@ std::vector<RuntimeLoopSegment> ResolveLoopSegments(
 
 std::vector<RuntimeAssociationSegment> ResolveAssociationSegments(
     const std::vector<RuntimePose>& trajectory,
-    const std::vector<RuntimeAssociationEdge>& edges) {
-  std::unordered_map<int, Vector3> centers;
-  centers.reserve(trajectory.size());
-  for (const auto& pose : trajectory)
-    if (pose.frame >= 0) centers.emplace(pose.frame, pose.pose.Center());
+    const std::vector<RuntimeAssociationEdge>& edges,
+    const std::vector<RuntimeGlobalPoint>* global) {
+  if (edges.empty()) return {};
+  const auto centers = FrameCenters(trajectory, global);
   std::vector<RuntimeAssociationSegment> segments;
   segments.reserve(edges.size());
   for (const auto& edge : edges) {

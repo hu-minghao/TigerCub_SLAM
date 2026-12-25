@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -17,6 +18,9 @@ struct LandmarkDisplaySample {
   int id;
   Vector3 position;
   std::optional<LandmarkState> state;
+  // Working-camera coordinates, taken from the same map revision as XYZ.
+  int64_t host_timestamp_ns = -1;
+  Vector3 host_position = Vector3::Zero();
 };
 LandmarkState ClassifyLandmarkSupport(size_t keyframes, int birth_frame,
                                       int last_frame, int window_start);

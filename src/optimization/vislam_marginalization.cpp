@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <unordered_set>
 
+#include "tiger_vslam/depth_loss.h"
+#include "tiger_vslam/landmark_quality.h"
 #include "vislam_factors.h"
 
 namespace keyframe::inertial {
@@ -79,7 +81,9 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
                  const std::vector<size_t>& drops,
                  const std::vector<ceres::ResidualBlockId>& previous,
                  const std::vector<TrackRows>& tracks,
-                 const std::vector<MotionRows>& motion) {
+                 const std::vector<MotionRows>& motion,
+                 const WindowGeometry* mono) {
+  const bool deferred = mono && window.stats.latest_only;
   auto& frames = window.frames;
   ceres::Problem::EvaluateOptions options;
   const size_t compact = window.PoseOnlyCount();
@@ -114,6 +118,33 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   }
   if (drops.empty() && cut == compact) return true;
 
+  // A fix only needs poses. Doppler also needs both velocities. Keep the
+  // newest receiver clock as a bridge to the next epoch, even when its
+  // velocity endpoints disappear before that epoch arrives.
+  std::unordered_set<int> lost_pose, lost_motion;
+  std::vector<double*> clocks;
+  std::unordered_set<int64_t> keep_clock;
+  const auto retire = [&](const GnssState::Row& row) {
+    return lost_pose.count(row.left) || lost_pose.count(row.right) ||
+           (row.clock_ns >= 0 &&
+            (lost_motion.count(row.left) || lost_motion.count(row.right)));
+  };
+  if (window.gnss) {
+    for (size_t i : drops) lost_pose.insert(frames[i].id);
+    for (size_t i = compact; i < cut; ++i) lost_motion.insert(frames[i].id);
+    auto& knots = window.gnss->clocks;
+    if (!knots.empty()) keep_clock.insert(knots.rbegin()->first);
+    for (const auto& row : window.gnss->rows)
+      if (row.clock_ns >= 0 && !retire(row)) keep_clock.insert(row.clock_ns);
+    for (auto& [stamp, knot] : knots) {
+      if (keep_clock.count(stamp)) continue;
+      auto* clock = knot.x.data();
+      problem.SetParameterBlockVariable(clock);
+      options.parameter_blocks.push_back(clock);
+      clocks.push_back(clock);
+      eliminate += 5;
+    }
+  }
   // Each pose precedes its optional motion block. Scatter columns into QR
   // order: [departing states, retiring v/bg/ba, surviving poses and full
   // states].
@@ -122,7 +153,8 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
     if (!departing[i]) eliminate += 9;
   const int nav = window.prior ? window.prior->Column(frames.size())
                                : static_cast<int>(15 * frames.size());
-  const int cols = nav + (window.rig ? 7 : 0);
+  const int cols = nav + (window.rig ? 7 : 0) + (window.gnss ? 7 : 0) +
+                   5 * static_cast<int>(clocks.size() + keep_clock.size());
   std::vector<int> dest_col;
   dest_col.reserve(cols);
   for (int j = 0; j < motion_col; ++j) dest_col.push_back(j);
@@ -148,7 +180,40 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
     next.rig = window.rig->x;
     for (int j = 0; j < 7; ++j) dest_col.push_back(keep_col++);
   }
+  if (window.gnss) {
+    auto* x = window.gnss->x.data();
+    for (auto* block : {x, x + 3, x + 4}) {
+      problem.SetParameterBlockVariable(block);
+      options.parameter_blocks.push_back(block);
+    }
+    next.gnss = window.gnss->x;
+    for (int j = 0; j < 7; ++j) dest_col.push_back(keep_col++);
+    for (auto& [stamp, knot] : window.gnss->clocks) {
+      if (!keep_clock.count(stamp)) continue;
+      problem.SetParameterBlockVariable(knot.x.data());
+      options.parameter_blocks.push_back(knot.x.data());
+      next.clocks.emplace(stamp, knot.x);
+      for (int j = 0; j < 5; ++j) dest_col.push_back(keep_col++);
+    }
+  }
   if (keep_col != cols || motion_col != eliminate) return false;
+  // Conditional monocular solves omit constant historical pixels. Restore
+  // only departing fixed-point rows and every view of each retiring XYZ.
+  const auto materialize = [&](const TrackRows& rows, size_t j) {
+    if (rows.rows[j]) return rows.rows[j];
+    auto& track = *rows.track;
+    const auto& [i, obs] = track.observations[j];
+    return problem.AddResidualBlock(
+        PixelCost(*mono, obs), DepthWeightedHuber(2.5, track.depth_information),
+        frames.at(i).state.pose.data(), track.position.data());
+  };
+  if (deferred) {
+    for (const auto& t : tracks) {
+      if (!t.track->fixed) continue;
+      for (size_t j = 0; j < t.rows.size(); ++j)
+        if (departing[t.track->observations[j].first]) materialize(t, j);
+    }
+  }
   // For an interior removal both adjacent IMU factors go into the same
   // prior. Never also add a re-integrated edge across this interval.
   // Adjacent departures can share an IMU edge and the previous prior.
@@ -156,22 +221,24 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   std::unordered_set<ceres::ResidualBlockId> seen(previous.begin(),
                                                   previous.end());
   blocks.insert(blocks.end(), previous.begin(), previous.end());
+  const auto collect = [&](double* parameters) {
+    std::vector<ceres::ResidualBlockId> connected;
+    problem.GetResidualBlocksForParameterBlock(parameters, &connected);
+    for (auto block : connected)
+      if (seen.insert(block).second) blocks.push_back(block);
+  };
+  for (auto* clock : clocks) collect(clock);
   for (size_t drop : drops) {
-    const auto collect = [&](double* parameters) {
-      std::vector<ceres::ResidualBlockId> connected;
-      problem.GetResidualBlocksForParameterBlock(parameters, &connected);
-      for (auto block : connected)
-        if (seen.insert(block).second) blocks.push_back(block);
-    };
     auto* pose = frames[drop].state.pose.data();
     collect(pose);
     if (drop >= compact) collect(pose + 6);
   }
 
-  // Partial retirement touches motion factors only. Keep the gauge anchor
-  // and all active pixel factors nonlinear, including fixed-point pixels.
+  // Collect each retiring velocity's Doppler as well as its motion rows.
+  // Keep pose anchors and active pixels nonlinear.
   for (size_t i = compact; i < cut; ++i) {
     if (departing[i]) continue;
+    if (!keep_clock.empty()) collect(frames[i].state.pose.data() + 6);
     for (auto block : {motion[i].stationary, motion[i].from_previous,
                        motion[i + 1].from_previous})
       if (block && seen.insert(block).second) blocks.push_back(block);
@@ -186,7 +253,7 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   FixedView released;
   for (const auto& t : tracks) {
     if (t.track->fixed || t.rows.empty()) continue;
-    variable_pixels.insert(t.rows.begin(), t.rows.end());
+    if (!deferred) variable_pixels.insert(t.rows.begin(), t.rows.end());
     const auto& views = t.track->observations;
     // A released keyframe can remain a fixed-pose observer. Keep its
     // pixels nonlinear, outside QR, while the point still has a live view.
@@ -224,9 +291,11 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   };
   int nav_rows = 0;
   for (auto b : blocks) nav_rows += rows(b);
+  size_t pixel_block = blocks.size();
   for (const auto* t : retiring) {
     options.parameter_blocks.push_back(t->track->position.data());
-    blocks.insert(blocks.end(), t->rows.begin(), t->rows.end());
+    for (size_t j = 0; j < t->rows.size(); ++j)
+      blocks.push_back(materialize(*t, j));
   }
   ceres::CRSMatrix jac;
   std::vector<double> residual;
@@ -254,11 +323,31 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   dest = nav_rows;
   for (const auto* t : retiring) {
     int count = 0;
-    for (auto b : t->rows) count += rows(b);
+    for (size_t j = 0; j < t->rows.size(); ++j)
+      count += rows(blocks[pixel_block++]);
     Eigen::MatrixXd point = Eigen::MatrixXd::Zero(count, 3);
     system.middleRows(dest, count).setZero();
     read(count, &point);
     const auto qr = point.colPivHouseholderQr();
+#ifndef VSLAM_EXPERIMENTAL_MONO_INVERSE_DEPTH
+    // Condition on the current poses only for this observability test.
+    // For Jp P = Q R, the radial variance is ||R^-T P^T ray||^2.
+    // Never freeze a weak two-view linearization into the navigation prior.
+    // Skipped surviving pixels remain available for later triangulation.
+    if (mono && t->rows.size() == 2) {
+      if (qr.rank() != 3) continue;
+      const auto& host = frames.at(t->track->observations.front().first).state;
+      const Vector3 delta = t->track->position - host.Position() -
+                            host.Rotation() * mono->body_from_camera.translation;
+      const double range = delta.norm();
+      if (!(range > 0)) continue;
+      const Vector3 direction = qr.colsPermutation().transpose() * (delta / range);
+      const Vector3 sigma = qr.matrixR().topLeftCorner<3, 3>().transpose()
+                                .triangularView<Eigen::Lower>().solve(direction);
+      if (!sigma.allFinite() || sigma.norm() > kWeakDepthRelativeSigma * range)
+        continue;
+    }
+#endif
     const int keep = count - qr.rank();
     auto track_rows = system.middleRows(dest, count);
     system.middleRows(dest, keep) =
@@ -278,6 +367,19 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   next.root = compressed.leftCols(cols - eliminate);
   next.offset = compressed.col(cols - eliminate);
   window.prior = std::move(next);
+  if (window.gnss) {
+    auto& rows = window.gnss->rows;
+    const auto first = std::remove_if(rows.begin(), rows.end(), retire);
+    window.gnss->retired += static_cast<int>(rows.end() - first);
+    rows.erase(first, rows.end());
+    auto& knots = window.gnss->clocks;
+    for (auto it = knots.begin(); it != knots.end();) {
+      if (keep_clock.count(it->first))
+        ++it;
+      else
+        it = knots.erase(it);
+    }
+  }
   if (released.id >= 0) {
     window.boundary.push_back(std::move(released));
     while (window.boundary.size() > window.fixed_capacity)

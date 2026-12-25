@@ -11,7 +11,6 @@
 namespace keyframe {
 namespace {
 constexpr int64_t kRpeIntervalNs = kRuntimeRpeIntervalSeconds * 1000000000LL;
-constexpr int64_t kTimestampToleranceNs = 1000000;
 
 std::vector<std::pair<int64_t, int64_t>> ReadCoverage(
     const std::filesystem::path& file) {
@@ -68,14 +67,28 @@ RuntimeEvaluator::RuntimeEvaluator(const std::filesystem::path& dataset) {
             pose.position.z() >> w >> x >> y >> z))
         throw std::runtime_error("真值行格式错误");
       pose.rotation = Eigen::Quaterniond(w, x, y, z);
+      // Some EuRoC references (including MH_04) have small quaternion
+      // norm errors. Normalize before interpolation, as in the CSV scorer.
+      constexpr double kReferenceNormTolerance = 1e-3;
       if (!pose.position.allFinite() || !pose.rotation.coeffs().allFinite() ||
-          std::abs(pose.rotation.norm() - 1) > 1e-4 ||
+          std::abs(pose.rotation.norm() - 1) > kReferenceNormTolerance ||
           (!truth_.empty() && pose.timestamp <= truth_.back().timestamp))
         throw std::runtime_error("真值非有限、四元数无效或时间戳非递增");
       pose.rotation.normalize();
       truth_.push_back(pose);
     }
     if (truth_.size() < 2) throw std::runtime_error("真值不足两帧");
+    if (std::filesystem::exists(dataset / "kitti.json")) {
+      // This adapter has one reference pose per exposure. At ~103.6 ms
+      // per frame no 2 s pair meets the EuRoC 1 ms tolerance. Match the
+      // closest real exposure within half the median camera period.
+      std::vector<int64_t> periods;
+      for (size_t i = 1; i < truth_.size(); ++i)
+        periods.push_back(truth_[i].timestamp - truth_[i - 1].timestamp);
+      std::sort(periods.begin(), periods.end());
+      const auto n = periods.size();
+      rpe_tolerance_ns_ = (periods[(n - 1) / 2] + periods[n / 2] + 3) / 4;
+    }
     const auto coverage = file.parent_path() / "coverage.csv";
     if (std::filesystem::exists(coverage)) coverage_ = ReadCoverage(coverage);
     status_ = "参考仅用于评价";
@@ -85,7 +98,7 @@ RuntimeEvaluator::RuntimeEvaluator(const std::filesystem::path& dataset) {
   }
 }
 std::optional<RuntimeEvaluator::TruthPose> RuntimeEvaluator::Interpolate(
-    int64_t timestamp) const {
+    int64_t timestamp, Target target) const {
   if (truth_.empty() || timestamp < truth_.front().timestamp ||
       timestamp > truth_.back().timestamp)
     return std::nullopt;
@@ -101,13 +114,15 @@ std::optional<RuntimeEvaluator::TruthPose> RuntimeEvaluator::Interpolate(
     result.rotation = a->rotation.slerp(fraction, b->rotation);
   }
   result.timestamp = timestamp;
-  result.position += result.rotation * body_translation_;
-  result.rotation = result.rotation * Eigen::Quaterniond(body_rotation_);
+  if (target == Target::kCamera) {
+    result.position += result.rotation * body_translation_;
+    result.rotation = result.rotation * Eigen::Quaterniond(body_rotation_);
+  }
   return result;
 }
 RuntimeMetrics RuntimeEvaluator::Evaluate(
     const std::vector<RuntimePose>& estimates,
-    bool restrict_to_reference_segments, bool scale_align) const {
+    bool restrict_to_reference_segments, bool scale_align, Target sensor) const {
   RuntimeMetrics result;
   result.truth_status = status_;
   if (!truth_.empty())
@@ -126,7 +141,7 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
       if (segment == coverage->size()) break;
       if (pose.timestamp < (*coverage)[segment].first) continue;
     }
-    const auto match = Interpolate(pose.timestamp);
+    const auto match = Interpolate(pose.timestamp, sensor);
     if (match) {
       selected.push_back(pose);
       truth.push_back(*match);
@@ -182,7 +197,7 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
       --end;
     const auto j = static_cast<size_t>(end - selected.begin());
     if (coverage && segments[i] != segments[j]) continue;
-    if (j <= i || std::abs(end->timestamp - target) > kTimestampToleranceNs)
+    if (j <= i || std::abs(end->timestamp - target) > rpe_tolerance_ns_)
       continue;
     const Matrix3 ra = selected[i].pose.rotation.transpose();
     const Matrix3 rb = selected[j].pose.rotation.transpose();

@@ -14,8 +14,7 @@ struct InertialResidual {
   template <class T>
   bool operator()(const T* pi, const T* vi, const T* bi, const T* pj,
                   const T* vj, const T* bj, const T* gravity,
-                  T* residual, const T* clock_delta = nullptr,
-                  const double* clock_jacobian = nullptr) const {
+                  T* residual, const T* extra_correction = nullptr) const {
     T qi[4], qj[4], inverse[4], relative[4], delta[4], corrected[4];
     ceres::AngleAxisToQuaternion(pi, qi);
     ceres::AngleAxisToQuaternion(pj, qj);
@@ -26,9 +25,10 @@ struct InertialResidual {
     for (int k = 0; k < 6; ++k) bias[k] = bi[k] - T(integration.bias[k]);
     Eigen::Matrix<T, 9, 1> correction =
         integration.bias_jacobian.cast<T>() * bias;
-    if (clock_delta)
-      for (int k = 0; k < 9; ++k)
-        correction[k] += T(clock_jacobian[k]) * *clock_delta;
+    // Time and sensor calibration both linearize in the same right
+    // rotation tangent, followed by velocity and position increments.
+    if (extra_correction)
+      for (int k = 0; k < 9; ++k) correction[k] += extra_correction[k];
     ceres::AngleAxisToQuaternion(correction.data(), delta);
     const auto& r = integration.rotation;
     const T original[4] = {T(r.w()), T(r.x()), T(r.y()), T(r.z())};

@@ -320,6 +320,12 @@ void FisheyeViSpacing() {
         "Adjacent budget-only degradation must not launch a seed search");
   Check(visual.Evaluate(tracked, &last, 5, {}, false, {}).urgent,
         "VI spacing must not affect visual keyframe promotion");
+  KeyframePolicy pinhole({350, 350, 320, 240, .1}, {}, 250, false, true);
+  Check(!pinhole.Evaluate(tracked, &last, 5, {}, false, {}).requested,
+        "Pinhole VI must not map the same low-baseline pair twice");
+  Check(KeyframePolicy({350, 350, 320, 240, .1}, {}, 250)
+            .Evaluate(tracked, &last, 5, {}, false, {}).urgent,
+        "Pure stereo must retain its support threshold");
   tracked.frame.timestamp += 50000000;
   Check(Has(demand(), KeyframeReason::kLowSupport),
         "A slower camera must still replenish moderate support");
@@ -333,6 +339,8 @@ void FisheyeViSpacing() {
         "Relocalization must bypass the spacing rule");
   tracked.relocalized = false;
   tracked.frame.observations.resize(39);
+  Check(pinhole.Evaluate(tracked, &last, 5, {}, false, {}).urgent,
+        "Pinhole VI delayed a genuine support shortage");
   Check(Has(demand(), KeyframeReason::kLowSupport) && demand().urgent,
         "Weak stereo must retain immediate promotion");
 }

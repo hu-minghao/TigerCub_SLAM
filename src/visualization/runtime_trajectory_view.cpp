@@ -1,4 +1,5 @@
 #include <QCheckBox>
+#include <QImage>
 #include <QLinearGradient>
 #include <QMouseEvent>
 #include <QPainter>
@@ -12,10 +13,13 @@
 #include <chrono>
 #include <cmath>
 #include <iterator>
+#include <map>
+#include <opencv2/imgproc.hpp>
 
-#include "tiger_vslam/camera_frustum.h"
+#include "runtime_camera_rig.h"
 #include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/runtime_views.h"
+#include "runtime_ground_map.h"
 namespace keyframe {
 namespace {
 QColor AssociationColor(int shared, int maximum) {
@@ -102,6 +106,41 @@ void DrawLandmark(QPainter& painter, const QPointF& pixel,
   painter.drawEllipse(pixel, 5.5, 5.5);
 }
 
+// Avoid sending thousands of sub-pixel edges through Qt's antialiased
+// stroker. Keep both ends of every continuous segment, including short ones.
+// Re-project on each paint, so zooming in restores the original detail.
+class ScreenPath {
+ public:
+  explicit ScreenPath(double pixel_ratio) : tolerance_(.5 / pixel_ratio) {}
+  void Start(const QPointF& pixel) {
+    Finish();
+    Append(pixel);
+  }
+  void Append(const QPointF& pixel) {
+    points_.emplace_back(pixel.x(), pixel.y());
+  }
+  const QPainterPath& Finish() {
+    if (points_.empty()) return path_;
+    // Keep the line open at segment boundaries, even on a return to the
+    // exact same position. OpenCV treats identical endpoints as a polygon.
+    const bool closed = points_.front() == points_.back();
+    if (!closed && points_.size() > 2) {
+      cv::approxPolyDP(points_, simplified_, tolerance_, false);
+      points_.swap(simplified_);
+    }
+    path_.moveTo(points_.front().x, points_.front().y);
+    for (size_t i = 1; i < points_.size(); ++i)
+      path_.lineTo(points_[i].x, points_[i].y);
+    points_.clear();
+    return path_;
+  }
+
+ private:
+  const double tolerance_;
+  std::vector<cv::Point2f> points_, simplified_;
+  QPainterPath path_;
+};
+
 void DrawLandmarkLegend(QPainter& painter, int width, int height) {
   const std::pair<const char*, QColor> legend[] = {
       {"◆ 候选", kCandidate}, {"● 确认", kConfirmed}, {"□ 休眠", kDormant},
@@ -119,8 +158,15 @@ void DrawLandmarkLegend(QPainter& painter, int width, int height) {
   }
 }
 }  // namespace
-TrajectoryView::TrajectoryView(QWidget* parent, bool imu)
+TrajectoryView::TrajectoryView(QWidget* parent, bool imu,
+                               std::optional<GroundMapOptions> ground)
     : QWidget(parent), imu_visible_(imu) {
+  if (ground) {
+    ground_ = new GroundMapLayer(this, *ground);
+    map_ = truth_ = keyframes_visible_ = associations_visible_ = false;
+    yaw_ = -.18;
+    pitch_ = -.56;
+  }
   setMinimumSize(300, 300);
   setObjectName("trajectoryView");
   auto* header = new QVBoxLayout(this);
@@ -154,12 +200,34 @@ TrajectoryView::TrajectoryView(QWidget* parent, bool imu)
   follow_control_ =
       add_layer("跟随", "followCameraControl", "将三维视图中心跟随当前相机。",
                 false, &TrajectoryView::SetFollow);
-  add_layer("地图", "mapLayerControl", "显示稀疏地图点及当前观测标记。", map_,
+  if (ground_) {
+    add_layer("底图", "groundLayerControl",
+              ground->online ? "地面显示道路与建筑。在线瓦片请求会透露当前视野的大致区域。"
+                             : "在 ENU 地面显示本地 GeoJSON，禁止联网。",
+              ground_visible_, &TrajectoryView::SetGroundVisible);
+    add_layer("GVINS", "gnssLayerControl",
+              "绿色为视觉、IMU 和 GNSS 融合后的机体位置。橙色虚线为断星期间的推算。",
+              global_visible_, &TrajectoryView::SetGlobalVisible);
+    gnss_control_ = add_layer("原始 GNSS", "rawGnssLayerControl",
+              "蓝色点线为融合前的接收机位置解。无效定位或长时间缺测时断开。"
+              "逐星观测没有直接位置解。",
+              gnss_visible_, &TrajectoryView::SetGnssVisible);
+    gnss_control_->setEnabled(false);
+    add_layer("关键帧", "gvinsKeyframesControl",
+              "用金色圆点标出关键帧曝光时的 GVINS 机体位置。",
+              keyframes_visible_, &TrajectoryView::SetKeyframesVisible);
+  }
+  add_layer(ground_ ? "点云" : "地图", "mapLayerControl",
+            ground_ ? "显示按当前相机配准的局部稀疏点云。" : "显示稀疏地图点及当前观测标记。", map_,
             &TrajectoryView::SetMapVisible);
   if (imu)
     add_layer("IMU", "imuLayerControl",
-              "紫色虚线显示 IMU 原点的轨迹。红、绿、蓝分别表示机体 X、Y、Z 轴。",
+              "紫色为 IMU 轨迹和相机连接。红、绿、蓝分别表示曝光时机体 X、Y、Z 轴。",
               true, &TrajectoryView::SetImuVisible);
+  magnify_control_ = add_layer("放大外参", "magnifyRigControl",
+              "远景按同一倍率放大传感器间距。取消勾选恢复真实尺度。轨迹和地图不缩放。",
+              magnify_rig_, &TrajectoryView::SetRigMagnified);
+  magnify_control_->hide();
   add_layer("参考", "referenceLayerControl", "显示对齐后的参考轨迹。", truth_,
             &TrajectoryView::SetTruthVisible);
   add_layer("回环", "loopEdgesControl", "显示已提交的回环边。",
@@ -174,6 +242,10 @@ TrajectoryView::TrajectoryView(QWidget* parent, bool imu)
                              &TrajectoryView::SetAfterVisible);
   before_control_->setEnabled(false);
   after_control_->setEnabled(false);
+  if (ground_) {
+    before_control_->hide();
+    after_control_->hide();
+  }
   header->addWidget(layers_, 0, Qt::AlignLeft);
   header->addStretch();
   setToolTip(
@@ -181,16 +253,57 @@ TrajectoryView::TrajectoryView(QWidget* parent, bool imu)
       "双击适配\n青色：估计；灰色虚线：对齐后的参考轨迹"
       "；金色：关键帧。\n最终结果：橙色虚线为收尾精化前轨迹，青色实线为精化后轨"
       "迹"
-      "，同一地图坐标，无额外对齐。\n共视：蓝色连线表示关键帧共享地图点，"
+      "，两条轨迹使用相同坐标系。收尾保留视角，点击适配视图可查看全貌。\n"
+      "共视：蓝色连线表示关键帧共享地图点，"
       "线宽/亮度随共享点数增加；金色连线表示当前帧与关键帧的匹配。\n"
       "地图点：橙菱形为候选、青圆为确认、空心灰方块为休眠、红叉为退役。"
       "蓝色虚线环为当前单目观测，白色实线环为当前双目观测。\n"
       "网格位于地图 XY 平面（Z = 0），单目划分为地图单位，双目以米为单位。\n"
       "视锥前框的小方形标出相机图像的左上角，并随相机滚转。");
+  if (ground_)
+    setToolTip("左键旋转 · 右键平移 · 滚轮缩放 · 双击适配\n"
+               "对齐前显示局部跟踪。对齐后底图位于 ENU 水平面。\n"
+               "GVINS 绿线为融合机体轨迹，橙色虚线为断星推算。\n"
+               "原始 GNSS 蓝色点线为接收机位置解，保留未通过融合筛选的有效定位点。\n"
+               "紫色为按各自参考帧校正的 IMU 高频传播。相机由同一机体位姿与外参计算。\n"
+               "OpenStreetMap 许可  https://www.openstreetmap.org/copyright");
+}
+void TrajectoryView::SetRigMagnified(bool enabled) {
+  magnify_rig_ = enabled;
+  update();
 }
 void TrajectoryView::SetImuVisible(bool visible) {
   imu_visible_ = visible;
+  UpdateRigControl();
   update();
+}
+void TrajectoryView::UpdateRigControl() {
+  const bool stereo = snapshot_ && snapshot_->cam0_from_cam1.has_value();
+  const bool imu = snapshot_ && snapshot_->rig_calibrated && imu_visible_;
+  magnify_control_->setVisible(stereo || imu);
+  if (!stereo && !imu) return;
+  QString info = stereo ? "C0 为左相机，C1 为右相机。实线连接两个光心。" : "C0 为单目相机。";
+  if (stereo)
+    info += QString("\n双目基线 %1 m").arg(snapshot_->cam0_from_cam1->translation.norm(), 0, 'f', 4);
+  if (imu) {
+    info += QString("\n紫色虚线连接曝光时刻的 IMU 与相机。IMU 至 C0 距离 %1 m")
+                .arg(snapshot_->body_from_cam0.translation.norm(), 0, 'f', 4);
+    if (stereo)
+      info += QString("\nIMU 至 C1 距离 %1 m")
+                  .arg(Compose(snapshot_->body_from_cam0, *snapshot_->cam0_from_cam1)
+                           .translation.norm(), 0, 'f', 4);
+    if (snapshot_->global_pose) {
+      const auto& c = snapshot_->global_pose->calibration;
+      const auto& arm = c.body_to_antenna_m;
+      info += QString("\nIMU 至 GNSS 测量点（机体系，m） [%1, %2, %3]")
+                  .arg(arm.x(), 0, 'f', 3).arg(arm.y(), 0, 'f', 3).arg(arm.z(), 0, 'f', 3);
+      info += c.estimate_lever_arm
+                  ? QString("  在线估计，可观测 %1/3 维").arg(c.lever_arm_observable_rank)
+                  : "  固定";
+    }
+  }
+  info += "\n远景同倍率放大传感器间距。取消勾选恢复真实尺度，轨迹始终不变。";
+  if (magnify_control_->toolTip() != info) magnify_control_->setToolTip(info);
 }
 void TrajectoryView::AppendImu(const std::vector<ImuOdometrySample>& samples,
                                int generation, bool paused, bool finished) {
@@ -213,7 +326,7 @@ void TrajectoryView::AppendImu(const std::vector<ImuOdometrySample>& samples,
         imu_points_.back().segment == sample.segment)
       imu_points_.pop_back();
     imu_points_.push_back({sample.reference_frame, sample.reference_from_body,
-                           sample.segment, sample.InertialOnly()});
+                           sample.segment, sample.InertialOnly(), sample.odom_from_body});
     if (imu_points_.size() > 12000) imu_points_.pop_front();
   }
   QString label = "IMU";
@@ -237,26 +350,67 @@ void TrajectoryView::AppendImu(const std::vector<ImuOdometrySample>& samples,
 }
 void TrajectoryView::SetSnapshot(
     std::shared_ptr<const RuntimeSnapshot> snapshot) {
-  if (!snapshot || !snapshot_ ||
-      snapshot->generation != snapshot_->generation) {
+  const bool entering_enu = ground_ && snapshot && snapshot->global_pose && !GlobalScene();
+  const bool reset = !snapshot || !snapshot_ || entering_enu ||
+                     snapshot->generation != snapshot_->generation;
+  const bool keep_view = !reset && snapshot->final && !snapshot_->trajectory.empty() &&
+                         !snapshot->trajectory.empty() && !GlobalScene();
+  if (reset) {
     if (view_mode_ == ViewMode::kManual) view_mode_ = ViewMode::kFit;
     center_.setZero();
+    live_from_world_.setIdentity();
     pan_ = {};
     scale_ = 25;
+  } else if (keep_view && !snapshot_->final) {
+    // The output gauge is y = s (R x + t). Transform the view once so
+    // projection of the original trajectory stays fixed in screen pixels.
+    const auto& change = snapshot->final_map_transform;
+    center_ = change.scale * change.gravity_from_map.Transform(center_);
+    scale_ /= change.scale;
+    live_from_world_ = change.gravity_from_map.rotation.transpose();
   }
   snapshot_ = std::move(snapshot);
-  const bool comparison =
-      snapshot_ && snapshot_->final && !snapshot_->before_refinement.empty();
+  UpdateRigControl();
+  if (ground_ && !GlobalScene()) ground_->Hide();
+  if (gnss_control_)
+    gnss_control_->setEnabled(GlobalScene() && snapshot_->gnss_track &&
+                              !snapshot_->gnss_track->empty());
+  const bool comparison = !ground_ && snapshot_ && snapshot_->final &&
+                          !snapshot_->before_refinement.empty();
   before_control_->setEnabled(comparison);
   after_control_->setEnabled(comparison);
-  UpdateViewport();
+  if (keep_view)
+    update();
+  else
+    UpdateViewport();
 }
 void TrajectoryView::Fit() { SetFollow(false); }
+bool TrajectoryView::GlobalScene() const {
+  return ground_ && snapshot_ && snapshot_->global_pose && !snapshot_->trajectory.empty();
+}
+void TrajectoryView::SetGroundVisible(bool visible) {
+  ground_visible_ = visible;
+  if (!visible) ground_->Hide();
+  update();
+}
+void TrajectoryView::SetGlobalVisible(bool visible) {
+  global_visible_ = visible;
+  update();
+}
+void TrajectoryView::SetGnssVisible(bool visible) {
+  gnss_visible_ = visible;
+  update();
+}
+void TrajectoryView::SetKeyframesVisible(bool visible) {
+  keyframes_visible_ = visible;
+  update();
+}
 void TrajectoryView::UpdateViewport() {
   if (view_mode_ == ViewMode::kFit) FitBounds();
   if (view_mode_ == ViewMode::kFollow && snapshot_ &&
       !snapshot_->trajectory.empty())
-    center_ = snapshot_->trajectory.back().pose.Center();
+    center_ = GlobalScene() ? snapshot_->global_pose->enu_from_body.translation
+                             : snapshot_->trajectory.back().pose.Center();
   update();
 }
 void TrajectoryView::FitBounds() {
@@ -266,12 +420,36 @@ void TrajectoryView::FitBounds() {
     pan_ = {};
     return;
   }
+  if (GlobalScene()) {
+    const Matrix3 r = (Eigen::AngleAxisd(pitch_, Vector3::UnitX()) *
+                       Eigen::AngleAxisd(yaw_, Vector3::UnitZ())).toRotationMatrix();
+    Vector3 low = r * snapshot_->global_pose->enu_from_body.translation, high = low;
+    if (snapshot_->global_track) {
+      for (const auto& point : *snapshot_->global_track) {
+        const Vector3 pixel = r * point.position;
+        low = low.cwiseMin(pixel);
+        high = high.cwiseMax(pixel);
+      }
+    }
+    center_ = r.transpose() * (.5 * (low + high));
+    const auto scene = SceneRect();
+    // Keep the active rig and its labels inside the plot when the last
+    // pose lies on an edge of the trajectory, including at small window sizes.
+    const auto span = [](int pixels) {
+      const double margin = std::clamp(86., .10 * pixels, .19 * pixels);
+      return std::max(1., pixels - 2. * margin);
+    };
+    scale_ = std::min(span(scene.width()) / std::max(60., high.x() - low.x()),
+                      span(scene.height()) / std::max(60., high.y() - low.y()));
+    pan_ = {};
+    return;
+  }
   Vector3 low = snapshot_->trajectory.front().pose.Center(), high = low;
   for (const auto& pose : snapshot_->trajectory) {
     low = low.cwiseMin(pose.pose.Center());
     high = high.cwiseMax(pose.pose.Center());
   }
-  if (snapshot_->final && before_)
+  if (!ground_ && snapshot_->final && before_)
     for (const auto& pose : snapshot_->before_refinement) {
       low = low.cwiseMin(pose.pose.Center());
       high = high.cwiseMax(pose.pose.Center());
@@ -319,14 +497,6 @@ QRect TrajectoryView::SceneRect() const {
   return QRect(left, top, std::max(0, width() - left - 3),
                std::max(0, height() - top - (map_ ? 63 : 45)));
 }
-QPointF TrajectoryView::Project(const Vector3& point) const {
-  const Matrix3 rotation = (Eigen::AngleAxisd(pitch_, Vector3::UnitX()) *
-                            Eigen::AngleAxisd(yaw_, Vector3::UnitZ()))
-                               .toRotationMatrix();
-  const Vector3 local = rotation * (point - center_);
-  return QRectF(SceneRect()).center() +
-         QPointF(local.x() * scale_, -local.y() * scale_) + pan_;
-}
 void TrajectoryView::paintEvent(QPaintEvent*) {
   QPainter p(this);
   p.setRenderHint(QPainter::Antialiasing);
@@ -341,15 +511,38 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
   p.drawText(QRect(16, 10, width() - 32, 24), "轨迹与地图");
   p.setFont(font());
   const auto scene = SceneRect();
-  const QPointF origin = Project(Vector3::Zero());
-  const double grid_step =
-      DrawMetricGrid(p, scene, origin, Project(Vector3::UnitX()) - origin,
-                     Project(Vector3::UnitY()) - origin);
+  // All layers share the same viewport until this paint event finishes.
+  const Matrix3 rotation = (Eigen::AngleAxisd(pitch_, Vector3::UnitX()) *
+                            Eigen::AngleAxisd(yaw_, Vector3::UnitZ()))
+                               .toRotationMatrix() * live_from_world_;
+  const QPointF middle = QRectF(scene).center();
+  const auto project_world = [&](const Vector3& point) {
+    const Vector3 local = rotation * (point - center_);
+    return middle + QPointF(local.x() * scale_, -local.y() * scale_) + pan_;
+  };
+  const bool geo = GlobalScene();
+  const QPointF origin = project_world(Vector3::Zero());
+  const auto east = project_world(Vector3::UnitX()) - origin;
+  const auto north = project_world(Vector3::UnitY()) - origin;
+  if (geo && ground_visible_) {
+    const QTransform plane(east.x(), east.y(), north.x(), north.y(), origin.x(), origin.y());
+    ground_->Draw(p, scene, plane, *snapshot_->global_pose);
+  }
+  p.save();
+  if (geo && ground_visible_) p.setOpacity(.29);
+  const double grid_step = DrawMetricGrid(p, scene, origin, east, north);
+  p.restore();
   p.setPen(QColor("#b8ccdc"));
-  const char* unit = snapshot_ && snapshot_->relative_scale ? "地图单位" : "m";
-  const QString grid_label = grid_step > 0
+  const char* unit = !geo && snapshot_ && snapshot_->relative_scale &&
+                     !(snapshot_->final && snapshot_->online_metrics) ? "地图单位" : "m";
+  QString grid_label = grid_step > 0
                                  ? QString("XY 网格 · %1 %2 / 格").arg(grid_step).arg(unit)
                                  : "XY 网格 · 侧视";
+  if (ground_) {
+    grid_label = !geo ? "GVINS 等待对齐"
+                      : QString("ENU · %1 m / 格").arg(grid_step);
+    if (geo && ground_visible_) grid_label += " · " + ground_->Status();
+  }
   const QRect grid_header(102, 10, std::max(0, fit_button_->x() - 112), 24);
   p.drawText(grid_header, Qt::AlignRight | Qt::AlignVCenter,
              p.fontMetrics().elidedText(grid_label, Qt::ElideRight,
@@ -359,17 +552,47 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     p.drawText(scene, Qt::AlignCenter, "等待轨迹");
     return;
   }
+  // In ENU, use the body history at publication time, including at EOF.
+  // A single similarity from the newest camera only describes local geometry.
+  const bool show_after = ground_ || !snapshot_->final || after_;
+  const bool show_before = !ground_ && snapshot_->final && before_ &&
+                           !snapshot_->before_refinement.empty();
+  const auto* global = geo ? snapshot_->global_track.get() : nullptr;
+  const auto* reference = geo ? snapshot_->global_metrics.get() : &snapshot_->metrics;
+  const bool show_reference = truth_ && reference && reference->truth.size() > 1;
   p.save();
   p.setClipRect(scene);
   // Sparse display copy only. Fit uses the trajectory, so distant landmarks
   // cannot shrink the useful scene to a dot.
   if (map_) {
+    const auto transform = geo ? GeoFromVisual(*snapshot_)
+                               : GeoAlignment{Matrix3::Identity(), Vector3::Zero(), 1.};
+    // A state/observation pair has identical styling throughout one paint.
+    // Rasterize it only once at the display's native resolution.
+    using Style = std::pair<std::optional<LandmarkState>, LandmarkObservationRole>;
+    std::map<Style, QImage> markers;
+    constexpr int radius = 8;
+    const QRect visible = scene.adjusted(-radius, -radius, radius, radius);
+    const auto draw = [&](const RuntimeLandmark& point) {
+      const auto pixel = project_world(
+          geo && point.enu ? *point.enu : transform.Apply(point.position));
+      if (!QRectF(visible).contains(pixel)) return;
+      auto& marker = markers[{point.state, point.role}];
+      if (marker.isNull()) {
+        const int size = std::ceil(2 * radius * devicePixelRatioF());
+        marker = QImage(size, size, QImage::Format_ARGB32_Premultiplied);
+        marker.setDevicePixelRatio(devicePixelRatioF());
+        marker.fill(Qt::transparent);
+        QPainter brush(&marker);
+        brush.setRenderHint(QPainter::Antialiasing);
+        DrawLandmark(brush, QPointF(radius, radius), point);
+      }
+      p.drawImage(pixel - QPointF(radius, radius), marker);
+    };
     for (const auto& point : snapshot_->map)
-      if (point.role == LandmarkObservationRole::kMapOnly)
-        DrawLandmark(p, Project(point.position), point);
+      if (point.role == LandmarkObservationRole::kMapOnly) draw(point);
     for (const auto& point : snapshot_->map)
-      if (point.role != LandmarkObservationRole::kMapOnly)
-        DrawLandmark(p, Project(point.position), point);
+      if (point.role != LandmarkObservationRole::kMapOnly) draw(point);
     p.setBrush(Qt::NoBrush);
   }
   const double axis = std::max(.5, 40 / scale_);
@@ -379,154 +602,245 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     p.setPen(QPen(colors[i], 1.5));
     Vector3 end = Vector3::Zero();
     end[i] = axis;
-    p.drawLine(Project(Vector3::Zero()), Project(end));
-    p.drawText(Project(end), QString("%1").arg("XYZ"[i]));
+    p.drawLine(origin, project_world(end));
+    p.drawText(project_world(end), QString("%1").arg((geo ? "ENU" : "XYZ")[i]));
   }
-  if (truth_ && snapshot_->metrics.truth.size() > 1) {
-    QPainterPath path;
-    const auto& metrics = snapshot_->metrics;
+  if (show_reference) {
+    ScreenPath path(devicePixelRatioF());
+    const auto& metrics = *reference;
     auto segment = metrics.truth_segment_starts.begin();
     for (size_t i = 0; i < metrics.truth.size(); ++i) {
-      const auto pixel = Project(metrics.truth[i]);
+      const auto pixel = project_world(metrics.truth[i]);
       const bool new_segment = segment != metrics.truth_segment_starts.end() &&
                                i == *segment;
       if (i == 0 || new_segment)
-        path.moveTo(pixel);
+        path.Start(pixel);
       else
-        path.lineTo(pixel);
+        path.Append(pixel);
       if (new_segment) ++segment;
     }
     p.setPen(QPen(QColor("#b5c1d0"), 2, Qt::DashLine));
-    p.drawPath(path);
+    p.drawPath(path.Finish());
   }
-  if (!snapshot_->final || after_) {
-    QPainterPath path;
-    path.moveTo(Project(snapshot_->trajectory.front().pose.Center()));
+  if (!geo && show_after) {
+    ScreenPath path(devicePixelRatioF());
+    path.Start(project_world(snapshot_->trajectory.front().pose.Center()));
     for (const auto& pose : snapshot_->trajectory)
-      path.lineTo(Project(pose.pose.Center()));
+      path.Append(project_world(pose.pose.Center()));
     p.setPen(QPen(QColor("#2ee6df"), 2));
-    p.drawPath(path);
+    p.drawPath(path.Finish());
+  }
+  const auto keyframes = [&] {
     p.setPen(Qt::NoPen);
     p.setBrush(QColor("#f0c665"));
-    const int stride =
-        std::max(1, static_cast<int>(snapshot_->trajectory.size() / 300));
-    for (size_t i = 0; i < snapshot_->trajectory.size(); i += stride)
-      if (snapshot_->trajectory[i].keyframe)
-        p.drawEllipse(Project(snapshot_->trajectory[i].pose.Center()), 2, 2);
-    const auto& pose = snapshot_->trajectory.back().pose;
-    const Vector3 camera = pose.Center();
-    const double size = std::max(.12, 12 / scale_);
-    const auto project_frustum = [&](const CameraFrustumPoints& geometry) {
-      std::array<QPointF, 4> projection;
-      for (size_t i = 0; i < geometry.size(); ++i)
-        projection[i] =
-            Project(camera + pose.rotation.transpose() *
-                                 (size * Vector3(geometry[i].data())));
-      return projection;
-    };
-    const auto corners = project_frustum(kCameraFrustumFront);
-    const QPointF camera_pixel = Project(camera);
-    p.setPen(QPen(QColor("#ffb360"), 2));
-    for (int i = 0; i < 4; ++i) {
-      p.drawLine(camera_pixel, corners[i]);
-      p.drawLine(corners[i], corners[(i + 1) % 4]);
+    const size_t stride = std::max<size_t>(1, snapshot_->trajectory.size() / 300);
+    size_t index = 0;
+    for (size_t i = 0; i < snapshot_->trajectory.size(); i += stride) {
+      const auto& pose = snapshot_->trajectory[i];
+      if (!pose.keyframe) continue;
+      if (!geo) {
+        p.drawEllipse(project_world(pose.pose.Center()), 2, 2);
+        continue;
+      }
+      while (index < global->size() && (*global)[index].frame < pose.frame) ++index;
+      if (index == global->size()) break;
+      if ((*global)[index].frame == pose.frame)
+        p.drawEllipse(project_world((*global)[index].position), 2, 2);
     }
-    // Image coordinates increase to the right and down in the camera frame.
-    const auto marker = project_frustum(kCameraFrustumTopLeft);
-    p.setPen(QPen(QColor("#633e25"), .75));
-    p.setBrush(QColor("#fff0b4"));
-    p.drawConvexPolygon(marker.data(), marker.size());
     p.setBrush(Qt::NoBrush);
-  }
-  if (associations_visible_) {
+  };
+  if (!geo && show_after && keyframes_visible_) keyframes();
+  if (associations_visible_ && (!geo || global)) {
     const int maximum = std::max(1, snapshot_->associations.max_shared);
     const auto draw_links = [&](const std::vector<RuntimePose>& trajectory) {
       for (const auto& edge : ResolveAssociationSegments(
-               trajectory, snapshot_->associations.keyframe_edges)) {
+               trajectory, snapshot_->associations.keyframe_edges, global)) {
         p.setPen(QPen(AssociationColor(edge.shared, maximum),
                       1.2 + 2.4 * edge.shared / maximum));
-        p.drawLine(Project(edge.from), Project(edge.to));
+        p.drawLine(project_world(edge.from), project_world(edge.to));
       }
     };
-    if (!snapshot_->final || after_) draw_links(snapshot_->trajectory);
-    if (snapshot_->final && before_) draw_links(snapshot_->before_refinement);
+    if (show_after) draw_links(snapshot_->trajectory);
+    if (show_before) draw_links(snapshot_->before_refinement);
   }
   if (associations_visible_ && !snapshot_->associations.current_edges.empty() &&
-      (!snapshot_->final || after_)) {
+      show_after && (!geo || global)) {
     const int maximum = std::max(1, snapshot_->associations.max_shared);
     for (const auto& edge : ResolveAssociationSegments(
-             snapshot_->trajectory, snapshot_->associations.current_edges)) {
+             snapshot_->trajectory, snapshot_->associations.current_edges, global)) {
       p.setPen(QPen(QColor(255, 209, 102,
                            static_cast<int>(120 + 110 * edge.shared / maximum)),
                     1.5 + 1.5 * edge.shared / maximum));
-      p.drawLine(Project(edge.from), Project(edge.to));
+      p.drawLine(project_world(edge.from), project_world(edge.to));
     }
   }
   // Draw dashed baseline last so coincident paths retain both colors.
   p.setBrush(Qt::NoBrush);
-  if (snapshot_->final && before_ && !snapshot_->before_refinement.empty()) {
+  if (show_before) {
     QPainterPath before;
-    before.moveTo(Project(snapshot_->before_refinement.front().pose.Center()));
+    before.moveTo(project_world(snapshot_->before_refinement.front().pose.Center()));
     for (const auto& pose : snapshot_->before_refinement)
-      before.lineTo(Project(pose.pose.Center()));
+      before.lineTo(project_world(pose.pose.Center()));
     p.setPen(QPen(QColor("#ff9f43"), 1.6, Qt::DashLine));
     p.drawPath(before);
   }
-  if (loop_edges_visible_) {
+  if (loop_edges_visible_ && (!geo || global)) {
     p.setPen(QPen(QColor("#f080d0"), 2.5));
-    if (!snapshot_->final || after_)
+    if (show_after)
       for (const auto& edge :
-           ResolveLoopSegments(snapshot_->trajectory, snapshot_->loop_edges))
-        p.drawLine(Project(edge.reference), Project(edge.current));
-    if (snapshot_->final && before_)
+           ResolveLoopSegments(snapshot_->trajectory, snapshot_->loop_edges, global))
+        p.drawLine(project_world(edge.reference), project_world(edge.current));
+    if (show_before)
       for (const auto& edge : ResolveLoopSegments(snapshot_->before_refinement,
                                                   snapshot_->loop_edges))
-        p.drawLine(Project(edge.reference), Project(edge.current));
+        p.drawLine(project_world(edge.reference), project_world(edge.current));
   }
+  const QColor input_color("#55baff");
+  const bool show_gnss = geo && gnss_visible_ && snapshot_->gnss_track &&
+                         !snapshot_->gnss_track->empty();
+  QPolygonF input_dots;
+  if (show_gnss) {
+    // Positions are the unfiltered antenna fixes in the same ENU frame.
+    // Fit depends only on GVINS, so an outlier cannot move the viewport.
+    ScreenPath path(devicePixelRatioF());
+    for (const auto& fix : *snapshot_->gnss_track) {
+      const auto pixel = project_world(fix.position);
+      if (fix.segment_start || input_dots.isEmpty())
+        path.Start(pixel);
+      else
+        path.Append(pixel);
+      if (fix.segment_start || input_dots.isEmpty() ||
+          (pixel - input_dots.back()).manhattanLength() > 14.)
+        input_dots.append(pixel);
+    }
+    p.setPen(QPen(input_color, 1.5, Qt::DashLine));
+    p.drawPath(path.Finish());
+  }
+  const QColor fused_color("#37efb2"), coast_color("#ffae54");
+  bool has_coast = false;
+  if (global_visible_ && global) {
+    const auto& track = *global;
+    ScreenPath fused(devicePixelRatioF()), coast(devicePixelRatioF());
+    QPointF previous;
+    for (size_t i = 0; i < track.size(); ++i) {
+      const auto screen = project_world(track[i].position);
+      auto& path = track[i].coasting ? coast : fused;
+      if (i == 0 || track[i].frame != track[i-1].frame + 1) {
+        path.Start(screen);
+      } else {
+        if (track[i].coasting != track[i-1].coasting) path.Start(previous);
+        path.Append(screen);
+      }
+      has_coast |= track[i].coasting;
+      previous = screen;
+    }
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(QColor(12, 28, 39, 210), 5.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawPath(fused.Finish());
+    p.drawPath(coast.Finish());
+    p.setPen(QPen(fused_color, 3.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawPath(fused.Finish());
+    p.setPen(QPen(coast_color, 3.1, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawPath(coast.Finish());
+  }
+  if (show_gnss) {
+    // Keep the green centreline readable when the two estimates agree.
+    p.setPen(QPen(QColor("#152c46"), 6., Qt::SolidLine, Qt::RoundCap));
+    p.drawPoints(input_dots);
+    p.setPen(QPen(input_color, 4.5, Qt::SolidLine, Qt::RoundCap));
+    p.drawPoints(input_dots);
+  }
+  if (global && keyframes_visible_) keyframes();
   const QColor imu_color("#e19bff");
   std::optional<CameraPose> map_from_body;
   if (imu_visible_ && imu_generation_ == snapshot_->generation) {
     // Use the exact cam0 anchor in the currently displayed map revision.
     // The render snapshot can omit older frames or lag the IMU producer.
     auto anchor = snapshot_->trajectory.begin();
+    size_t aligned = 0;
     uint64_t segment = 0;
-    QPainterPath path;
+    ScreenPath path(devicePixelRatioF());
     for (const auto& point : imu_points_) {
-      while (anchor != snapshot_->trajectory.end() &&
-             anchor->frame < point.reference)
-        ++anchor;
-      if (anchor == snapshot_->trajectory.end()) break;
-      if (anchor->frame != point.reference) continue;
       const bool start = !map_from_body || segment != point.segment;
-      map_from_body = Compose(Inverse(anchor->pose), point.reference_from_body);
-      const auto at = Project(map_from_body->translation);
+      if (geo) {
+        if (!snapshot_->global_track) break;
+        const auto& track = *snapshot_->global_track;
+        while (aligned < track.size() && track[aligned].frame < point.reference) ++aligned;
+        if (aligned == track.size()) break;
+        if (track[aligned].frame != point.reference) continue;
+        // Apply the correction published with this visual anchor, never
+        // the most recent transform to an entire historical IMU stream.
+        map_from_body = Compose(track[aligned].enu_from_odom, point.odom_from_body);
+      } else {
+        while (anchor != snapshot_->trajectory.end() && anchor->frame < point.reference) ++anchor;
+        if (anchor == snapshot_->trajectory.end()) break;
+        if (anchor->frame != point.reference) continue;
+        auto relative = point.reference_from_body;
+        relative.translation *= snapshot_->final_map_transform.scale;
+        map_from_body = Compose(Inverse(anchor->pose), relative);
+      }
+      const auto at = project_world(map_from_body->translation);
       if (start)
-        path.moveTo(at);
+        path.Start(at);
       else
-        path.lineTo(at);
+        path.Append(at);
       segment = point.segment;
     }
     if (map_from_body) {
-      p.setPen(QPen(imu_color, 2.2, Qt::DashLine));
-      p.drawPath(path);
-      const auto& body = *map_from_body;
-      const auto origin = Project(body.translation);
-      const QColor axes[] = {QColor("#ff6b68"), QColor("#77e493"),
-                             QColor("#69a9ff")};
-      for (int i = 0; i < 3; ++i) {
-        p.setPen(QPen(axes[i], 2));
-        p.drawLine(origin, Project(body.translation +
-                                   (23 / scale_) * body.rotation.col(i)));
-      }
-      p.setPen(QPen(imu_color, 2));
-      p.drawEllipse(origin, 4, 4);
-      const auto label = origin + QPointF(10, -11);
-      p.fillRect(QRectF(label + QPointF(-3, -14), QSizeF(35, 19)),
-                 QColor(15, 25, 36, 215));
-      p.drawText(label, "IMU");
+      p.setPen(QPen(imu_color, geo ? 1.3 : 2.2, Qt::DashLine));
+      p.drawPath(path.Finish());
+      // The last propagated sample may be ahead of the camera. It is a
+      // trajectory head, never the endpoint of a rigid extrinsic.
+      const auto head = project_world(map_from_body->translation);
+      p.setPen(QPen(imu_color, 1.7));
+      p.setBrush(Qt::NoBrush);
+      p.drawEllipse(head, 3., 3.);
     }
   }
+  if (geo && global_visible_) {
+    const auto& current = *snapshot_->global_pose;
+    const auto& position = current.enu_from_body.translation;
+    const auto here = project_world(position);
+    const auto color = current.coasting ? coast_color : fused_color;
+    p.setPen(QPen(color, 1., Qt::DotLine));
+    p.drawLine(here, project_world({position.x(), position.y(), 0.}));
+    p.setBrush(color);
+    p.setPen(QPen(QColor("#122630"), 1.7));
+    p.drawEllipse(here, 5.5, 5.5);
+    p.setPen(QPen(Qt::white, 1.3));
+    p.drawEllipse(here, 7., 7.);
+  }
+  double rig_factor = 1.;
+  if (show_after) {
+    const auto rig = CameraRigInScene(*snapshot_, geo, imu_visible_);
+    rig_factor = DrawCameraRig(p, rig, project_world, scale_, magnify_rig_);
+  }
   p.restore();
+  if (rig_factor > 1.001) {
+    p.save();
+    QFont label = p.font();
+    label.setPixelSize(11);
+    p.setFont(label);
+    const auto text = QString("外参示意 ×%1").arg(rig_factor, 0, 'f', 1);
+    auto box = p.fontMetrics().boundingRect(text).adjusted(-5, -3, 5, 3);
+    box.moveTopRight(scene.topRight() + QPoint(-5, 5));
+    p.fillRect(box, QColor(12, 28, 39, 210));
+    p.setPen(QColor("#ffe3b4"));
+    p.drawText(box, Qt::AlignCenter, text);
+    p.restore();
+  }
+  if (geo && ground_visible_ && !ground_->Credit().isEmpty()) {
+    p.save();
+    auto credit_font = font();
+    credit_font.setPixelSize(11);
+    p.setFont(credit_font);
+    auto box = p.fontMetrics().boundingRect(ground_->Credit()).adjusted(-5,-2,5,2);
+    box.moveBottomRight(scene.bottomRight());
+    p.fillRect(box, QColor(12, 28, 39, 218));
+    p.setPen(QColor("#e1e9f2"));
+    p.drawText(box, Qt::AlignCenter, ground_->Credit());
+    p.restore();
+  }
   p.setPen(QColor("#8fa6c0"));
   p.drawText(QRect(8, height() - (map_ ? 61 : 42), width() - 16, 16),
              Qt::AlignRight,
@@ -542,19 +856,25 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     Qt::PenStyle style = Qt::SolidLine;
   };
   std::vector<Legend> legend;
-  if (snapshot_->final && before_ && !snapshot_->before_refinement.empty())
+  if (show_before)
     legend.push_back({"精化前", QColor("#ff9f43"), Qt::DashLine});
-  if (!snapshot_->final || after_) {
-    legend.push_back({snapshot_->final ? "精化后" : "估计", QColor("#2ee6df")});
+  if (!geo && show_after)
+    legend.push_back({ground_ ? "局部跟踪" : snapshot_->final ? "精化后" : "估计",
+                      QColor("#2ee6df")});
+  if (keyframes_visible_ && show_after)
     legend.push_back({"关键帧", QColor("#f0c665"), Qt::DotLine});
-  }
-  if (truth_ && !snapshot_->metrics.truth.empty())
+  if (show_reference)
     legend.push_back({"参考", QColor("#b5c1d0"), Qt::DashLine});
   if (loop_edges_visible_ && !snapshot_->loop_edges.empty())
     legend.push_back({"回环", QColor("#f080d0")});
   if (associations_visible_ && !snapshot_->associations.keyframe_edges.empty())
     legend.push_back({"共视", QColor("#4da3ff")});
   if (map_from_body) legend.push_back({imu_label_, imu_color, Qt::DashLine});
+  if (show_gnss) legend.push_back({"原始 GNSS", input_color, Qt::DashLine});
+  if (geo && global_visible_) {
+    if (has_coast) legend.push_back({"断星推算", coast_color, Qt::DashLine});
+    legend.push_back({"GVINS", fused_color});
+  }
   int right = width() - 8;
   for (auto it = legend.rbegin(); it != legend.rend(); ++it) {
     const int label_width = p.fontMetrics().horizontalAdvance(it->label);

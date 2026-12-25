@@ -77,6 +77,7 @@ struct LocalMappingWorker::LandmarkCreation {
   std::future<Result> pending;
   std::deque<Result> ready;
   std::optional<int64_t> last_launch_ns;
+  int launched_frame = -1;
   std::ofstream log;
 
   void Collect(bool drain) {
@@ -131,6 +132,7 @@ void LocalMappingWorker::LaunchLandmarkCreation(
   auto work = tracker.CaptureWork(map.frames.back(), map.frames, map.points);
   if (work.frames.size() < 3) return;
   creation.last_launch_ns = timestamp;
+  creation.launched_frame = frame;
   // ORB is a fallback on KB4. Never read the live VI state on the worker.
   const size_t orb_threshold = !fisheye_vi ? kCrossKeyframeBirthLimit
                                            : (behind ? 1 : 3);
@@ -179,7 +181,16 @@ void LocalMappingWorker::LaunchLandmarkCreation(
 void LocalMappingWorker::ApplyLandmarkCreation(bool drain) {
   if (!landmark_creation_) return;
   auto& creation = *landmark_creation_;
-  creation.Collect(drain);
+  // Creation runs on an immutable snapshot. The next offline transaction
+  // observes these validated matches even when the host is under load.
+  // A GNSS solve or a slow renderer can otherwise decide which host is
+  // visible to tracking. Give the worker two exposures to overlap search,
+  // then observe that exact transaction, independent of completion order.
+  if (!drain && config_.deterministic_vi_replay && creation.pending.valid() &&
+      backend_->CurrentToken().reference_frame < creation.launched_frame + 2)
+    return;
+  creation.Collect(drain || config_.deterministic_vi_replay ||
+                   SynchronizeReplayMapping(config_, hooks_));
   if (creation.ready.empty()) return;
   if (!drain) {
     const auto load = local_ba_->Load();
@@ -271,7 +282,10 @@ LocalMappingWorker::~LocalMappingWorker() {
 }
 
 void LocalMappingWorker::Construct() {
-  const bool has_loop = reader_ && IsLiveStereoMapping(config_);
+  // Only visual mapping fuses landmarks into the live map here. VISLAM
+  // owns its metric graph separately, after gravity initialization.
+  const bool has_loop = reader_ && !config_.online_vislam &&
+                        ResolveLoopModel(config_) != LoopModel::kOff;
   const bool loop_fusion = has_loop && !config_.monocular;
   if (config_.reclaim_retired_payloads)
     retired_observation_archive_ =
@@ -616,6 +630,7 @@ void LocalMappingWorker::Loop() {
         result.frame_count = map.frames.size();
         result.point_count = map.points.size();
         if (m->frames) result.frames = map.frames;
+        if (m->poses) result.poses = CaptureTrajectoryPoseRows(map.frames);
         if (m->points) result.points = map.points;
         if (m->landmark_display)
           result.landmark_display = backend_->SampleLandmarksForDisplay();
@@ -694,6 +709,10 @@ AsyncLoopPumpResult LocalMappingWorker::ApplyBoundary(
         PreviousPublishedFrameIndex(frame), global_epoch_,
         [&]() -> std::optional<uint64_t> {
           pump = telemetry.Measure(FrontendStage::kMapUpdate, [&] {
+            if (SynchronizeReplayMapping(config_, hooks_))
+              return async_session_->PumpUntilIdle(
+                  *backend_, *relocalizer_, hooks_.loop,
+                  hooks_.cancel_checkpoint, frame);
             return async_session_->Pump(*backend_, *relocalizer_, hooks_.loop,
                                         hooks_.cancel_checkpoint, frame);
           });
@@ -851,6 +870,17 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
                 std::max(0, id - c.config.ba_window * c.config.keyframe_gap));
           });
         });
+  // Only before metric alignment, refine two-view depths and keyframe
+  // rotations with the existing visual solver. Finish on the map owner
+  // before capturing the VI input so no visual job outlives the switch.
+  if (c.vislam && c.config.monocular && keyframe && c.local_ba &&
+      !c.vislam->GravityFromMap()) {
+    auto visual = c.config;
+    visual.online_vislam.reset();
+    c.local_ba->ScheduleKeyframe(c.backend, c.tracker.optimizer(),
+                                c.joint_optimizer, visual, c.hooks, true,
+                                id, c.telemetry);
+  }
   if (c.vislam && id > 0) {
     c.telemetry.Measure(Stage::kLocalBa,
                         [&] { c.vislam->Prepare(c.backend); });
@@ -858,7 +888,7 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
     // The inline owner has no message queue to resume the transaction.
     c.telemetry.Measure(Stage::kLocalBa, [&] {
       c.vislam->Solve(c.hooks.cancel_checkpoint);
-      c.vislam->Commit(c.backend);
+      c.vislam->Commit(c.backend, &odometry_bridge_);
       c.vislam->Finish();
     });
   }
@@ -871,7 +901,7 @@ void LocalMappingWorker::CompleteVislamFrame(const EurocPipelineUpdates& c,
   if (!c.vislam || &c.backend != &backend())
     throw std::logic_error("VI completion requires the owning map");
   c.telemetry.Measure(FrontendStage::kLocalBa,
-                      [&] { c.vislam->Commit(c.backend); });
+                      [&] { c.vislam->Commit(c.backend, &odometry_bridge_); });
   FinishFrame(c, images);
 }
 
@@ -885,7 +915,8 @@ void LocalMappingWorker::FinishFrame(const EurocPipelineUpdates& c,
       c.config.cross_keyframe_landmarks.value_or(false);
   // Free the worker slot without exposing new historical measurements
   // between VI commit and publication. The next snapshot owns admission.
-  if (c.vislam && landmark_creation_) landmark_creation_->Collect(false);
+  if (c.vislam && landmark_creation_ && !config_.deterministic_vi_replay)
+    landmark_creation_->Collect(false);
   if (c.local_ba && !c.local_ba->scheduled() &&
       !config_.reclaim_retired_payloads)
     c.local_ba->ScheduleKeyframe(c.backend, c.tracker.optimizer(),
@@ -938,9 +969,13 @@ void LocalMappingWorker::FinishFrame(const EurocPipelineUpdates& c,
                                  c.joint_optimizer, c.config, c.hooks, keyframe,
                                  id, c.telemetry);
   // Alternate first refusal on keyframes when both producers are enabled.
-  const bool creation_first = async_creation && budget_ &&
-                              config_.historical_ba &&
-                              c.backend.Read().keyframes.size() % 2 == 0;
+  // In offline multiview replay reserve the shared slot before enqueuing
+  // this frame for loop detection. A race for the slot can otherwise skip
+  // an entire batch of observations based on thread scheduling.
+  const bool creation_first =
+      async_creation && budget_ &&
+      (SynchronizeReplayMapping(config_, hooks_) ||
+       (config_.historical_ba && c.backend.Read().keyframes.size() % 2 == 0));
   if (creation_first)
     LaunchLandmarkCreation(*c.cross_keyframe, images.left, c.vislam);
   if (c.vislam && c.local_ba && config_.historical_ba)

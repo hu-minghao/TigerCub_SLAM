@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -229,6 +230,21 @@ StereoSequence::StereoSequence(const StereoRigCalibration& calibration,
     throw std::invalid_argument(
         "Stereo sequence needs a loader and increasing timestamps");
   Configure(calibration);
+}
+
+StereoSequence StereoSequence::WithRightPitch(double radians) const {
+  if (monocular() || imageMode() != StereoImageMode::kRectified ||
+      !std::isfinite(radians) || std::abs(radians) > .02)
+    throw std::invalid_argument("Invalid rectified stereo pitch correction");
+  const auto& rig = physical_model_->rig();
+  auto body_from_right = physical_model_->bodyFromRight();
+  const Matrix3 source_from_rect =
+      rightGeometry().sourceFromWorkingRotation();
+  body_from_right.topLeftCorner<3, 3>() *=
+      Eigen::AngleAxisd(radians, source_from_rect.col(0)).toRotationMatrix();
+  return StereoSequence({rig.left().calibration(), rig.right().calibration(),
+                         body_from_camera_, body_from_right, image_mode_},
+                        timestamps_, loader_);
 }
 
 void StereoSequence::Configure(const StereoRigCalibration& calibration) {

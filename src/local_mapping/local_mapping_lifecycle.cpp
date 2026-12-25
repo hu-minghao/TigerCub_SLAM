@@ -23,10 +23,11 @@ void ReserveAppend(std::vector<T>& values, size_t extra) {
   values.reserve(std::max(needed, grown));
 }
 void ValidateSeedGeometry(const StereoSeed& seed,
-                          const StereoFactorFactory& factory) {
+                          const StereoFactorFactory& factory, double meters_per_unit) {
   const bool raw = factory.kind() == StereoFactorKind::kModelPixel;
   const bool mono = factory.geometry()->workingModel()->monocular();
-  const double range = raw || mono ? seed.position.norm() : seed.position.z();
+  const double range = mono ? seed.position.norm() * meters_per_unit
+                            : (raw ? seed.position.norm() : seed.position.z());
   if (!(range >= .3 && range <= 65))
     throw std::invalid_argument("Stereo seed range outside limits");
   const auto& rig = factory.geometry()->workingModel()->rig();
@@ -230,9 +231,11 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
               !FreePixel(host, host_pixel))
             continue;
           auto geometry = TriangulateCrossKeyframe(
-              *factory_, host.pose, frame.pose, host_pixel, candidate.pixel);
+              *factory_, host.pose, frame.pose, host_pixel, candidate.pixel,
+              proposal.meters_per_unit);
           if (geometry) {
-            const double range = frame.pose.Transform(geometry->world).norm();
+            const double range =
+                proposal.meters_per_unit * frame.pose.Transform(geometry->world).norm();
             if (!(range >= .3 && range <= 65)) continue;
           }
           if (geometry && (!best || geometry->relative_sigma < best->relative_sigma ||
@@ -274,7 +277,7 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
       if (seed.measurement.point != -1 || seed.measurement.binding ||
           !seed.position.allFinite() || seed.position.norm() <= 0)
         throw std::invalid_argument("Invalid stereo seed");
-      ValidateSeedGeometry(seed, *factory_);
+      ValidateSeedGeometry(seed, *factory_, proposal.meters_per_unit);
       const Vector3 world = frame.pose.rotation.transpose() *
                             (seed.position - frame.pose.translation);
       if (!world.allFinite())
@@ -338,7 +341,17 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
         first_seed + all_seeds.size() >= kMinimumKeyframeSupport &&
         frame.observations.size() >=
             kMinimumKeyframeSupport - kCrossKeyframeBirthLimit;
-    if (frame.observations.size() < kMinimumKeyframeSupport && !recoverable)
+    // Near a loss of texture, repeatedly falling back to an ordinary
+    // frame would discard every new stereo seed. Keep the PnP minimum
+    // on established matches, and require independent, strong depths.
+    // A predicted pose or a batch of rescued weak depths cannot qualify.
+    const bool replenish =
+        sparse_vi_stereo_ && frame.status == "tracking" && first_seed >= 15 &&
+        frame.observations.size() >= 18 &&
+        frame.observations.size() < kMinimumKeyframeSupport &&
+        std::count(information.begin(), information.end(), 1.f) >= 2;
+    if (frame.observations.size() < kMinimumKeyframeSupport && !recoverable &&
+        !replenish)
       throw InsufficientKeyframeSupport(proposal.frame.observations.size(),
                                         promoted.size());
     // All throwing preparation and allocation precedes installation. Stable IDs

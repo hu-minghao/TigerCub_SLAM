@@ -39,6 +39,8 @@ void MeasuresReturnValuesAndSeparatesBundleBreakdown() {
   telemetry.WriteFrame(0, 10);
   std::ifstream input(output / "frontend_stages.csv");
   const std::string contents((std::istreambuf_iterator<char>(input)), {});
+  Check(contents.find("candidate_tracking_ms") != std::string::npos,
+        "Temporal candidate tracking and replenishment must be measured");
   Check(contents.find("snapshot_ms,unattributed_ms") != std::string::npos,
         "Snapshot construction must have a separate measured stage");
   Check(contents.find("read_ms") != std::string::npos,

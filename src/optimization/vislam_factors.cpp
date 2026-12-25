@@ -1,6 +1,17 @@
 #include "vislam_factors.h"
 
+#include <ceres/covariance.h>
+#include <Eigen/Cholesky>
+
+#include <array>
+#include <cstdint>
+#include <cmath>
+#include <stdexcept>
+
+#include "tiger_vslam/model_projection_internal.h"
+#include "tiger_vslam/rectified_projection_internal.h"
 #include "tiger_vslam/stereo_factor_factory.h"
+#include "tiger_vslam/stereo_model_context.h"
 
 namespace keyframe::inertial {
 uint64_t MeasurementKey(const Observation& obs) {
@@ -30,15 +41,59 @@ Matrix3 Rotation(const double* x) {
   return Eigen::AngleAxisd(t, a / t).toRotationMatrix();
 }
 
+// The Schur ordering interleaves observations of several poses. Keep a
+// small per-thread cache since Ceres can evaluate the same pose concurrently.
+struct PixelRotation {
+  std::array<double, 3> angle{};
+  Matrix3 body_from_world = Matrix3::Identity();
+  Matrix3 right = Matrix3::Identity();
+};
+const PixelRotation& PixelRotationFor(const double* pose) {
+  // A prime number of slots avoids aliasing the common parameter strides.
+  // Addresses only choose a slot. Ceres reuses buffers, so always check values.
+  // Retain the complete 56-72 pose VI history on the projection thread.
+  thread_local std::array<PixelRotation, 127> cache;
+  auto& entry = cache[(reinterpret_cast<std::uintptr_t>(pose) / sizeof(double)) %
+                      cache.size()];
+  const std::array<double, 3> angle{pose[0], pose[1], pose[2]};
+  if (angle != entry.angle) {
+    entry.angle = angle;
+    entry.body_from_world = Rotation(pose).transpose();
+    entry.right = Right(Eigen::Map<const Vector3>(pose));
+  }
+  return entry;
+}
+
 // Use the factory's actual whitened raw/rectified camera model at each
 // nonlinear iteration. The state and point are in metric gravity coordinates.
 class Pixel final : public ceres::CostFunction {
  public:
   Pixel(const WindowGeometry& geometry, const Observation& obs, const RigState* rig)
-      : projection_(geometry.factory->MakeCost(obs)),
-        camera_from_body_(Inverse(geometry.body_from_camera)),
+      : camera_from_body_(Inverse(geometry.body_from_camera)),
         scale_(geometry.scale) {
-    set_num_residuals(projection_->num_residuals());
+    const auto& factory = *geometry.factory;
+    // The VI transform already gives a camera-frame point. Avoid a second
+    // pose block and its identity rotation. Keep the complete factory cost
+    // for correlated or non-unit measurement noise.
+    const bool raw = factory.kind() == StereoFactorKind::kModelPixel;
+    if (factory.geometry() && factory.noise()->Whitening(false).isIdentity(0.) &&
+        (obs.right < 0 || (raw ? factory.noise()->Whitening(true).isIdentity(0.)
+                              : factory.noise()->config().right.sigma_u == 1.))) {
+      if (!factory.ValidMeasurement(obs))
+        throw std::invalid_argument("Invalid VI observation");
+      if (raw)
+        model_ = factory.geometry()->workingModel();
+      else
+        camera_ = factory.geometry()->camera();
+      pixel_ = obs.pixel;
+      weight_ = obs.weight;
+      right_ = obs.right;
+      right_y_ = obs.right_y;
+      set_num_residuals(obs.right < 0 ? 2 : (raw ? 4 : 3));
+    } else {
+      projection_ = factory.MakeCost(obs);
+      set_num_residuals(projection_->num_residuals());
+    }
     *mutable_parameter_block_sizes() = {6, 3};
     if (rig) {
       *mutable_parameter_block_sizes() = {6, 3, 3, 3};
@@ -47,7 +102,8 @@ class Pixel final : public ceres::CostFunction {
   }
   bool Evaluate(double const* const* p, double* residual,
                 double** jac) const override {
-    const Matrix3 body_from_world = Rotation(p[0]).transpose();
+    const auto& rotation = PixelRotationFor(p[0]);
+    const auto& body_from_world = rotation.body_from_world;
     const Vector3 b = body_from_world * (Eigen::Map<const Vector3>(p[1]) -
                                          Eigen::Map<const Vector3>(p[0] + 3));
     Matrix3 camera_rotation = camera_from_body_.rotation;
@@ -62,20 +118,53 @@ class Pixel final : public ceres::CostFunction {
     } else {
       pc = camera_from_body_.Transform(b) / scale_;
     }
-    const double identity[6]{};
-    const double* params[] = {identity, pc.data()};
     double data[12];
-    double* inner[] = {nullptr, data};
-    if (!projection_->Evaluate(params, residual, jac ? inner : nullptr))
-      return false;
+    if (model_) {
+      if (right_ < 0) {
+        if (!Project<2, true>(pc, residual, jac ? data : nullptr)) return false;
+      } else if (!Project<4, true>(pc, residual, jac ? data : nullptr)) {
+        return false;
+      }
+    } else if (!projection_) {
+      if (right_ < 0) {
+        if (!Project<2>(pc, residual, jac ? data : nullptr)) return false;
+      } else if (!Project<3>(pc, residual, jac ? data : nullptr)) {
+        return false;
+      }
+    } else {
+      const double identity[6]{};
+      const double* params[] = {identity, pc.data()};
+      double* inner[] = {nullptr, data};
+      if (!projection_->Evaluate(params, residual, jac ? inner : nullptr))
+        return false;
+    }
     if (!jac) return true;
     const int n = num_residuals();
+    if (n == 2 && !nominal_) {
+      // A left pixel with a fixed rig is the common case for both VI
+      // windows. Point and body translation have opposite Jacobians.
+      using PointRows = Eigen::Matrix<double, 2, 3, Eigen::RowMajor>;
+      using PoseRows = Eigen::Matrix<double, 2, 6, Eigen::RowMajor>;
+      const Eigen::Matrix<double, 2, 3> d =
+          Eigen::Map<const PointRows>(data) * camera_rotation / scale_;
+      const Eigen::Matrix<double, 2, 3> world = d * body_from_world;
+      if (jac[0]) {
+        Eigen::Map<PoseRows> pose(jac[0]);
+        pose.leftCols<3>() = d * Hat(b) * rotation.right;
+        pose.rightCols<3>() = -world;
+      }
+      if (jac[1]) {
+        Eigen::Map<PointRows> point(jac[1]);
+        point = world;
+      }
+      return true;
+    }
     const Eigen::Matrix<double, Eigen::Dynamic, 3, 0, 4, 3> d =
         Eigen::Map<const RowMatrix>(data, n, 3) * camera_rotation /
         scale_;
     if (jac[0]) {
       Eigen::Map<RowMatrix> j(jac[0], n, parameter_block_sizes()[0]);
-      j.leftCols<3>() = d * Hat(b) * Right(Eigen::Map<const Vector3>(p[0]));
+      j.leftCols<3>() = d * Hat(b) * rotation.right;
       j.middleCols<3>(3) = -d * body_from_world;
     }
     if (jac[1]) Eigen::Map<RowMatrix>(jac[1], n, 3) = d * body_from_world;
@@ -89,7 +178,31 @@ class Pixel final : public ceres::CostFunction {
   }
 
  private:
+  template <int N, bool Raw = false>
+  bool Project(const Vector3& point, double* residual, double* data) const {
+    Eigen::Matrix<double, N, 3> j;
+    if constexpr (Raw) {
+      if (!ModelPixel(model_->rig(), point, pixel_, weight_, right_, right_y_,
+                      residual, data ? &j : nullptr))
+        return false;
+    } else {
+      RectifiedPixel(camera_, point, pixel_, weight_, right_, residual,
+                     data ? &j : nullptr);
+    }
+    if (!Eigen::Map<Eigen::Matrix<double, N, 1>>(residual).allFinite())
+      return false;
+    if (data) {
+      if (!j.allFinite()) return false;
+      Eigen::Map<RowMatrix>(data, N, 3) = j;
+    }
+    return true;
+  }
+
   std::unique_ptr<ceres::CostFunction> projection_;
+  std::shared_ptr<const StereoModelContext> model_;
+  Camera camera_;
+  cv::Point2f pixel_;
+  double weight_ = 1., right_ = -1., right_y_ = -1.;
   CameraPose camera_from_body_;
   std::optional<CameraPose> nominal_;
   double scale_;
@@ -108,6 +221,10 @@ class PriorChunk final : public ceres::CostFunction {
     }
     if (prior.rig)
       for (int n : {3, 3, 1}) mutable_parameter_block_sizes()->push_back(n);
+    if (prior.gnss)
+      for (int n : {3, 1, 3}) mutable_parameter_block_sizes()->push_back(n);
+    for (size_t i = 0; i < prior.clocks.size(); ++i)
+      mutable_parameter_block_sizes()->push_back(5);
   }
   bool Evaluate(double const* const* p, double* residual,
                 double** jac) const override {
@@ -156,6 +273,28 @@ class PriorChunk final : public ceres::CostFunction {
         ++k;
       }
     }
+    if (prior_.gnss) {
+      int col = 0;
+      for (int n : {3, 1, 3}) {
+        const int begin =
+            prior_.Column(prior_.ids.size()) + (prior_.rig ? 7 : 0);
+        const auto block = prior_.root.block(row, begin + col, rows, n);
+        r.noalias() += block * (Eigen::Map<const Eigen::VectorXd>(p[k], n) -
+                                prior_.gnss->segment(col, n));
+        if (jac && jac[k]) Eigen::Map<RowMatrix>(jac[k], rows, n) = block;
+        col += n;
+        ++k;
+      }
+    }
+    int clock_col = prior_.root.cols() - 5 * int(prior_.clocks.size());
+    for (const auto& clock : prior_.clocks) {
+      const auto block = prior_.root.block(row, clock_col, rows, 5);
+      r.noalias() +=
+          block * (Eigen::Map<const ReceiverClock>(p[k]) - clock.second);
+      if (jac && jac[k]) Eigen::Map<RowMatrix>(jac[k], rows, 5) = block;
+      clock_col += 5;
+      ++k;
+    }
     return r.allFinite();
   }
 
@@ -164,6 +303,46 @@ class PriorChunk final : public ceres::CostFunction {
   size_t first_;
 };
 }  // namespace
+Eigen::Matrix<double, 6, 12> RelativeJacobian(const State& i, const State& j) {
+  // The optimizer adds [angle-axis, p_W]. Convert each block to a body
+  // right increment, then apply [-Ad(T_ji), I] in [translation, rotation].
+  const Matrix3 rjw = j.Rotation().transpose();
+  const Matrix3 ji = rjw * i.Rotation() * Right(Eigen::Map<const Vector3>(i.pose.data()));
+  Eigen::Matrix<double, 6, 12> d = Eigen::Matrix<double, 6, 12>::Zero();
+  d.block<3, 3>(0, 0) = Hat(rjw * (j.Position() - i.Position())) * ji;
+  d.block<3, 3>(0, 3) = -rjw;
+  d.block<3, 3>(0, 9) = rjw;
+  d.block<3, 3>(3, 0) = -ji;
+  d.block<3, 3>(3, 6) = Right(Eigen::Map<const Vector3>(j.pose.data()));
+  return d;
+}
+
+std::optional<RelativeCovariance> RelativeMarginal(
+    ceres::Problem& problem, State& i, State& j) {
+  auto* a = i.pose.data();
+  auto* b = j.pose.data();
+  if (a == b || problem.IsParameterBlockConstant(a) ||
+      problem.IsParameterBlockConstant(b))
+    return std::nullopt;
+  // Request only the two poses, but factor the complete whitened problem.
+  // Sparse QR fails on rank deficiency. Do not regularize it into certainty.
+  ceres::Covariance::Options options;
+  options.algorithm_type = ceres::SPARSE_QR;
+  options.num_threads = 1;
+  ceres::Covariance covariance(options);
+  const std::vector<const double*> poses{a, b};
+  Eigen::Matrix<double, 12, 12, Eigen::RowMajor> joint;
+  if (!covariance.Compute(poses, &problem) ||
+      !covariance.GetCovarianceMatrix(poses, joint.data()) || !joint.allFinite())
+    return std::nullopt;
+  const auto d = RelativeJacobian(i, j);
+  const RelativeCovariance p = d * joint * d.transpose();
+  const RelativeCovariance symmetric = .5 * (p + p.transpose());
+  if (!symmetric.allFinite() || symmetric.llt().info() != Eigen::Success)
+    return std::nullopt;
+  return symmetric;
+}
+
 CameraPose RigState::Pose() const {
   return {Rotation(x.data()) * nominal.rotation,
           nominal.translation + x.segment<3>(3)};
@@ -185,11 +364,12 @@ ceres::CostFunction* PriorCost(const WindowPrior& prior) {
 }
 std::vector<ceres::ResidualBlockId> AddPriorCosts(
     ceres::Problem& problem, const WindowPrior& prior,
-    const std::vector<double*>& params, double* rig) {
+    const std::vector<double*>& params, double* rig, GnssState* gnss) {
   std::vector<ceres::ResidualBlockId> blocks;
   const int states = static_cast<int>(prior.ids.size());
   blocks.reserve(states);
-  for (int first = 0; first < states + int(prior.rig.has_value()); ++first) {
+  const int shared = prior.SharedColumns();
+  for (int first = 0; first < states + int(shared != 0); ++first) {
     std::vector<double*> subset;
     for (int i = first; i < states; ++i) {
       subset.push_back(params[i]);
@@ -200,7 +380,14 @@ std::vector<ceres::ResidualBlockId> AddPriorCosts(
       if (!rig) throw std::logic_error("Missing shared calibration in VI prior");
       subset.insert(subset.end(), {rig, rig + 3, rig + 6});
     }
-    const int rows = first < states ? prior.Dimension(first) : 7;
+    if (prior.gnss) {
+      if (!gnss) throw std::logic_error("Missing GNSS alignment in VI prior");
+      auto* x = gnss->x.data();
+      subset.insert(subset.end(), {x, x + 3, x + 4});
+      for (const auto& clock : prior.clocks)
+        subset.push_back(gnss->clocks.at(clock.first).x.data());
+    }
+    const int rows = first < states ? prior.Dimension(first) : shared;
     blocks.push_back(problem.AddResidualBlock(
         new PriorChunk(prior, first, rows), nullptr, subset));
   }

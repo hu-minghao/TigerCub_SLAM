@@ -23,7 +23,8 @@ class LoopView;
 class LoopMatchView;
 class RuntimeWindow : public QWidget {
  public:
-  explicit RuntimeWindow(RuntimeController& controller);
+  explicit RuntimeWindow(RuntimeController& controller,
+                         const std::string& gnss_map = "auto");
   ~RuntimeWindow() override;
   void Refresh();
 
@@ -37,6 +38,7 @@ class RuntimeWindow : public QWidget {
   LoopMatchView* loop_match_view_;
   QLabel *status_, *statistics_, *performance_, *phase_;
   QLabel *pose_, *orientation_, *motion_, *localization_, *tracking_;
+  QLabel *gnss_ = nullptr, *enu_ = nullptr, *gnss_input_ = nullptr;
   QLabel *frame_, *map_counts_, *resources_;
   QLabel *translation_rmse_, *final_loop_comparison_;
   QLabel *pose_support_, *pose_residuals_, *backend_tasks_, *backend_wait_;
@@ -63,6 +65,7 @@ int RunStereoWindow(int argc, char** argv, const std::filesystem::path& dataset,
                     std::shared_ptr<const StereoSequence> sequence = {},
                     LogLevel log_level = LogLevel::kInfo,
                     int pose_every = kDefaultPoseInterval,
-                    bool autoplay = false);
+                    bool autoplay = false, bool exit_on_finish = false,
+                    const std::string& gnss_map = "auto");
 }  // namespace keyframe
 #endif

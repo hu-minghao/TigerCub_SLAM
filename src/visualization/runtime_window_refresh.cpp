@@ -10,6 +10,69 @@
 #include "tiger_vslam/runtime_window.h"
 namespace keyframe {
 namespace {
+void ShowGnssInput(QLabel* label, const RuntimeSnapshot* snapshot) {
+  if (!snapshot || !snapshot->gnss_input) {
+    label->setText("原始 GNSS　等待接收机数据");
+    label->setToolTip({});
+    return;
+  }
+  const auto& input = *snapshot->gnss_input;
+  const auto& epoch = input.epoch;
+  const double age = (snapshot->timestamp - input.image_timestamp_ns) * 1.e-9;
+  const auto freshness = QString("%1%2 s")
+      .arg(age > input.coast_after_s ? "已中断 " : "距今 ").arg(age, 0, 'f', 1);
+  auto details = QString("接收机时刻 %1 ns\n图像时钟 %2 ns\n")
+                     .arg(epoch.timestamp_ns).arg(input.image_timestamp_ns);
+  if (epoch.fix) {
+    const auto& fix = *epoch.fix;
+    const auto number = [](double x) {
+      return std::isfinite(x) && x > 0. ? QString::number(x, 'f', 2) : QString("—");
+    };
+    const auto sigma = QString("σ E / N / U　%1 / %2 / %3 m")
+                           .arg(number(fix.sigma_enu_m.x()), number(fix.sigma_enu_m.y()),
+                                number(fix.sigma_enu_m.z()));
+    const QString state = input.has_position ? "有效定位" : "无效定位";
+    if (input.quality) {
+      const auto& q = *input.quality;
+      const auto accuracy = q.position_accuracy_m > 0.
+                                ? QString::number(q.position_accuracy_m, 'f', 3) : QString("—");
+      label->setText(QString("原始 GNSS　%1 星 · %2\n%3 · 接收机精度 %4 m")
+                         .arg(q.satellites).arg(freshness, state, accuracy));
+      details += QString("导航状态 %1　位置模式 %2\n")
+                     .arg(q.navigation_status).arg(q.position_mode);
+    } else {
+      label->setText(QString("原始 GNSS　%1 · %2\n%3").arg(state, freshness, sigma));
+    }
+    details += QString("定位状态 %1\n").arg(fix.status);
+    if (input.has_position)
+      details += QString("纬度 %1°  经度 %2°  椭球高 %3 m\n")
+                     .arg(fix.geodetic.x(), 0, 'f', 7).arg(fix.geodetic.y(), 0, 'f', 7)
+                     .arg(fix.geodetic.z(), 0, 'f', 2);
+    details += "融合输入 " + sigma + "\n";
+    details += "接收机报告的精度与融合使用的标准差可能不同。有效位置解仍可能被后端拒绝。"
+               "\nKITTI 的位置解来自 OXTS GNSS/INS。";
+  } else {
+    double cn0 = 0.;
+    int count = 0;
+    for (const auto& signal : epoch.satellites) {
+      if (std::isfinite(signal.cn0_dbhz) && signal.cn0_dbhz > 0.) {
+        cn0 += signal.cn0_dbhz;
+        ++count;
+      }
+      details += QString("%1　%2 dB-Hz　%3 m　%4 Hz\n")
+                     .arg(QString::fromStdString(signal.satellite).toHtmlEscaped())
+                     .arg(signal.cn0_dbhz, 0, 'f', 1)
+                     .arg(signal.pseudorange_m, 0, 'f', 2)
+                     .arg(signal.doppler_hz, 0, 'f', 2);
+    }
+    label->setText(QString("原始 GNSS　%1 星 · %2\n平均载噪比　%3 dB-Hz")
+                       .arg(epoch.satellites.size()).arg(freshness)
+                       .arg(count ? QString::number(cn0 / count, 'f', 1) : QString("—")));
+    details += "逐星观测依次为载噪比、伪距和多普勒。输入没有独立位置轨迹。";
+  }
+  label->setToolTip(details);
+}
+
 QString TrackingName(TrackingState state) {
   switch (state) {
     case TrackingState::kInitializing:
@@ -23,6 +86,16 @@ QString TrackingName(TrackingState state) {
   }
   return "—";
 }
+QString TrackingBadge(const RuntimeSnapshot& s) {
+  if (s.relocalized) return "重定位";
+  if (s.tracking_state == TrackingState::kDegraded) {
+    if (s.tracking_reason == "tracking budget truncated") return "降级 · 限额";
+    if (s.tracking_reason == "frontend soft deadline exceeded") return "降级 · 超时";
+    if (s.tracking_reason == "IMU prediction without visual support") return "纯惯性推算";
+    if (s.tracking_reason == "IMU prediction with sparse visual support") return "降级 · 弱视觉";
+  }
+  return TrackingName(s.tracking_state);
+}
 QString Drift(const RuntimeSnapshot& s) {
   if (!s.online_pose) return "—";
   const auto& drift = s.online_pose->map_from_odom;
@@ -30,7 +103,7 @@ QString Drift(const RuntimeSnapshot& s) {
                          180 / std::acos(-1.0);
   return QString("%1 %2 / %3°")
       .arg(drift.translation.norm(), 0, 'f', 3)
-      .arg(s.relative_scale ? "地图单位" : "m")
+      .arg(s.relative_scale && !s.global_pose ? "地图单位" : "m")
       .arg(degrees, 0, 'f', 2);
 }
 const char* TrackingTone(const RuntimeSnapshot& s) {
@@ -274,6 +347,12 @@ void RuntimeWindow::Refresh() {
     }
     displayed_.reset();
     UpdateDiagnostics(nullptr);
+    if (gnss_) {
+      gnss_->setText("等待对齐");
+      ShowGnssInput(gnss_input_, nullptr);
+      enu_->setText("—");
+      enu_->setToolTip({});
+    }
     for (auto* label : {pose_, orientation_, localization_, frame_, statistics_,
                         map_counts_, performance_})
       label->setText("—");
@@ -287,7 +366,8 @@ void RuntimeWindow::Refresh() {
     translation_->SetRmseSamples({});
     translation_->SetSecondarySeries({}, {}, "°", QColor("#ff9f43"));
     phase_->setText("当前估计");
-    final_loop_comparison_->setText("待收尾补检");
+    final_loop_comparison_->setText(controller_.gnss() ? "等待 GVINS 对齐" :
+                                    controller_.vislam() ? "等待 VI 初始化" : "待收尾补检");
     phase_->setToolTip({});
     progress_->setRange(0, 1);
     for (auto* plot : {translation_, times_, ate_}) plot->SetSamples({});
@@ -308,7 +388,8 @@ void RuntimeWindow::Refresh() {
       QString("单帧耗时 / 计算 FPS；当前显示 %1 FPS。"
               "\n计算 FPS 不含暂停、限速与显示评价。\n%2")
           .arg(render_fps_, 0, 'f', 1)
-          .arg(QString::fromStdString(current.metrics.truth_status)));
+          .arg(QString::fromStdString(current.global_metrics ? current.global_metrics->truth_status :
+               current.online_metrics ? current.online_metrics->truth_status : current.metrics.truth_status)));
   if (snapshot == displayed_) return;
   if (snapshot->generation != state.generation) return;
   displayed_ = snapshot;
@@ -321,8 +402,29 @@ void RuntimeWindow::Refresh() {
   const auto phase = PhaseName(s);
   phase_->setText(phase);
   phase_->setToolTip(phase);
-  final_loop_comparison_->setText(FinalLoopText(s));
-  const auto& motion = s.motion;
+  const RuntimeMetrics empty;
+  const auto& local = controller_.vislam()
+      ? (s.online_metrics ? *s.online_metrics : empty) : s.metrics;
+  const auto& metrics = controller_.gnss()
+      ? (s.global_metrics ? *s.global_metrics : empty) : local;
+  if (controller_.gnss()) {
+    final_loop_comparison_->setText(
+        QString("GVINS ATE　<b>%1</b>　%2 帧<br/>本地 VIO 对照　%3　%4 帧")
+            .arg(Value(metrics.ate_cm, metrics.ate_valid, "cm", 2)).arg(metrics.covered)
+            .arg(Value(local.ate_cm, local.ate_valid, "cm", 2)).arg(local.covered));
+  } else if (controller_.vislam()) {
+    final_loop_comparison_->setText(
+        QString("在线机体 ATE　<b>%1</b>　%2 帧<br/>%3 ATE　%4　%5")
+            .arg(Value(metrics.ate_cm, metrics.ate_valid, "cm", 2))
+            .arg(metrics.covered)
+            .arg(s.final ? "终局相机" : "地图相机")
+            .arg(Value(s.metrics.ate_cm, s.metrics.ate_valid, "cm", 2))
+            .arg(s.relative_scale ? "Sim3" : "SE3"));
+  } else {
+    final_loop_comparison_->setText(FinalLoopText(s));
+  }
+  const RuntimeMotion pending;
+  const auto& motion = controller_.gnss() && !s.global_pose ? pending : s.motion;
   pose_->setText(motion.pose_valid ? Coordinates(motion.position, 3) : "—");
   orientation_->setText(motion.pose_valid ? Coordinates(motion.rpy_degrees, 2)
                                           : "—");
@@ -332,23 +434,43 @@ void RuntimeWindow::Refresh() {
   speed_bar_->SetValue(motion.speed_mps, 1.5, motion.interval_valid);
   rotation_bar_->SetValue(motion.rotation_degrees, 30.0, motion.interval_valid);
   loop_view_->SetSnapshot(snapshot);
-  localization_->setText(Drift(s));
   const auto details = LocalizationDetails(s);
-  localization_->setToolTip("在线 map_from_odom 的平移与转角。\n" + details);
-  SetBadge(tracking_, s.relocalized ? "重定位" : TrackingName(s.tracking_state),
-           TrackingTone(s));
+  if (gnss_) {
+    const auto& g = s.global_pose;
+    ShowGnssInput(gnss_input_, &s);
+    localization_->setText(g ? QString("%1 m").arg(g->body_geodetic.z(), 0, 'f', 2) : "—");
+    gnss_->setText(
+        !g ? "等待对齐"
+           : QString("%1 · %2 s")
+                 .arg(g->coasting       ? "VIO 推算"
+                      : g->Correcting() ? "恢复定位"
+                                        : "融合中")
+                 .arg((g->timestamp_ns - g->last_gnss_ns) * 1.e-9, 0, 'f', 1));
+    enu_->setText(g ? QString("%1  %2").arg(g->body_geodetic.x(), 0, 'f', 5)
+                      .arg(g->body_geodetic.y(), 0, 'f', 5) : "—");
+    enu_->setToolTip(g ? QString("东、北、天 (m)\n纬度 %1°  经度 %2°  高 %3 m\n距上次更新 %4 s")
+                             .arg(g->body_geodetic.x(), 0, 'f', 7)
+                             .arg(g->body_geodetic.y(), 0, 'f', 7)
+                             .arg(g->body_geodetic.z(), 0, 'f', 2)
+                             .arg((g->timestamp_ns - g->last_gnss_ns) * 1.e-9, 0, 'f', 2)
+                       : QString{});
+  } else {
+    localization_->setText(Drift(s));
+    localization_->setToolTip("在线 map_from_odom 的平移与转角。\n" + details);
+  }
+  SetBadge(tracking_, TrackingBadge(s), TrackingTone(s));
   tracking_->setToolTip(details);
-  const bool rpe = s.metrics.pairs > 0;
+  const bool rpe = metrics.pairs > 0;
   translation_rmse_->setText(
       QString("平移 RMSE %1 · 旋转 RMSE %2")
-          .arg(Value(s.metrics.translation_cm, rpe, "cm"),
-               Value(s.metrics.rotation_deg, rpe, "°")));
-  translation_->SetSamples(s.metrics.translation_errors);
-  translation_->SetRmseSamples(s.metrics.translation_rmse);
-  translation_->SetSecondarySeries(s.metrics.rotation_errors,
-                                   s.metrics.rotation_rmse, "°",
+          .arg(Value(metrics.translation_cm, rpe, "cm"),
+               Value(metrics.rotation_deg, rpe, "°")));
+  translation_->SetSamples(metrics.translation_errors);
+  translation_->SetRmseSamples(metrics.translation_rmse);
+  translation_->SetSecondarySeries(metrics.rotation_errors,
+                                   metrics.rotation_rmse, "°",
                                    QColor("#ff9f43"));
-  ate_->SetSamples(s.metrics.ate);
+  ate_->SetSamples(metrics.ate);
   times_->SetSamples(s.frame_times);
   const QString ratio =
       s.pose.inputs
@@ -381,7 +503,7 @@ void RuntimeWindow::Refresh() {
           .arg(s.pose.ransac_inliers)
           .arg(s.pose.refined_inliers)
           .arg(QString::fromStdString(s.tracking_status))
-          .arg(s.metrics.covered));
+          .arg(metrics.covered));
   progress_->setToolTip(
       QString("帧 %1/%2 · %3").arg(s.frame + 1).arg(s.total).arg(phase));
   if (s.phase == "final_loop_detection") {

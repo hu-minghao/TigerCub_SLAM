@@ -13,6 +13,7 @@
 
 #include "keyframe_raw_runtime_fixture.h"
 #include "tiger_vslam/online_vislam.h"
+#include "tiger_vslam/runtime_controller.h"
 #include "tiger_vslam/runtime_metrics.h"
 #include "tiger_vslam/runtime_resources.h"
 #include "tiger_vslam/runtime_views.h"
@@ -46,7 +47,7 @@ void Metrics(const std::filesystem::path& directory) {
   truth.precision(17);
   for (int i = 0; i <= 40; ++i)
     truth << 1000000000LL + i * 100000000LL << "," << i * .1
-          << ",0,0,1,0,0,0\n";
+          << ",0,0," << (i == 7 ? 1.00022 : 1.) << ",0,0,0\n";
   truth.close();
   RuntimeEvaluator evaluator(directory);
   const Matrix3 alignment =
@@ -64,6 +65,8 @@ void Metrics(const std::filesystem::path& directory) {
     poses.push_back({1000000000LL + i * 50000000LL, pose, false});
   }
   const auto perfect = evaluator.Evaluate(poses);
+  Check(perfect.covered == 81 && perfect.ate_valid,
+        "A small reference quaternion norm error must not discard the sequence");
   const auto as_frames = [](const std::vector<RuntimePose>& trajectory) {
     std::vector<StereoFrame> frames;
     for (const auto& pose : trajectory) {
@@ -94,6 +97,27 @@ void Metrics(const std::filesystem::path& directory) {
   Check(std::abs(drift.translation_cm - 6) < 1e-8,
         "RPE must not fit away scale or drift");
   Check(drift.ate_cm > 1, "ATE must use rigid alignment without scale fitting");
+  RuntimeRecorder vi(directory, true);
+  for (const auto& p : poses) {
+    const double t = (p.timestamp - 1000000000LL) * 1.e-9;
+    GlobalPose global;
+    global.timestamp_ns = p.timestamp;
+    global.enu_from_body.translation = {8. + t, 5., 0.};
+    vi.RecordOdometry(p.timestamp, {Matrix3::Identity(), {1.03 * t, 0., 0.}}, 0, global);
+  }
+  // A replacement at the same timestamp and a perfect terminal camera map
+  // must not edit the first publication or fit away monocular VI scale.
+  vi.RecordOdometry(poses[41].timestamp, {Matrix3::Identity(), {2., 0., 0.}});
+  const auto final_vi = vi.Finish(corrected, {}, {});
+  Check(final_vi->global_metrics && final_vi->global_metrics->covered == 81 &&
+            final_vi->global_metrics->ate_cm < 1.e-7,
+        "GNSS must retain its independent online body metrics");
+  Check(final_vi->online_metrics && final_vi->online_metrics->covered == 81 &&
+            final_vi->online_metrics->pairs == 41 &&
+            std::abs(final_vi->online_metrics->translation_cm - 6.) < 1.e-8 &&
+            std::abs(final_vi->online_metrics->ate_cm - drift.ate_cm) < 1.e-8 &&
+            final_vi->metrics.ate_cm < 1.e-8,
+        "VI must retain rigid body-frame online metrics across terminal refinement");
   RuntimeRecorder recorder(directory);
   recorder.RecordFinalLoopComparison(FinalLoopStatus::kCommitted,
                                      as_frames(poses), corrected);
@@ -175,6 +199,31 @@ void Metrics(const std::filesystem::path& directory) {
             (overlay.truth[11] - disjoint[41].pose.Center()).norm() < 1e-9,
         "Disjoint reference overlays must register locally while ATE retains global drift");
   std::filesystem::remove(coverage);
+  {
+    std::ofstream invalid(directory / "state_groundtruth_estimate0/data.csv",
+                          std::ios::app);
+    invalid << "5100000000,4.1,0,0,1.1,0,0,0\n";
+  }
+  Check(!RuntimeEvaluator(directory).Evaluate(poses).ate_valid,
+        "Reject a malformed reference quaternion");
+  const auto drive = directory / "drive";
+  std::filesystem::create_directories(drive / "state_groundtruth_estimate0");
+  std::filesystem::create_directories(drive / "cam0");
+  std::filesystem::copy_file(directory / "cam0/sensor.yaml", drive / "cam0/sensor.yaml",
+                             std::filesystem::copy_options::overwrite_existing);
+  std::ofstream(drive / "kitti.json") << "{}\n";
+  std::ofstream ref(drive / "state_groundtruth_estimate0/data.csv");
+  std::vector<RuntimePose> moving;
+  for (int i = 0; i < 45; ++i) {
+    const auto t = 1000000000LL + 103600000LL * i;
+    ref << t << ',' << i << ",0,0,1,0,0,0\n";
+    moving.push_back({t, {Matrix3::Identity(), Vector3(-i, 0, 0)}, true});
+  }
+  ref.close();
+  const auto kit = RuntimeEvaluator(drive).Evaluate(
+      moving, false, false, RuntimeEvaluator::Target::kBody);
+  Check(kit.pairs == 26 && kit.translation_cm < 1.e-6,
+        "KITTI GUI should use the nearest exposure within half a camera period");
 }
 RuntimePose PoseAt(double seconds, const Vector3& center,
                    const Matrix3& rotation) {
@@ -241,6 +290,24 @@ void MotionSummaries() {
   Check((reconstructed - singular).norm() < 1e-8,
         "RPY must remain a valid convention at gimbal lock");
 }
+void StalledImuDisplay() {
+  ImuDisplayQueue display;
+  ImuOdometrySample sample{};
+  for (int i = 0; i < 5000; ++i) {
+    sample.reference_frame = i;
+    display.Post(sample, 0);
+  }
+  const auto packets = display.Take();
+  Check(packets.size() == 512 && packets.front().reference_frame == 4488 &&
+            packets.back().reference_frame == 4999 && display.Take().empty(),
+        "A stalled display should keep only the most recent IMU packets");
+  display.Post(sample, 0);
+  display.Reset(1);
+  display.Post(sample, 0);
+  Check(display.Take().empty(), "Old IMU segment reappeared after restart");
+  display.Post(sample, 1);
+  Check(display.Take().size() == 1, "Fresh segment not displayed");
+}
 void ImuLayerDrawing() {
   TrajectoryView view(nullptr, true);
   view.resize(760, 480);
@@ -268,6 +335,30 @@ void ImuLayerDrawing() {
   view.AppendImu({a, b}, 0);
   Check(connected != grab(), "Connected IMU poses across a tracking gap");
 }
+void LandmarkLayerDrawing() {
+  TrajectoryView view;
+  view.resize(760, 480);
+  auto snapshot = std::make_shared<RuntimeSnapshot>();
+  snapshot->trajectory = {PoseAt(0, {-3, 0, 0}, Matrix3::Identity()),
+                          PoseAt(1, {3, 0, 0}, Matrix3::Identity())};
+  snapshot->map = {{{-1, 1, 1}, LandmarkState::kConfirmed,
+                    LandmarkObservationRole::kMapOnly},
+                   {{1, 1, 1}, LandmarkState::kConfirmed,
+                    LandmarkObservationRole::kCurrentMono}};
+  view.SetSnapshot(snapshot);
+  const auto grab = [&] { return view.grab().toImage().copy(140, 70, 600, 320); };
+  const auto mono = grab();
+  auto changed = std::make_shared<RuntimeSnapshot>(*snapshot);
+  changed->map[1].role = LandmarkObservationRole::kCurrentStereo;
+  view.SetSnapshot(changed);
+  const auto stereo = grab();
+  Check(stereo != mono, "Mono and stereo observations need distinct markers");
+  changed = std::make_shared<RuntimeSnapshot>(*changed);
+  changed->map[0].state = LandmarkState::kRetired;
+  view.SetSnapshot(changed);
+  Check(stereo != grab(), "A map state change must refresh the landmark marker");
+}
+
 void TrajectoryGridDrawing() {
   TrajectoryView view;
   view.resize(520, 360);
@@ -431,6 +522,9 @@ void RawImageSnapshot(const std::filesystem::path& directory) {
   diagnostics.correction.applied = true;
   diagnostics.correction.epoch = 11;
   diagnostics.correction.global_loop_closures = 2;
+  diagnostics.global_pose.emplace();
+  diagnostics.global_pose->body_geodetic = {48.98, 8.39, 101.};
+  diagnostics.global_pose->coasting = true;
   const std::vector<LandmarkDisplaySample> display{
       {7, {1, 0, 4}, LandmarkState::kConfirmed},
       {8, {2, 0, 4}, LandmarkState::kCandidate},
@@ -438,6 +532,8 @@ void RawImageSnapshot(const std::filesystem::path& directory) {
       {10, {4, 0, 4}, LandmarkState::kRetired}};
   const auto snapshot =
       recorder.Frame(images, {frame}, {}, {0}, diagnostics, display);
+  Check(snapshot->global_pose && snapshot->global_pose->coasting &&
+            snapshot->global_pose->body_geodetic.z() == 101., "GNSS display snapshot");
   const auto& map = snapshot->map;
   Check(map.size() == 4 && map[0].state == LandmarkState::kConfirmed &&
             map[0].role == LandmarkObservationRole::kCurrentStereo &&
@@ -657,6 +753,92 @@ void AcceptedLoopSnapshotsAndSegments() {
   Check(reset->accepted_loops == 0 && reset->loop_edges.empty(),
         "A new recorder generation must start without prior accepted loops");
 }
+void StableRefinementView() {
+  // A changed endpoint may extend the final bounds. The original layer must
+  // stay put until the user explicitly asks to fit the new bounds.
+  auto live = std::make_shared<RuntimeSnapshot>();
+  live->trajectory = {PoseAt(0, {-2, 0, 0}, Matrix3::Identity()),
+                      PoseAt(1, { 2, 0, 0}, Matrix3::Identity()),
+                      PoseAt(2, { 1, 1, 0}, Matrix3::Identity())};
+  live->trajectory[0].frame = 1;
+  live->trajectory[1].frame = 2;
+  live->trajectory[2].frame = 3;
+  live->loop_edges = {{1, 2}};
+  TrajectoryView view;
+  view.resize(740, 520);
+  view.SetMapVisible(false);
+  view.SetLoopEdgesVisible(true);
+  view.show();
+  view.SetSnapshot(live);
+  view.Fit();
+  const auto edge = [&] {
+    const auto image = view.grab().toImage();
+    QRect pixels;
+    for (int y = 60; y < image.height() - 50; ++y)
+      for (int x = 120; x < image.width(); ++x)
+        if (image.pixelColor(x, y) == QColor("#f080d0"))
+          pixels |= QRect(x, y, 1, 1);
+    return pixels;
+  };
+  const auto original = edge();
+  Check(original.width() > 100, "Missing reference edge before finalization");
+  auto final = std::make_shared<RuntimeSnapshot>(*live);
+  final->final = true;
+  final->before_refinement = live->trajectory;
+  final->trajectory.back().pose.translation.x() -= 14.;
+  view.SetAfterVisible(false);
+  view.SetSnapshot(final);
+  Check(edge() == original, "Final bounds moved the pre-refinement layer");
+  view.SetSnapshot(std::make_shared<RuntimeSnapshot>(*final));
+  Check(edge() == original, "Refreshing a completed frame moved the baseline");
+  view.Fit();
+  Check(edge() != original, "Explicit fit must include the final trajectory");
+
+  // Reproduce a monocular VI export with a nonzero translation, a gravity
+  // rotation and a scale change. Only the last pose is genuinely refined.
+  std::vector<StereoFrame> frames;
+  for (const auto& pose : live->trajectory) {
+    StereoFrame f;
+    f.id = pose.frame;
+    f.timestamp = pose.timestamp;
+    f.pose = pose.pose;
+    frames.push_back(f);
+  }
+  FinalMapTransform transform;
+  transform.scale = .1736;
+  transform.gravity_from_map = {
+      Eigen::AngleAxisd(1.55, Vector3::UnitX()).toRotationMatrix(),
+      {-23., -1000., -12.}};
+  auto baseline = CaptureRuntimeBaseline(frames, Matrix3::Identity(), transform);
+  for (auto& f : frames) {
+    f.pose = Compose(f.pose, Inverse(transform.gravity_from_map));
+    f.pose.translation *= transform.scale;
+  }
+  frames.back().pose.translation.y() += .6;
+  RuntimeRecorder recorder("missing-runtime-dataset", true);
+  auto result = recorder.Finish(frames, {}, {}, {}, std::move(baseline));
+  Check(result->before_refinement.size() == live->trajectory.size(),
+        "The complete baseline must survive dropped display frames");
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto& before = result->before_refinement[i];
+    const auto& now = result->trajectory[i];
+    const double correction = (before.pose.Center() - now.pose.Center()).norm();
+    Check(before.frame == now.frame && before.timestamp == now.timestamp &&
+              (before.pose.rotation - now.pose.rotation).norm() < 1.e-12 &&
+              std::abs(correction - (i + 1 == frames.size() ? .6 : 0.)) < 1.e-10,
+          "A coordinate change must cancel exactly without hiding a BA correction");
+  }
+  result->loop_edges = live->loop_edges;
+  view.SetSnapshot(nullptr);
+  view.SetSnapshot(live);
+  view.Fit();
+  view.SetSnapshot(result);
+  Check(edge() == original, "Gravity and scale changes moved the original layer");
+  view.SetSnapshot(nullptr);
+  view.SetSnapshot(live);
+  view.Fit();
+  Check(edge() == original, "A new run inherited the previous gravity transform");
+}
 void LoopEdgeDrawing() {
   auto snapshot = std::make_shared<RuntimeSnapshot>();
   snapshot->trajectory = {PoseAt(0, {-1, 0, 0}, Matrix3::Identity()),
@@ -706,10 +888,13 @@ int main(int argc, char** argv) {
     AssociationsAndDrawing();
     LoopAndBarDrawing();
     AcceptedLoopSnapshotsAndSegments();
+    StableRefinementView();
     LoopEdgeDrawing();
     MotionSummaries();
+    StalledImuDisplay();
     ImuLayerDrawing();
     TrajectoryGridDrawing();
+    LandmarkLayerDrawing();
     CameraOrientationMarkerDrawing();
     ProcessUsage();
     std::cout << "Runtime metrics, ages and immutable display buffers passed\n";

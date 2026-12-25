@@ -11,6 +11,7 @@
 #include "tiger_vslam/keyframe_lifecycle.h"
 #include "tiger_vslam/local_ba_scheduler.h"
 #include "tiger_vslam/local_bundle_budget.h"
+#include "tiger_vslam/metric_loop.h"
 #include "tiger_vslam/observation_contract.h"
 #include "tiger_vslam/stereo_temporal_cycle.h"
 
@@ -35,6 +36,8 @@ struct StereoRunSummaryContext {
   bool final_loop_refinement_committed = false;
   bool gravity_aligned = false;
   double imu_metric_scale = 1.;
+  bool synchronized_replay_mapping = false;
+  const MetricLoopStats* metric_loops = nullptr;
 };
 
 void WriteStereoRunSummary(const std::filesystem::path& output,

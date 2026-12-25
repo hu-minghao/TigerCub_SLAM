@@ -17,11 +17,15 @@ TigerCub SLAM 是一个基于传统多视图几何的视觉 SLAM 框架，支持
 
 程序提供 Qt 桌面界面、无界面批处理、旧版仿真入口和可选 ROS1 定位入口。
 
-当前版本为 **v0.0.2 · South China Tiger（华南虎）**。单目和双目共用弱帧补点与位姿恢复流程。EuRoC MH_01_easy、KITTI 00 和 TUM VI corridor4 的六组全序列结果见[版本评估报告](docs/benchmarks/v0.0.2-south-china-tiger/report.md)。
+当前版本为 **v0.0.2 · South China Tiger（华南虎）**。单目和双目共用弱帧补点与位姿恢复流程。EuRoC MH_01_easy、KITTI 00 和 TUM VI corridor4 的六组全序列结果见[版本评估报告](docs/benchmarks/v0.0.2-south-china-tiger/report.md)，MH_01_easy 与 VINS-Mono / VINS-Fusion（含/不含回环）及 OV 的精度对比见[跨系统轨迹对比](docs/benchmarks/mh01-vins-comparison/report.md)。
 
 本仓库面向希望学习、评估或集成视觉 SLAM 的开发者。提交反馈或改进前可查看[贡献指南](CONTRIBUTING.md)。
 
 双目建图通过 YAML 中的 `use_imu` 选择后端。`--config config/visual.yaml` 使用原有视觉优化，即使数据集包含 IMU。`--config config/vislam.yaml` 在带原始 IMU 的 EuRoC 双目输入上启用[视觉惯性联合滑窗](docs/design/online-vislam.md)和高频里程计。未传配置或惯性参数时默认纯视觉。随附短序列仅含图像和参考轨迹。
+
+针孔与原始 KB4 鱼眼的单目、双目均可选择[多视图 VISLAM 精度配置](docs/design/vislam-multiview.md)。运行 `scripts/run_vislam_accuracy.sh --monocular --gui MAV0_DIR OUTPUT_DIR` 查看单目回放，双目去掉 `--monocular`。加上 `--online-only` 只运行在线估计。无界面整段评测去掉 `--gui`。两种方式默认按 IMU 时钟回放，异步更新历史图。查看[在线回环与实时性评测](docs/design/vislam-online-loops.md)了解纯视觉 Sim(3) / SE(3)、VI 重力对齐 4DoF 和 SE(3) 的选择及对照命令。
+
+单目 VISLAM 的[前端、局部 BA 与遮挡恢复](docs/design/vi-frontend-coupling.md)及[五校 VIO 手册的工程对照与实测](docs/research/vio-handbook-integration.md)介绍了窗口选帧、零速更新和相对位姿协方差诊断。这里也保留了[手册原件](docs/research/五所高校VIO研究成果与工程实践手册.docx)。
 
 ## 快速开始
 
@@ -162,6 +166,37 @@ MH01="$PWD/results/datasets/MH_01_easy/mav0"
 
 ### KITTI 00 · 矫正针孔
 
+**单目 VIO**
+
+先按[数据准备说明](data/README.md#kitti-00-单目-vio)接入左图、原始 OXTS 和相机到 IMU 的标定。此模式只发布在线结果，关闭回环和终局优化。去掉 `--gui` 可以无界面运行。
+
+```bash
+./scripts/run_vislam_accuracy.sh --kitti00-vio --gui \
+  results/datasets/kitti00-vio/mav0 "results/kitti00-vio-$(date +%Y%m%d-%H%M%S)"
+```
+
+**单目或双目 VIO 加 GNSS 全局定位**
+
+准备好 [gnss0](data/README.md#kitti-00-可选-gnss) 后，增加 `--gvins`。程序从 `gnss0/sensor.yaml` 选择位置解或逐星观测。底图和轨迹共用三维视图。默认优先使用本地 `map.geojson`，缺图时会向 OpenStreetMap 请求当前视野的瓦片。希望禁止联网时加 `--gnss-map offline`。
+
+绿色 **GVINS** 轨迹表示融合后的机体位置。对齐后勾选 **原始 GNSS** 可叠加蓝色接收机位置解。右侧显示接收机信号质量，鼠标悬停查看测量细节。KITTI 00 使用 OXTS 组合导航解，默认关闭视觉回环。参见[各轨迹来源和回环使用建议](docs/design/gnss-visual-inertial.md#怎样看-gvins-和接收机观测)。
+
+```bash
+./scripts/run_vislam_accuracy.sh --kitti00-vio --gui --gvins --gnss-joint \
+  results/datasets/kitti00-vio/mav0 "results/kitti00-gvins-$(date +%Y%m%d-%H%M%S)"
+
+./scripts/run_vislam_accuracy.sh --kitti00-vio --stereo --gui --gvins --gnss-joint \
+  results/datasets/kitti00-vio/mav0 "results/kitti00-stereo-gvins-$(date +%Y%m%d-%H%M%S)"
+```
+
+KITTI 默认单目。使用双目前先[补齐右图](data/README.md#kitti-00-双目-vio)。`--gnss-joint` 将筛选后的 GNSS 观测加入主 VI 滑窗，与像素和预积分共同更新导航状态、地图点和边缘化先验。单目位置解还会检查分段尺度。去掉 `--gnss-joint` 则仅使用接收机全局图，本地 VIO 保持独立。
+
+两种相机模式均可用 `--estimate-gnss-extrinsic` 在线标定三维天线杆臂，或用 `--fixed-gnss-extrinsic` 固定。KITTI 已输出导航单元位置，建议使用默认的固定零杆臂。详见[可观测性与参数](docs/design/gnss-visual-inertial.md#天线杆臂标定)。
+
+轨迹视图按标定显示单目 C0、双目 C0/C1 及其基线。VI 模式还显示相机与 IMU 的连接，取消“放大外参”可查看真实间距。详见[全局定位、接收机接口和三维显示](docs/design/gnss-visual-inertial.md)。
+
+下列纯视觉命令继续使用原来的图像适配目录。
+
 **无界面批处理**
 
 ```bash
@@ -200,7 +235,25 @@ MH01="$PWD/results/datasets/MH_01_easy/mav0"
 ./scripts/run_vislam_gui.sh data/adapters/tumvi_corridor4/mav0
 ```
 
-**无界面批处理**
+**鱼眼单目与双目多视图 VISLAM** 共用短窗 VIBA、局部 BA 的像素关联、历史图和逐包 IMU 里程计。精度配置默认在序列结束后再做全程联合优化，使用 `--online-only` 可跳过这一步。去掉 `--gui` 即可无界面运行。[鱼眼相机模型与重访约束](docs/design/vislam-multiview.md#原始鱼眼模型)
+
+```bash
+MAV0=data/adapters/tumvi_corridor4/mav0
+scripts/run_vislam_accuracy.sh --monocular --gui "$MAV0" results/corridor4-vi-mono
+scripts/run_vislam_accuracy.sh --gui "$MAV0" results/corridor4-vi-stereo
+```
+
+也可直接适配已解压的 [TUM VI 标定版](https://cvg.cit.tum.de/data/datasets/visual-inertial-dataset) `512_16` 序列。以 Room1 为例，目标目录需尚未创建，原始图像保留在下载目录中。
+
+```bash
+SRC="$HOME/data/dataset-room1_512_16/mav0"
+MAV0=results/room1-adapter/mav0
+python3 scripts/prepare_tumvi_mav0.py "$SRC" "$MAV0"
+scripts/run_vislam_accuracy.sh --monocular "$MAV0" results/room1-vi-mono
+scripts/run_vislam_accuracy.sh "$MAV0" results/room1-vi-stereo
+```
+
+**纯视觉无界面批处理**
 
 ```bash
 # 单目
@@ -398,6 +451,17 @@ python3 scripts/evaluate_euroc.py \
   /path/to/MH_01_easy/mav0 results/mh01/trajectory.csv
 ```
 
+点云地图质量评估模块位于 [`scripts/map_quality/`](scripts/map_quality/README.md)，提供无真值条件下的 MME、最近邻间距、SOR 离群点、地图间距离和体素重合度指标，并支持 MME 三维质量可视化及多地图横向对比仪表盘（统一色标、3D 体素、XY 热力图、指标说明表），附 MH_01 与 OV Secondary 的评测结果。先将两个地图做 SE(3) 刚体对齐，再运行：
+
+```bash
+python3 scripts/map_quality/evaluate.py \
+  --reference reference_map.ply --candidate candidate_aligned.ply \
+  --reference-name OV --candidate-name Tiger \
+  --output-json scripts/map_quality/results/mh01_ov_vs_tiger/metrics.json
+
+python3 scripts/map_quality/compare_mme.py /path/to/map.pcd
+```
+
 ## 工程目录
 
 | 位置 | 内容 |
@@ -409,7 +473,7 @@ python3 scripts/evaluate_euroc.py \
 | `src/visualization/`、`src/io/`、`src/legacy/` | Qt 调试界面、数据读取、地图导出、仿真和 ROS1 入口 |
 | `include/tiger_vslam/` | C++ 头文件，使用 `tiger_vslam/…` 引用 |
 | `cmake/`、`tests/` | 构建目标、自动化测试、夹具及仿真数据生成器 |
-| `data/`、`scripts/`、`launch/` | 回环词典、数据集适配元数据、评估和校准脚本、ROS1 启动文件 |
+| `data/`、`scripts/`、`launch/` | 回环词典、数据集适配元数据、评估和校准脚本、地图质量评估模块、ROS1 启动文件 |
 | `assets/`、`resources/` | 标志、运行演示动图/视频和 Qt 资源 |
 | `Dockerfile`、`.dockerignore` | 可直接构建和运行本工程的容器镜像 |
 

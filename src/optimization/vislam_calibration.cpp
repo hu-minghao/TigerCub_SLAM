@@ -17,11 +17,15 @@ Matrix3 ExpRotation(const Vector3& v) {
 
 // Check sensitivity after eliminating nuisance columns, without including
 // prior rows. A stationary or single-axis startup must not invent calibration.
-bool Observable(const Eigen::MatrixXd& nuisance, const Eigen::MatrixXd& target,
-                double threshold) {
+double Sensitivity(const Eigen::MatrixXd& nuisance, const Eigen::MatrixXd& target) {
   const Eigen::MatrixXd projected =
       target - nuisance * nuisance.colPivHouseholderQr().solve(target);
-  return projected.jacobiSvd().singularValues().minCoeff() > threshold;
+  return projected.jacobiSvd().singularValues().minCoeff();
+}
+
+bool Observable(const Eigen::MatrixXd& nuisance, const Eigen::MatrixXd& target,
+                double threshold) {
+  return Sensitivity(nuisance, target) > threshold;
 }
 
 
@@ -76,9 +80,9 @@ void FitStationary(const std::vector<StereoFrame>& poses,
   cal.gravity_local = -first_body.rotation * accel;
 }
 
-void FitStereoGyroBias(const std::vector<StereoFrame>& poses,
-                       const ImuData& imu, const StereoConfig& config,
-                       Calibration& cal) {
+void FitGyroBias(const std::vector<StereoFrame>& poses,
+                 const ImuData& imu, const StereoConfig& config,
+                 Calibration& cal) {
   const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
                              ? TangentPreintegrate
                              : Preintegrate;
@@ -188,11 +192,69 @@ void FitRotation(const std::vector<StereoFrame>& poses, const ImuData& imu,
   }
 }
 
+// Apply the same second difference to all columns and the measured
+// displacement. This cancels initial velocity and earlier integration error.
+bool DifferenceVelocities(Eigen::MatrixXd& a, Eigen::VectorXd& y, int n,
+                          int radius) {
+  const int stride = 3 * radius;
+  for (int i = 0; i < n; i += 3) {
+    const int j = i + stride, k = j + stride;
+    const double left = a(j, 0) - a(i, 0);
+    const double right = a(k, 0) - a(j, 0);
+    if (!(left > 0 && right > 0)) return false;
+    const double factor = 2 / (left + right);
+    a.middleRows(i, 3) =
+        (factor * ((a.middleRows(k, 3) - a.middleRows(j, 3)) / right -
+                   (a.middleRows(j, 3) - a.middleRows(i, 3)) / left)).eval();
+    y.segment<3>(i) =
+        (factor * ((y.segment<3>(k) - y.segment<3>(j)) / right -
+                   (y.segment<3>(j) - y.segment<3>(i)) / left)).eval();
+  }
+  return true;
+}
+
+// Profile out gravity, accel bias and, for displacement rows, initial velocity.
+// This estimate contains neither the bias prior nor a gravity-norm constraint.
+struct ScaleFit {
+  double delta;
+  double variance;
+};
+
+std::optional<ScaleFit> ProjectedScale(const Eigen::MatrixXd& a,
+                                     const Eigen::VectorXd& y, int n,
+                                     double min_rms, int radius,
+                                     bool displacement = false) {
+  // The projection is the Schur complement of the joint linear fit in
+  // [velocity, gravity, accelerometer bias, relative metric scale]. A weak
+  // scale direction must not be made observable by a bias regularizer.
+  const int start = displacement ? 0 : 3;
+  const auto nuisance = a.block(0, start, n, 9 - start);
+  const auto column = a.col(12).head(n);
+  const auto qr = nuisance.colPivHouseholderQr();
+  const Eigen::VectorXd independent =
+      column - nuisance * qr.solve(column);
+  if (independent.squaredNorm() <= min_rms * min_rms * (n / 3.))
+    return std::nullopt;
+  const double delta = independent.dot(y.head(n)) / independent.squaredNorm();
+  if (!std::isfinite(delta)) return std::nullopt;
+  // Adjacent second differences overlap. Approximate one independent
+  // sample per full two-span interval, not one per camera exposure.
+  const Eigen::VectorXd rhs = y.head(n) - column * delta;
+  const double residual = (rhs - nuisance * qr.solve(rhs)).squaredNorm();
+  const double variance = residual * (2 * radius) /
+      ((n - qr.rank() - 1) * independent.squaredNorm());
+  if (!std::isfinite(variance)) return std::nullopt;
+  return ScaleFit{delta, variance};
+}
+
 std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
                                        const ImuData& imu,
                                        const StereoConfig& config,
                                        Calibration& cal, bool stereo = false,
-                                       bool refinement = false) {
+                                       bool refinement = false,
+                                       ScaleDiagnostics* diagnostics = nullptr,
+                                       const Matrix3& gyro_response =
+                                           Matrix3::Identity()) {
   const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
                              ? TangentPreintegrate
                              : Preintegrate;
@@ -210,9 +272,15 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
   Matrix3 jp = Matrix3::Zero(), jv = Matrix3::Zero();
   for (size_t i = 1; i < poses.size(); ++i) {
     const auto prev = body(poses[i - 1]), next = body(poses[i]);
-    const auto d = integrate(imu.Between(poses[i - 1].timestamp + cal.offset_ns,
-                                         poses[i].timestamp + cal.offset_ns),
-                             imu.noise(), cal.bias);
+    const auto samples = imu.Between(poses[i - 1].timestamp + cal.offset_ns,
+                                     poses[i].timestamp + cal.offset_ns);
+    // Specific force rotates during the exposure interval. Keep its
+    // integral and bias derivative on the same axes as the live window.
+    const auto d = gyro_response.isIdentity(0.)
+                       ? integrate(samples, imu.noise(), cal.bias)
+                       : PreintegrateWithGyroResponse(
+                             samples, imu.noise(), cal.bias,
+                             *config.online_vislam, gyro_response);
     dp += dv * d.dt + prev.rotation * d.position;
     dv += prev.rotation * d.velocity;
     jp += jv * d.dt + prev.rotation * d.bias_jacobian.bottomRightCorner<3, 3>();
@@ -228,35 +296,40 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
     a.block<3, 1>(k, 12) = poses.front().pose.Center() - poses[i].pose.Center();
     y.segment<3>(k) = next.translation - first.translation - dp;
   }
+  std::optional<ScaleFit> fast_scale, displacement_scale;
+  int scale_radius = 0;
   double acceleration_sigma = .005;
-  std::optional<Eigen::Matrix<double, 3, 7>> holdout;
+  std::optional<Eigen::Matrix<double, 3, 8>> holdout;
   if (refinement) {
-    // Difference adjacent mean velocities over ~1 s at 20 Hz. This cancels
-    // v0 and earlier integration errors. Apply the SAME linear operator to
-    // the IMU Jacobians, gravity and visual positions. Row i ends at pose i+1.
     const int radius = std::min(20, n / 15);
     const int stride = 3 * radius;
-    n -= 2 * stride;
-    for (int i = 0; i < n; i += 3) {
-      const int j = i + stride, k = j + stride;
-      const double left = a(j, 0) - a(i, 0);
-      const double right = a(k, 0) - a(j, 0);
-      if (!(left > 0 && right > 0)) return std::nullopt;
-      const double factor = 2 / (left + right);
-      a.middleRows(i, 3) =
-          (factor * ((a.middleRows(k, 3) - a.middleRows(j, 3)) / right -
-                     (a.middleRows(j, 3) - a.middleRows(i, 3)) / left)).eval();
-      y.segment<3>(i) =
-          (factor * ((y.segment<3>(k) - y.segment<3>(j)) / right -
-                     (y.segment<3>(j) - y.segment<3>(i)) / left)).eval();
+    // Use the same training interval for both bandwidths. Reserve the last
+    // two full velocity spans exclusively for testing the joint solution.
+    if (config.monocular && n >= 6 * stride && radius >= 2) {
+      const int rows = n - 2 * stride - 3;
+      Eigen::MatrixXd fast = a.topRows(rows);
+      Eigen::VectorXd rhs = y.head(rows);
+      const int half = radius / 2;
+      const int count = rows - 6 * half;
+      if (!DifferenceVelocities(fast, rhs, count, half)) return std::nullopt;
+      fast_scale = ProjectedScale(fast, rhs, count, .20, half);
+      scale_radius = radius;
+      // Work on the original integrated displacements as well as velocity
+      // differences. Projecting away v0 prevents constant-speed motion from
+      // masquerading as scale excitation. Never use the held-out interval.
+      if (fast_scale)
+        displacement_scale = ProjectedScale(a, y, rows, .05, radius, true);
     }
+    n -= 2 * stride;
+    if (!DifferenceVelocities(a, y, n, radius)) return std::nullopt;
     // Reserve the last pair of mean velocities, including both endpoints.
     // Discard overlapping training rows so no raw interval contributes to
     // both the fit and the innovation test. Short histories retain the RMS gate.
     if (n >= 4 * stride) {
       auto& check = holdout.emplace();
       check.leftCols<6>() = a.block(n - 3, 3, 3, 6);
-      check.col(6) = y.segment<3>(n - 3);
+      check.col(6) = a.block<3, 1>(n - 3, 12);
+      check.col(7) = y.segment<3>(n - 3);
       n -= 2 * stride + 3;
     }
     a.conservativeResize(n + 7, Eigen::NoChange);
@@ -286,20 +359,47 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
       !refinement && config.EstimateTranslation() &&
       Observable(a.topLeftCorner(n, 9), a.block(0, 9, n, 3), .15);
   if (!cal.translation_observable) a.middleCols(9, 3).setZero();
+  const bool mono = !stereo && !refinement;
+  // A short span retains translational excitation, a long span attenuates
+  // position noise. These estimates share observations, so use agreement as
+  // a gate, never as two independent measurements in the marginal prior.
+  double scale_delta = 0.;
+  if (fast_scale && displacement_scale && holdout) {
+    const auto slow_scale = ProjectedScale(a, y, n, .10, scale_radius);
+    if (slow_scale && std::abs(slow_scale->delta - fast_scale->delta) < .04 &&
+        std::abs(slow_scale->delta - displacement_scale->delta) < .04 &&
+        std::abs(fast_scale->delta - displacement_scale->delta) < .04) {
+      scale_delta = displacement_scale->delta;
+      if (std::abs(scale_delta) > .20) return std::nullopt;
+      // Use the profiled variance to damp the update. The two correlated
+      // acceleration fits validate it but contribute no extra information.
+      constexpr double kScaleVariance = .05 * .05;
+      scale_delta *= kScaleVariance /
+          (kScaleVariance + displacement_scale->variance);
+      if (std::abs(scale_delta) < .015) scale_delta = 0.;
+      y.head(n) -= a.col(12).head(n) * scale_delta;
+    }
+  }
   cal.scale_observable =
-      !stereo && !refinement &&
-      Observable(a.topLeftCorner(n, 12), a.topRightCorner(n, 1), .05);
+      mono && Observable(a.topLeftCorner(n, 12), a.topRightCorner(n, 1), 1e-7);
   if (!cal.scale_observable) a.col(12).setZero();
   // Conservative 5 mm visual-position noise, 0.2 m/s² and 1 cm priors.
   a.bottomRows(7).rightCols(7).diagonal() << .025, .025, .025, .5, .5, .5,
-      1.;  // sigma_s = 0.005
+      mono ? 0. : 1.;
+  if (mono && config.mono_scale_window_s > 0.) {
+    // In a long, near-planar start, horizontal tilt and acceleration bias
+    // are weakly separated. Use 2 cm visual scatter and a 0.08 m/s² bias
+    // prior. The observability test below still excludes every prior row.
+    acceleration_sigma = .02;
+    a.bottomRows(7).middleCols(6, 3).diagonal().setConstant(acceleration_sigma / .08);
+  }
   if (refinement)
     a.bottomRows(7).middleCols(6, 3).diagonal().setConstant(acceleration_sigma /
                                                             .2);
   Eigen::VectorXd x = a.colPivHouseholderQr().solve(y);
   // Constrain gravity during the joint fit, before committing scale and
   // bias. Each iteration solves for absolute parameters in a tangent plane.
-  if (rank && std::abs(x.segment<3>(3).norm() - 9.81) < 1.5) {
+  if ((rank || mono) && std::abs(x.segment<3>(3).norm() - 9.81) < 1.5) {
     const Eigen::MatrixXd gravity_columns = a.middleCols(3, 3);
     for (int k = 0; k < 4; ++k) {
       Eigen::MatrixXd system = a;
@@ -307,7 +407,7 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
       const Matrix3 horizontal = Matrix3::Identity() - down * down.transpose();
       system.middleCols(3, 3) = gravity_columns * horizontal;
       Eigen::VectorXd rhs = y - gravity_columns * (9.81 * down);
-      if (refinement) {
+      if (refinement || mono) {
         // A bad map position contaminates several differenced accelerations.
         // Use a single Cauchy weight for all three axes of each observation,
         // without downweighting the bias prior or relaxing the raw RMS gate.
@@ -345,14 +445,16 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
       return std::nullopt;
     if (holdout) {
       const auto& h = *holdout;
-      const Vector3 innovation = h.leftCols<6>() * x.segment<6>(3) - h.col(6);
-      const Vector3 previous = h.leftCols<3>() * Vector3(0, 0, 9.81) - h.col(6);
+      const Vector3 innovation = h.leftCols<6>() * x.segment<6>(3) +
+                                 h.col(6) * scale_delta - h.col(7);
+      const Vector3 previous = h.leftCols<3>() * Vector3(0, 0, 9.81) - h.col(7);
       // Include model mismatch (0.03 m/s²) as well as differenced pixel noise.
       const double sigma = std::hypot(.03, acceleration_sigma);
       if (!innovation.allFinite() || innovation.norm() > 4 * sigma ||
           innovation.norm() > previous.norm() + sigma)
         return std::nullopt;
     }
+    cal.scale *= 1. + scale_delta;
     cal.bias.tail<3>() += x.segment<3>(6);
     if (cal.bias.tail<3>().norm() > .8) return std::nullopt;
     return x.segment<3>(3);
@@ -365,22 +467,43 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
     cal.body_from_camera.translation += x.segment<3>(9);
   else
     cal.translation_observable = false;
-  if (cal.scale_observable && std::abs(x[12]) < .02)
-    cal.scale += x[12];
-  else
-    cal.scale_observable = false;
+  if (mono) {
+    // The camera displacement column is in arbitrary map units. Test the
+    // excitation in metres after projecting out gravity, bias and velocity.
+    const double scale = 1. + x[12];
+    const double root_count = std::sqrt(n / 3.);
+    const double rms = (a.topRows(n) * x - y.head(n)).norm() / root_count;
+    const double minimum = config.mono_scale_window_s > 0. ? .12 : .04;
+    const double required = std::max(minimum, 3 * rms);
+    const double sensitivity = cal.scale_observable && x.allFinite()
+        ? Sensitivity(a.topLeftCorner(n, 12), scale * a.topRightCorner(n, 1))
+        : 0.;
+    if (diagnostics)
+      *diagnostics = {scale, rms, sensitivity / root_count, required,
+                      x.segment<3>(3).norm(), x.segment<3>(6).norm(), rank};
+    cal.scale_observable = cal.scale_observable && x.allFinite() &&
+        scale > 0 && std::abs(x.segment<3>(3).norm() - 9.81) < .1 &&
+        x.segment<3>(6).norm() < .8 && rms < .04 &&
+        sensitivity > required * root_count;
+    if (cal.scale_observable) {
+      cal.scale = scale;
+      cal.gravity_local = x.segment<3>(3);
+    }
+  }
   return std::nullopt;
 }
 }  // namespace
-std::optional<Vector3> RefineGravity(const std::vector<StereoFrame>& poses,
-                                     const ImuData& imu,
-                                     const StereoConfig& config,
-                                     Calibration& calibration) {
+std::optional<Vector3> RefineGravity(
+    const std::vector<StereoFrame>& poses, const ImuData& imu,
+    const StereoConfig& config, Calibration& calibration,
+    const Matrix3& gyro_response) {
   if (poses.size() < 15 || !config.online_vislam) return std::nullopt;
   auto fit = calibration;
   // Integrate around the last accepted window bias. Fit only its increment.
-  const auto g = FitAcceleration(poses, imu, config, fit, false, true);
+  const auto g = FitAcceleration(poses, imu, config, fit, false, true,
+                                 nullptr, gyro_response);
   if (!g || g->normalized().z() < std::cos(.05)) return std::nullopt;
+  calibration.scale = fit.scale;
   calibration.bias.tail<3>() = fit.bias.tail<3>();
   calibration.acceleration_observable = true;
   return g;
@@ -390,7 +513,9 @@ std::optional<Calibration> Calibrate(const std::vector<StereoFrame>& poses,
                                      const ImuData& imu,
                                      const StereoConfig& config,
                                      const CameraPose& nominal,
-                                     CalibrationMode mode) {
+                                     CalibrationMode mode,
+                                     ScaleDiagnostics* diagnostics) {
+  if (diagnostics) *diagnostics = {};
   if (poses.size() < 15 || !config.online_vislam) return std::nullopt;
   const bool stereo = mode == CalibrationMode::kStereo;
   Calibration cal;
@@ -402,11 +527,11 @@ std::optional<Calibration> Calibrate(const std::vector<StereoFrame>& poses,
   }
   // Stereo baseline fixes the metric scale. Start from a linear gyro bias
   // solve, then refine it together with mounting and clock only if observable.
-  if (stereo) FitStereoGyroBias(poses, imu, config, cal);
+  FitGyroBias(poses, imu, config, cal);
   FitRotation(poses, imu, config, cal);
   if (!cal.bias.allFinite() || cal.bias.head<3>().norm() > .3)
     return std::nullopt;
-  FitAcceleration(poses, imu, config, cal, stereo);
+  FitAcceleration(poses, imu, config, cal, stereo, false, diagnostics);
   return cal;
 }
 }  // namespace keyframe::inertial

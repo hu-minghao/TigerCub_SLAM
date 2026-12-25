@@ -78,8 +78,37 @@ void ProjectionPreservesDirectionAcrossScales() {
   }
 }
 
+void DistortedJacobianMatchesJet() {
+  using Jet = ceres::Jet<double, 3>;
+  const KannalaBrandt4 camera(
+      {197., 199., 252., 258., .005, -.0017, .0006, -.00002, 512, 512});
+  // Exercise the optical axis, a change in dominant component, and rays
+  // beyond 90 degrees. Test the native pixel and the scaled derivative.
+  for (double depth : {1., .25, 0., -.15}) {
+    for (double x : {0., 1e-10, .19, .25, 1.}) {
+      for (double scale : {1., 1e-120, 1e120}) {
+        const Eigen::Vector3d p = scale * Eigen::Vector3d(x, -.7 * x, depth);
+        Eigen::Vector2d reference, uv;
+        Eigen::Matrix<double, 2, 3> jacobian;
+        Jet in[3] = {Jet(p.x(), 0), Jet(p.y(), 1), Jet(p.z(), 2)}, out[2];
+        const bool valid = camera.project(p, reference);
+        Check(camera.ProjectWithJacobian(p, uv, jacobian) == valid &&
+                  camera.Project(in, out) == valid,
+              "KB4 Jacobian changed the valid projection domain");
+        if (!valid) continue;
+        Check(uv == reference, "KB4 linearization changed the residual pixel");
+        for (int i = 0; i < 2; ++i)
+          Check((scale * jacobian.row(i).transpose()).isApprox(
+                    scale * out[i].v, 2e-12),
+                "KB4 analytic derivative differs from Jet");
+      }
+    }
+  }
+}
+
 int main() {
   ProjectionPreservesDirectionAcrossScales();
+  DistortedJacobianMatchesJet();
   KannalaBrandt4::Params p{400, 420, 320, 240, .02, -.001, .0001, 0, 640, 480};
   KannalaBrandt4 c(p);
   for (const Eigen::Vector3d point :

@@ -1,9 +1,12 @@
 #include <algorithm>
 #include <cmath>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_set>
 
 #include "tiger_vslam/runtime_metrics.h"
+#include "tiger_vslam/stereo_model_context.h"
 
 namespace keyframe {
 RuntimeMotion SummarizeMotion(const std::vector<RuntimePose>& trajectory) {
@@ -54,6 +57,45 @@ RuntimeMotion SummarizeMotion(const std::vector<RuntimePose>& trajectory) {
   return result;
 }
 
+// Optional receiver telemetry is strictly a display input. Match the original
+// receiver clock exactly, with one row of lookahead and no interpolation.
+struct RuntimeRecorder::ReceiverLog {
+  std::ifstream stream;
+  int64_t timestamp_ns = -1;
+  RuntimeReceiverQuality quality;
+
+  explicit ReceiverLog(const std::filesystem::path& path) : stream(path) {
+    std::string line;
+    if (std::getline(stream, line) && !line.empty() && line.back() == '\r')
+      line.pop_back();
+    if (line != "timestamp_ns,satellite_count,position_accuracy_m,navigation_status,position_mode")
+      stream.close();
+  }
+
+  std::optional<RuntimeReceiverQuality> At(int64_t stamp) {
+    while (timestamp_ns < stamp) {
+      std::string line;
+      if (!std::getline(stream, line)) return {};
+      std::replace(line.begin(), line.end(), ',', ' ');
+      std::istringstream row(line);
+      int64_t t;
+      RuntimeReceiverQuality q;
+      if (!(row >> t >> q.satellites >> q.position_accuracy_m >>
+            q.navigation_status >> q.position_mode) ||
+          t <= timestamp_ns || q.satellites < 0 || !std::isfinite(q.position_accuracy_m))
+        continue;
+      timestamp_ns = t;
+      quality = q;
+    }
+    if (timestamp_ns == stamp) return quality;
+    return {};
+  }
+};
+
+void RuntimeRecorder::OpenReceiverLog(const std::filesystem::path& path) {
+  receiver_log_ = std::make_unique<ReceiverLog>(path);
+}
+
 RuntimeRecorder::RuntimeRecorder(const std::filesystem::path& dataset,
                                  bool scale_align)
     : evaluator_(std::make_unique<RuntimeEvaluator>(dataset)),
@@ -66,6 +108,14 @@ void RuntimeRecorder::Start(const EurocReader& reader, int count) {
   first_ = reader.timestamps().front();
   rectification_ = reader.rectification();
   image_mode_ = reader.imageMode();
+  const auto pose = [](const Eigen::Matrix4d& t) {
+    return CameraPose{t.topLeftCorner<3, 3>(), t.topRightCorner<3, 1>()};
+  };
+  const auto& physical = *reader.physicalModel();
+  body_from_cam0_ = pose(physical.bodyFromLeft());
+  cam0_from_cam1_.reset();
+  if (!reader.monocular())
+    cam0_from_cam1_ = Compose(Inverse(*body_from_cam0_), pose(physical.bodyFromRight()));
 }
 namespace {
 std::vector<RuntimePose> DisplayTrajectory(
@@ -122,6 +172,12 @@ std::vector<RuntimeLandmark> DisplayLandmarks(
 }
 }  // namespace
 
+RuntimeBaseline CaptureRuntimeBaseline(const std::vector<StereoFrame>& frames,
+                                       const Matrix3& rectification,
+                                       const FinalMapTransform& transform) {
+  return {DisplayTrajectory(frames, rectification), transform};
+}
+
 void RuntimeRecorder::RecordFinalLoopComparison(
     FinalLoopStatus status, const std::vector<StereoFrame>& before,
     const std::vector<StereoFrame>& after) {
@@ -136,6 +192,49 @@ void RuntimeRecorder::RecordFinalLoopComparison(
                                   scale_align_));
 }
 
+void RuntimeRecorder::RecordOdometry(
+    int64_t stamp, const CameraPose& odom_from_body, int frame,
+    const std::optional<GlobalPose>& global,
+    const std::optional<CameraPose>& body_from_cam0,
+    double map_meters_per_unit) {
+  if (!online_.empty() && stamp <= online_.back().timestamp) return;
+  // RuntimePose is sensor-from-world. The first publication is immutable,
+  // including when later loop closures revise the live map.
+  online_.push_back({stamp, Inverse(odom_from_body)});
+  if (global && global->timestamp_ns == stamp) {
+    global_.push_back({stamp, Inverse(global->enu_from_body)});
+    auto rig = body_from_cam0.value_or(body_from_cam0_.value_or(CameraPose{}));
+    rig.rotation = (rig.rotation * rectification_.transpose()).eval();
+    global_cameras_.push_back(
+        {Compose(global->enu_from_body, rig), map_meters_per_unit});
+    global_track_.push_back({frame, global->enu_from_body.translation,
+                             global->coasting, global->enu_from_odom});
+  }
+}
+
+void RuntimeRecorder::RecordGnssInput(GnssEpoch epoch, const GnssSettings& settings) {
+  const auto stamp = epoch.timestamp_ns + settings.time_offset_ns;
+  if (gnss_input_ && stamp <= gnss_input_->image_timestamp_ns) return;
+  bool valid = false;
+  if (epoch.fix) {
+    const auto& lla = epoch.fix->geodetic;
+    // Show the receiver solution even if its uncertainty or innovation
+    // disqualifies it for fusion. Do not synthesize a fix from raw signals.
+    valid = epoch.fix->status >= 0 && lla.allFinite() &&
+            std::abs(lla.x()) <= 90. && std::abs(lla.y()) <= 180. &&
+            std::abs(lla.z()) <= 30000.;
+    if (valid) {
+      const bool start = !gnss_input_ || !gnss_input_->has_position ||
+          (stamp - gnss_input_->image_timestamp_ns) * 1.e-9 > settings.coast_after_s;
+      pending_gnss_ecef_.push_back({stamp, GnssEcef(lla), start});
+    }
+  }
+  const auto quality = epoch.fix && receiver_log_
+                           ? receiver_log_->At(epoch.timestamp_ns) : std::nullopt;
+  gnss_input_ = std::make_shared<const RuntimeGnssInput>(
+      RuntimeGnssInput{std::move(epoch), stamp, settings.coast_after_s, valid, quality});
+}
+
 void RuntimeRecorder::Geometry(
     RuntimeSnapshot& s, const std::vector<StereoFrame>& frames,
     const std::vector<Landmark>& points, const std::vector<int>& keyframes,
@@ -147,6 +246,37 @@ void RuntimeRecorder::Geometry(
   s.landmarks = static_cast<int>(points.size());
   s.trajectory = DisplayTrajectory(frames, rectification_);
   s.map = DisplayLandmarks(points, display, frames.back().observations);
+  if (s.global_pose && !global_.empty() && !display.empty()) {
+    // The host and point are sampled together. A new ENU correction can
+    // move the current camera without rotating an entire historical cloud
+    // about it. Re-evaluate local coordinates after every real BA update.
+    const auto camera = [&](int64_t stamp) -> const GlobalCamera* {
+      const auto i = std::lower_bound(
+          global_.begin(), global_.end(), stamp,
+          [](const RuntimePose& p, int64_t t) { return p.timestamp < t; });
+      return i != global_.end() && i->timestamp == stamp
+                 ? &global_cameras_[i - global_.begin()]
+                 : nullptr;
+    };
+    // Some landmarks predate receiver alignment or were loaded from an
+    // archive. Reference those to the first common exposure in this sample.
+    const auto first =
+        std::find_if(frames.begin(), frames.end(), [&](const auto& f) {
+          return f.status != "placeholder" && camera(f.timestamp);
+        });
+    const auto* fallback =
+        first == frames.end() ? nullptr : camera(first->timestamp);
+    for (size_t i = 0; i < display.size(); ++i) {
+      const auto& sample = display[i];
+      const auto* host = camera(sample.host_timestamp_ns);
+      const auto* anchor = host ? host : fallback;
+      if (!anchor) continue;
+      const Vector3 pc =
+          host ? sample.host_position : first->pose.Transform(sample.position);
+      const double scale = s.final ? 1. : anchor->meters_per_unit;
+      s.map[i].enu = anchor->enu_from_working.Transform(scale * pc);
+    }
+  }
   if (refresh_metrics || !last_) {
     s.metrics = evaluator_->Evaluate(s.trajectory, true, scale_align_);
     if (s.metrics.ate_valid) {
@@ -160,7 +290,24 @@ void RuntimeRecorder::Geometry(
   } else {
     s.metrics = last_->metrics;
   }
-  s.motion = SummarizeMotion(s.trajectory);
+  // Both online streams are metric, independent of the monocular visual
+  // map's Sim3 and of any terminal replacement. Preserve their own coverage.
+  const auto evaluate = [&](const auto& poses, auto& history, const auto& previous)
+      -> std::shared_ptr<const RuntimeMetrics> {
+    if (poses.empty()) return {};
+    if (!refresh_metrics && previous) return previous;
+    auto metrics = std::make_shared<RuntimeMetrics>(evaluator_->Evaluate(
+        poses, true, false, RuntimeEvaluator::Target::kBody));
+    if (metrics->ate_valid && (history.empty() || s.seconds > history.back().seconds))
+      history.push_back({s.seconds, metrics->ate_cm});
+    metrics->ate = history;
+    return metrics;
+  };
+  s.online_metrics = evaluate(online_, online_ate_history_,
+                              last_ ? last_->online_metrics : nullptr);
+  s.global_metrics = evaluate(global_, global_ate_history_,
+                              last_ ? last_->global_metrics : nullptr);
+  s.motion = SummarizeMotion(global_.empty() ? s.trajectory : global_);
   s.associations = BuildRuntimeAssociations(frames, keyframes);
   s.tracked = static_cast<int>(std::count_if(
       s.features.begin(), s.features.end(), [](const RuntimeFeature& f) {
@@ -188,6 +335,11 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(DisplayFrame packet) {
   evaluated_map_ = std::move(packet.map);
   snapshot->keyframes = static_cast<int>(packet.keyframe_count);
   snapshot->landmarks = static_cast<int>(packet.landmark_count);
+  if (packet.body_from_cam0) {
+    snapshot->body_from_cam0 = *packet.body_from_cam0;
+    snapshot->rig_calibrated = true;
+  }
+  snapshot->map_meters_per_unit = packet.map_meters_per_unit;
   return snapshot;
 }
 std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(
@@ -215,6 +367,30 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::BuildFrame(
   s->correction = diagnostics.correction;
   s->backend = diagnostics.backend;
   s->online_pose = diagnostics.online_pose;
+  if (body_from_cam0_) {
+    s->body_from_cam0 = *body_from_cam0_;
+    s->rig_calibrated = true;
+    s->cam0_from_cam1 = cam0_from_cam1_;
+  }
+  s->global_pose = diagnostics.global_pose;
+  s->gnss_input = gnss_input_;
+  if (s->global_pose) {
+    s->global_track = std::make_shared<const std::vector<RuntimeGlobalPoint>>(global_track_);
+    if (!pending_gnss_ecef_.empty()) {
+      const auto& origin = s->global_pose->origin_geodetic;
+      const auto center = GnssEcef(origin);
+      const auto rotation = GnssEnuFromEcef(origin);
+      auto track = std::make_shared<std::vector<RuntimeGnssPoint>>();
+      track->reserve((gnss_track_ ? gnss_track_->size() : 0) + pending_gnss_ecef_.size());
+      if (gnss_track_) track->assign(gnss_track_->begin(), gnss_track_->end());
+      for (const auto& fix : pending_gnss_ecef_)
+        track->push_back({fix.timestamp_ns, rotation * (fix.position - center),
+                          fix.segment_start});
+      pending_gnss_ecef_.clear();
+      gnss_track_ = std::move(track);
+    }
+    s->gnss_track = gnss_track_;
+  }
   s->pose = diagnostics.pose;
   s->tracking_state = diagnostics.tracking_state;
   s->tracking_quality = diagnostics.tracking_quality;
@@ -290,21 +466,34 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Loop(const LoopEvent& event) {
 std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Finish(
     const std::vector<StereoFrame>& frames, const std::vector<Landmark>& points,
     const std::vector<int>& keyframes,
-    const std::vector<LandmarkDisplaySample>& display) {
+    const std::vector<LandmarkDisplaySample>& display, RuntimeBaseline baseline) {
   auto s = last_ ? std::make_shared<RuntimeSnapshot>(*last_)
                  : std::make_shared<RuntimeSnapshot>();
   s->final_loop_comparison = final_loop_comparison_;
   if (s->final_loop_comparison.status == FinalLoopStatus::kPending)
     s->final_loop_comparison.status = FinalLoopStatus::kUnavailable;
   s->phase = "completed";
+  // The finished VI map is exported in metres, even for a monocular rig.
+  s->map_meters_per_unit = 1.;
   s->final = true;
   if (frames.empty()) return s;
   s->frame = frames.back().id;
   s->timestamp = frames.back().timestamp;
   s->seconds = (s->timestamp - first_) * 1e-9;
-  s->before_refinement = before_final_loop_.empty()
-                             ? s->trajectory
-                             : std::move(before_final_loop_);
+  s->final_map_transform = baseline.transform;
+  if (!baseline.trajectory.empty())
+    s->before_refinement = std::move(baseline.trajectory);
+  else if (!before_final_loop_.empty())
+    s->before_refinement = std::move(before_final_loop_);
+  else
+    s->before_refinement = s->trajectory;
+  // Same gauge and length units as FinishOwnedMap. Never estimate a second
+  // alignment from optimized poses: it would hide part of a real correction.
+  const auto map_from_gravity = Inverse(baseline.transform.gravity_from_map);
+  for (auto& before : s->before_refinement) {
+    before.pose = Compose(before.pose, map_from_gravity);
+    before.pose.translation *= baseline.transform.scale;
+  }
   FrameDiagnostics final_diagnostics;
   final_diagnostics.accepted = frames.back().observations;
   s->features = history_.Update(frames.back(), final_diagnostics);

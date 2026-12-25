@@ -165,7 +165,7 @@ std::vector<int> MatchOrb(const cv::Mat& first, const cv::Mat& second) {
 std::optional<CrossKeyframeGeometry> TriangulateCrossKeyframe(
     const StereoFactorFactory& factory, const CameraPose& host,
     const CameraPose& current, cv::Point2f host_pixel,
-    cv::Point2f current_pixel) {
+    cv::Point2f current_pixel, double meters_per_unit) {
   if (!factory.geometry() || !factory.noise()) return {};
   const auto& rig = factory.geometry()->workingModel()->rig();
   const Vector3 center0 = host.Center(), center1 = current.Center();
@@ -184,8 +184,8 @@ std::optional<CrossKeyframeGeometry> TriangulateCrossKeyframe(
   const double b_baseline = world1.dot(baseline);
   const double a_range = (a_baseline - dot * b_baseline) / determinant;
   const double b_range = (dot * a_baseline - b_baseline) / determinant;
-  if (!(a_range >= kMinRange && a_range <= kMaxRange && b_range >= kMinRange &&
-        b_range <= kMaxRange))
+  if (!(a_range * meters_per_unit >= kMinRange && a_range * meters_per_unit <= kMaxRange &&
+        b_range * meters_per_unit >= kMinRange && b_range * meters_per_unit <= kMaxRange))
     return {};
   const Vector3 world =
       .5 * (center0 + a_range * world0 + center1 + b_range * world1);

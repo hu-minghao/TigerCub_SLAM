@@ -1,4 +1,6 @@
 #include "tiger_vslam/exposure_temporal_flow.h"
+#include "tiger_vslam/euroc.h"
+#include "tiger_vslam/feature_parallel.h"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +31,7 @@ std::vector<cv::Mat> BuildPyramid(const cv::Mat& image) {
   return pyramid;
 }
 
-TemporalFlowResult Flow(const std::vector<cv::Mat>& previous,
+TemporalFlowResult FlowRange(const std::vector<cv::Mat>& previous,
                         const std::vector<cv::Mat>& current,
                         const cv::Size& image_size,
                         const std::vector<cv::Point2f>& before,
@@ -63,6 +65,34 @@ TemporalFlowResult Flow(const std::vector<cv::Mat>& previous,
   }
   return result;
 }
+// Split point-wise LK only. The choice between raw and gain-corrected
+// images must still use the consensus over the entire set of tracks.
+TemporalFlowResult Flow(const std::vector<cv::Mat>& previous,
+                        const std::vector<cv::Mat>& current,
+                        const cv::Size& image_size,
+                        const std::vector<cv::Point2f>& before,
+                        bool strict_reverse, double max_round_trip_pixels,
+                        const std::vector<cv::Point2f>& predictions = {},
+                        FeatureParallelExecutor* parallel = nullptr) {
+  if (!parallel || parallel->threads() <= 1 || before.size() < 80)
+    return FlowRange(previous, current, image_size, before, strict_reverse,
+                     max_round_trip_pixels, predictions);
+  TemporalFlowResult result;
+  result.valid.resize(before.size());
+  result.forward.resize(before.size());
+  parallel->Run(before.size(), [&](size_t begin, size_t end) {
+    std::vector<cv::Point2f> source(before.begin() + begin, before.begin() + end);
+    std::vector<cv::Point2f> initial;
+    if (!predictions.empty())
+      initial.assign(predictions.begin() + begin, predictions.begin() + end);
+    const auto flow = FlowRange(previous, current, image_size, source,
+                                strict_reverse, max_round_trip_pixels, initial);
+    std::copy(flow.forward.begin(), flow.forward.end(), result.forward.begin() + begin);
+    std::copy(flow.valid.begin(), flow.valid.end(), result.valid.begin() + begin);
+  });
+  return result;
+}
+
 std::array<int, 4> BrightnessQuantiles(const cv::Mat& image) {
   std::array<int, 256> histogram{};
   int count = 0;
@@ -105,21 +135,48 @@ TemporalFlowResult CompareBrightness(
     const std::vector<cv::Mat>& current_pyramid,
     std::vector<cv::Mat>& adjusted_pyramid,
     const std::vector<cv::Point2f>& before, bool strict_reverse,
-    double gain, double round_trip) {
+    double gain, double round_trip, FeatureParallelExecutor* parallel = nullptr) {
   auto raw = Flow(previous_pyramid, current_pyramid, current.size(), before,
-                  strict_reverse, round_trip);
+                  strict_reverse, round_trip, {}, parallel);
   if (gain == 1.) return raw;
   cv::Mat adjusted;
   current.convertTo(adjusted, CV_8U, gain);
   adjusted_pyramid = BuildPyramid(adjusted);
   auto retry = Flow(previous_pyramid, adjusted_pyramid, current.size(), before,
-                    strict_reverse, round_trip);
+                    strict_reverse, round_trip, {}, parallel);
   const auto count = [](const TemporalFlowResult& flow) {
     return std::count(flow.valid.begin(), flow.valid.end(), 1);
   };
   return count(retry) > count(raw) ? std::move(retry) : std::move(raw);
 }
 }  // namespace
+void TemporalPyramids::Prepare(const cv::Mat& from, const cv::Mat& to) {
+  ValidateImages(from, to);
+  if (Matches(to) && source_.data == from.data && source_.size() == from.size() &&
+      source_.step == from.step && !previous.empty())
+    return;
+  if (Matches(from)) {
+    previous = std::move(current);
+  } else {
+    previous.clear();
+    cv::buildOpticalFlowPyramid(from, previous, kWindow, kLevels);
+  }
+  // Never reuse writable backing storage handed to a stereo matcher.
+  current.clear();
+  cv::buildOpticalFlowPyramid(to, current, StereoLkPyramids::kWindow,
+                              StereoLkPyramids::kMaxLevel);
+  source_ = from;
+  retained_ = to;
+}
+
+TemporalFlowResult CandidateFlow(const std::vector<cv::Mat>& previous,
+                                 const std::vector<cv::Mat>& current,
+                                 const std::vector<cv::Point2f>& before) {
+  ValidateImages(previous.at(0), current.at(0));
+  ValidatePoints(before);
+  if (before.empty()) return {};
+  return Flow(previous, current, current.front().size(), before, false, .7);
+}
 TemporalFlowResult ExposureTemporalFlow(const cv::Mat& previous,
                                         const cv::Mat& current,
                                         const std::vector<cv::Point2f>& before,
@@ -141,19 +198,23 @@ TemporalFlowResult ExposureTemporalFlow(const cv::Mat& previous,
 TemporalFlowResult ImageTemporalFlow(
     const cv::Mat& previous, const cv::Mat& current,
     const std::vector<cv::Point2f>& before, bool strict_reverse,
-    const std::vector<cv::Point2f>& predictions, double round_trip) {
+    const std::vector<cv::Point2f>& predictions, double round_trip,
+    TemporalPyramids* pyramids, FeatureParallelExecutor* parallel) {
   ValidateImages(previous, current);
   ValidatePoints(before);
   if (!predictions.empty() && predictions.size() != before.size())
     throw std::invalid_argument("Optical flow predictions must match source points");
   if (before.empty()) return {};
   const double gain = EstimateBrightnessGain(previous, current);
-  const auto previous_pyramid = BuildPyramid(previous);
-  const auto current_pyramid = BuildPyramid(current);
+  TemporalPyramids local;
+  auto& pair = pyramids ? *pyramids : local;
+  pair.Prepare(previous, current);
+  const auto& previous_pyramid = pair.previous;
+  const auto& current_pyramid = pair.current;
   std::vector<cv::Mat> adjusted_pyramid;
   auto tracked = CompareBrightness(current, previous_pyramid, current_pyramid,
                                   adjusted_pyramid, before, strict_reverse,
-                                  gain, round_trip);
+                                  gain, round_trip, parallel);
   if (predictions.empty()) return tracked;
   std::vector<cv::Point2f> missing, initial;
   std::vector<size_t> indices;

@@ -61,6 +61,13 @@ void Geometry(bool raw) {
   Check(candidate && (candidate->world - world).norm() < .001 &&
             candidate->relative_sigma > 0,
         "two-view geometry failed");
+  CameraPose scaled = second;
+  scaled.translation *= 40.;
+  const auto far = TriangulateCrossKeyframe(factory, first, scaled, a, b, .025);
+  Check(!TriangulateCrossKeyframe(factory, first, scaled, a, b) &&
+            far && (.025 * far->world - world).norm() < .001 &&
+            std::abs(far->relative_sigma - candidate->relative_sigma) < 1.e-6,
+        "Metric limits were applied in unscaled map units");
   Check(!TriangulateCrossKeyframe(factory, first, first, a, a),
         "zero baseline accepted");
   CameraPose short_baseline;

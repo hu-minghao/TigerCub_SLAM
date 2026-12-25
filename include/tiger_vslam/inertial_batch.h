@@ -61,6 +61,7 @@ inertial::Solution SolveInertialBatch(
     const inertial::Calibration* calibrated = nullptr);
 void WriteInertialSolution(const std::filesystem::path& path,
                            const std::vector<StereoFrame>& frames,
-                           const inertial::Solution& solution);
+                           const inertial::Solution& solution,
+                           size_t first = 0);
 }  // namespace keyframe
 #endif

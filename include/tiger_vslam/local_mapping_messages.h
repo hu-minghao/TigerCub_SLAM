@@ -103,6 +103,7 @@ struct ReadMapMessage {
   bool previous_keyframe = false;
   bool landmark_display = false;
   uint64_t request_id = 0;
+  bool poses = false;
 };
 struct BoundaryMessage {
   int frame = -1;
@@ -165,6 +166,7 @@ struct MapReadResult {
   std::optional<StereoFrame> last_frame;
   std::optional<StereoFrame> previous_keyframe;
   uint64_t request_id = 0;
+  std::vector<TrajectoryPoseRow> poses;
 };
 struct RunResult {};
 struct DrainedResult {};

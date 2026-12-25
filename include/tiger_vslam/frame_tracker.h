@@ -10,6 +10,7 @@
 #include "tiger_vslam/stereo_anchor.h"
 #include "tiger_vslam/stereo_local_map.h"
 #include "tiger_vslam/stereo_temporal_cycle.h"
+#include "tiger_vslam/exposure_temporal_flow.h"
 #include "tiger_vslam/tracking_result.h"
 
 namespace keyframe {
@@ -29,6 +30,9 @@ struct FrameTrackingCallbacks {
   std::optional<std::chrono::steady_clock::time_point> deadline;
   OnlineVislam* vislam = nullptr;
   ViFlow* flow = nullptr;
+  // Optional for a compact snapshot. Only keyframe projection needs the
+  // historical pixels, and the returned map must have the same version.
+  std::function<std::shared_ptr<const LocalMapSnapshot>()> projection_snapshot;
 };
 enum class FrameTrackingFailure {
   kNone,
@@ -60,9 +64,9 @@ class FrameTracker {
   void RememberRelocalizer(const StereoImages& images, const StereoFrame& frame,
                            FrontendTelemetry& telemetry);
   void RememberMapPatches(const cv::Mat& image, const StereoFrame& frame);
-  void RecoverMapObservations(StereoFrame& frame,
-                          const LocalMapSnapshot& snapshot,
-                          const cv::Mat& image) const;
+  void RecoverMapObservations(StereoFrame& frame, const LocalMapSnapshot& snapshot,
+                              const cv::Mat& image, int history_added = 0,
+                              double meters_per_unit = 1.) const;
   int RefineReplayMap(const StereoImages& images, StereoFrame& frame,
                       const std::vector<StereoFrame>& history,
                       const std::vector<Landmark>& points);
@@ -75,11 +79,18 @@ class FrameTracker {
   std::shared_ptr<const StereoFactorFactory> factory_;
   FeatureParallelExecutor* parallel_;
   StereoFrontend frontend_;
+  TemporalPyramids left_pyramids_, right_pyramids_;
   StereoOptimizer optimizer_;
   AnchorPatchTracker anchors_;
   RecentMapTracker local_map_;
   Relocalizer relocalizer_;
   TemporalOrbAppearance temporal_appearance_;
+  // An unobserved frame is never a new optical-flow source.
+  struct VisualReference {
+    StereoImages images;
+    std::vector<Observation> observations;
+  };
+  std::optional<VisualReference> bridge_reference_;
   struct MapPatch {
     cv::Point2f pixel;
     cv::Mat patch;

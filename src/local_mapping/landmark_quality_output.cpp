@@ -153,11 +153,12 @@ void WriteLandmarkQualityReport(const std::filesystem::path& output,
     json << std::quoted(factory.noise()->version());
   else
     json << "null";
+  const bool mono = geometry && geometry->workingModel()->monocular();
+  const bool raw = factory.kind() == StereoFactorKind::kModelPixel;
   json << ",\"factor_kind\":\""
-       << (factory.kind() == StereoFactorKind::kModelPixel ? "model_pixel"
-                                                           : "rectified_stereo")
+       << (mono ? "monocular_left" : raw ? "model_pixel" : "rectified_stereo")
        << "\",\"distance_metric\":\""
-       << (factory.kind() == StereoFactorKind::kModelPixel ? "range" : "z")
+       << (raw ? "range" : "z")
        << "\",\"alias_history\":\"current_session_only\",\"archive_birth_"
           "history_available\":false"
        << ",\"raw_points\":" << points.size()

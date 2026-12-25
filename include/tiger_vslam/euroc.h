@@ -80,6 +80,17 @@ struct StereoSeed {
 };
 enum class StereoImageMode { kRectified, kRawModel };
 enum class PreintegrationMethod { kTangent, kMidpoint };
+// Multipliers of the calibrated densities, applied before propagating the
+// complete joint covariance. In particular a bias walk is not white noise.
+struct ImuNoiseScale {
+  double gyro = 1., accel = 1., gyro_walk = 1., accel_walk = 1.;
+  bool IsIdentity() const {
+    return gyro == 1. && accel == 1. && gyro_walk == 1. && accel_walk == 1.;
+  }
+};
+enum class LoopModel { kAuto, kOff, kSim3, kSE3, kGravity4DoF };
+enum class GnssMode { kOff, kFix, kRaw };
+
 struct StereoConfig {
   TrackingBudget tracking_budget;
   LocalBaBudget local_ba_budget;
@@ -101,6 +112,8 @@ struct StereoConfig {
   bool multiview_triangulation = false;
   bool photometric_stereo = false;
   bool photometric_bundle = false;
+  std::optional<LoopModel> loop_model;
+  bool compare_loop_models = false;
   std::optional<int> async_loop_keyframe_stride;
   std::optional<double> async_loop_max_queue_wait_ms;
   double async_pgo_time_ms = 0;
@@ -112,11 +125,24 @@ struct StereoConfig {
   int loop_features = 2000;
   std::string map_vocabulary;
   bool profile_frontend = false;
+  bool vi_relative_covariance = false;
   bool record_online_odometry = false;
   bool record_optimization_stages = false;
   bool local_map_tracking = false;
   bool inertial_adjustment = false;
   std::optional<PreintegrationMethod> online_vislam;
+  GnssMode gnss_mode = GnssMode::kOff;
+  std::filesystem::path gnss_dir;  // Default dataset/gnss0 when enabled.
+  std::optional<bool> estimate_gnss_extrinsic;  // Override gnss0/sensor.yaml.
+  bool gnss_joint_viba = false;
+  bool gravity_aligned_odometry = false;  // Opt in for legacy stereo VI.
+  // Use exposure boundaries for stereo creation and VI scheduling even if
+  // wall-clock playback falls behind. Disabled on latency-first profiles.
+  bool deterministic_vi_replay = false;
+  bool UsesGravityOdometry() const {
+    return monocular || (online_vislam && (multiview_odometry ||
+                            gravity_aligned_odometry || gnss_mode != GnssMode::kOff));
+  }
   double vislam_solve_budget_ms = 0;
   int vislam_window_hz = 0;  // Full joint updates per sensor second, 0 = every frame.
   bool historical_ba = false;
@@ -163,12 +189,26 @@ struct StereoConfig {
   std::filesystem::path loop_vocabulary;
   StereoImageMode image_mode = StereoImageMode::kRectified;
   bool monocular = false;
+  bool mono_fast_init = false;
+  // Nonzero requests a longer interval of inertial excitation for moving
+  // monocular starts. Zero retains the standard bootstrap and feedback.
+  double mono_scale_window_s = 0.;
   // Unset enables creation in live mapping when keyframe images are retained.
   std::optional<bool> cross_keyframe_landmarks;
   std::optional<bool> stereo_depth_filter;
   std::optional<bool> weak_depth_rescue;
   bool cross_keyframe_association = false;
   bool model_multiview = false;
+  bool stereo_pitch_calibration = false;
+  bool multiview_odometry = false;  // Causal history of metric image/IMU factors.
+  bool async_history = false;
+  ImuNoiseScale multiview_history_noise, multiview_refinement_noise;
+  // Optional sparse-history model after rejecting a monocular accel seed.
+  std::optional<ImuNoiseScale> multiview_weak_history_noise;
+  // Residual gyroscope-to-IMU rotation in the causal metric history.
+  double multiview_gyro_rotation_sigma_rad = 0.;
+  double multiview_gyro_response_sigma = 0.;  // Zero disables batch calibration.
+  double multiview_right_yaw_sigma_rad = 0.;  // Rectified right camera only.
 };
 struct BundleTiming {
   double build_ms = 0;
@@ -191,6 +231,8 @@ class StereoLkPyramids {
   friend class RawStereoFrontend;
   friend class StereoFrontend;
   friend class RecentMapTracker;
+  friend class FrameTracker;
+  friend struct TemporalPyramids;
 
   void BuildLeftIfNeeded();
   void BuildIfNeeded();
@@ -234,6 +276,9 @@ class StereoSequence {
   const ImageGeometry& leftGeometry() const;
   const ImageGeometry& rightGeometry() const;
   const Eigen::Matrix4d& body_from_camera() const { return body_from_camera_; }
+  // Correct the right camera about the rectified baseline and regenerate
+  // both image geometries before any observation is published.
+  StereoSequence WithRightPitch(double radians) const;
 
  private:
   void Configure(const StereoRigCalibration& calibration);
@@ -250,6 +295,9 @@ class StereoSequence {
 };
 using EurocReader = StereoSequence;
 
+struct TemporalFlowResult;
+class TemporalCorners;
+struct TemporalPyramids;
 class StereoFrontend {
  public:
   explicit StereoFrontend(
@@ -264,13 +312,18 @@ class StereoFrontend {
                                  const cv::Mat& current,
                                  const std::vector<Observation>& features,
                                  double exposure_gain = 1,
-                                 const std::vector<cv::Point2f>& predictions = {}) const;
+                                 const std::vector<cv::Point2f>& predictions = {},
+                                 TemporalFlowResult* candidate_flow = nullptr,
+                                 TemporalPyramids* pyramids = nullptr) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;
+  // verified is the same exposure's stereo result before left anchor
+  // alignment. Never pass a previous frame or a projected disparity.
   void MatchStereo(StereoLkPyramids& stereo_flow,
                    std::vector<Observation>& features,
-                   bool refine = true) const;
+                   bool refine = true,
+                   const std::vector<Observation>* verified = nullptr) const;
   std::vector<StereoSeed> PrepareSeeds(const StereoImages& images,
                                        const StereoFrame& frame,
                                        int target) const;
@@ -285,7 +338,8 @@ class StereoFrontend {
                            const std::vector<Observation>& mapped,
                            OrbAppearanceChecks* appearance = nullptr,
                            std::vector<cv::Point2f>* drifted = nullptr,
-                           int max_hamming = kDefaultTemporalOrbHamming);
+                           int max_hamming = kDefaultTemporalOrbHamming,
+                           const TemporalFlowResult* candidate_flow = nullptr);
   size_t RedetectDriftedCorners(const cv::Mat& image,
                                const std::vector<Observation>& mapped,
                                const std::vector<cv::Point2f>& drifted,
@@ -294,8 +348,9 @@ class StereoFrontend {
                             const std::vector<Observation>& mapped,
                             int target);
   void RefillTemporalCandidates(const cv::Mat& image,
-                            const std::vector<Observation>& mapped,
-                            int capacity);
+                                const std::vector<Observation>& mapped,
+                                int capacity,
+                                const TemporalCorners* prepared = nullptr);
   const std::vector<MonoCandidate>& monoCandidates() const {
     return mono_candidates_;
   }
@@ -394,7 +449,8 @@ class Relocalizer {
                const LocalMapSnapshot& snapshot,
                const StereoOptimizer& optimizer,
                const std::function<void(StereoFrame&)>& prepare,
-               size_t max_entries) const;
+               size_t max_entries,
+               FeatureParallelExecutor* parallel = nullptr) const;
   void ImportEntry(int frame_id, const CameraPose& pose,
                    const cv::Mat& descriptors,
                    const std::vector<int>& point_ids);

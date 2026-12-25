@@ -1,0 +1,26 @@
+# Native KB4 stereo + imu0. Keep both pixel coordinates on each camera
+# and use the calibrated inter-camera transform, without rectification.
+use_imu: true
+cross_keyframe_landmarks: true
+stereo_depth_filter: true
+preintegration: tangent
+vislam_window_hz: 10
+recent_full_states: 6
+historical_ba: false
+multiview_odometry: true
+# Only the residual gyro rotation is probed. Camera and accel axes stay fixed.
+multiview_gyro_rotation_sigma_rad: 0.002
+multiview_history_noise: {accel: 3.0}
+multiview_refinement_noise: {gyro: 1.0, accel: 1.5, gyro_walk: 0.75, accel_walk: 0.5}
+multiview_gyro_response_sigma: 0.0
+
+gyro_noise_scale: 1.0
+accel_noise_scale: 1.0
+gyro_walk_scale: 1.0
+accel_walk_scale: 1.0
+
+online_calibration: false
+estimate_time_offset: false
+estimate_extrinsic_rotation: false
+estimate_extrinsic_translation: false
+time_offset: 0.0

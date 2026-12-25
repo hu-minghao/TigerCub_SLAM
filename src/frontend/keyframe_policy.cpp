@@ -36,10 +36,10 @@ double MedianDisplacement(const StereoFrame& frame, const StereoFrame& last,
 }  // namespace
 KeyframePolicy::KeyframePolicy(
     Camera camera, std::shared_ptr<const StereoModelContext> context,
-    int feature_target, bool monocular, bool realtime_fisheye_vi)
+    int feature_target, bool monocular, bool realtime_stereo_vi)
     : raw_(static_cast<bool>(context)),
       monocular_(monocular),
-      realtime_fisheye_vi_(raw_ && !monocular && realtime_fisheye_vi),
+      realtime_stereo_vi_(!monocular && realtime_stereo_vi),
       near_depth_(35 * (context ? context->rig().baseline() : camera.baseline)),
       minimum_tracked_(monocular
                            ? 40
@@ -70,7 +70,7 @@ bool KeyframePolicy::NeedsNearProbe(const TrackingResult& result,
       0, feature_target - static_cast<int>(result.frame.observations.size()));
   return result.state != TrackingState::kLost && result.pose_valid && last &&
          !demand.requested &&
-         !(realtime_fisheye_vi_ && result.frame.id == last->id + 1 &&
+         !(realtime_stereo_vi_ && result.frame.id == last->id + 1 &&
            demand.elapsed_seconds < .08) &&
          StereoKeyframeInserter::ShouldInsert(demand.tracked_near, maximum_new);
 }
@@ -188,11 +188,11 @@ KeyframeDemand KeyframePolicy::Evaluate(
   // A bounded map snapshot can mark tracking degraded even when the
   // retained cohort and spatial distribution still support the pose.
   const auto& q = result.quality;
-  const bool budget_only = realtime_fisheye_vi_ && result.pose_valid &&
+  const bool budget_only = realtime_stereo_vi_ && result.pose_valid &&
       (result.work.truncated || result.work.soft_time_exceeded) &&
       q.inlier_ratio && *q.inlier_ratio >= .5 && q.occupied_cells >= 4 &&
       q.normalized_rmse && q.mahalanobis_p95;
-  const bool adjacent = realtime_fisheye_vi_ && last && gap > 1 &&
+  const bool adjacent = realtime_stereo_vi_ && last && gap > 1 &&
       result.frame.id == last->id + 1 &&
       result.frame.timestamp - last->timestamp < 80000000;
   // At 20 Hz let moderate support loss persist for one ordinary frame.

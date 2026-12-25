@@ -232,6 +232,7 @@ class LocalMappingBackend {
   bool uses_raw_images_;
   bool select_stereo_quality_;
   bool weak_depth_rescue_;
+  bool sparse_vi_stereo_;
   bool cross_keyframe_landmarks_;
   std::vector<cv::Point2f> deferred_stereo_pixels_;
   int last_cross_birth_frame_ = -1;

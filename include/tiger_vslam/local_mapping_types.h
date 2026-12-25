@@ -65,6 +65,8 @@ struct KeyframeProposal {
   std::array<double, 2> exposure_seconds{0, 0};
   // Unmapped left-image tracks with measurements in this keyframe.
   std::vector<MonoCandidate> candidates;
+  // Frozen at proposal time. Geometry stays in the local map gauge.
+  double meters_per_unit = 1.;
 };
 }  // namespace keyframe
 #endif

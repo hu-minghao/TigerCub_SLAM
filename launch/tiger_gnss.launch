@@ -1,0 +1,22 @@
+<launch>
+  <!-- A metric, gravity-aligned IMU odometer and a WGS84 antenna fix. -->
+  <arg name="odometry" default="/vio/odometry"/>
+  <arg name="fix" default="/fix"/>
+  <arg name="body_to_antenna_m" doc="Required IMU-to-antenna vector [x,y,z] in body axes, metres"/>
+  <arg name="estimate_lever_arm" default="false"/>
+  <arg name="lever_arm_prior_sigma_m" default="0.25"/>
+  <arg name="time_offset_s" default="0.0" doc="Odometry timestamp minus receiver timestamp"/>
+  <arg name="gravity_down" default="true" doc="True if gravity is +Z in the odometry frame"/>
+  <arg name="unknown_horizontal_sigma_m" default="0.0" doc="Zero rejects missing receiver covariance"/>
+
+  <node pkg="tiger_vslam" type="tiger_gnss_ros" name="tiger_gnss" output="screen">
+    <remap from="~odometry" to="$(arg odometry)"/>
+    <remap from="~fix" to="$(arg fix)"/>
+    <rosparam param="body_to_antenna_m" subst_value="true">$(arg body_to_antenna_m)</rosparam>
+    <param name="estimate_lever_arm" type="bool" value="$(arg estimate_lever_arm)"/>
+    <param name="lever_arm_prior_sigma_m" type="double" value="$(arg lever_arm_prior_sigma_m)"/>
+    <param name="time_offset_s" type="double" value="$(arg time_offset_s)"/>
+    <param name="gravity_down" type="bool" value="$(arg gravity_down)"/>
+    <param name="unknown_horizontal_sigma_m" type="double" value="$(arg unknown_horizontal_sigma_m)"/>
+  </node>
+</launch>

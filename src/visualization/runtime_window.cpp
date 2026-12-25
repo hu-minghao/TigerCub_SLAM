@@ -62,7 +62,7 @@ void AddControlDivider(QHBoxLayout* controls) {
   controls->addWidget(divider);
 }
 }  // namespace
-RuntimeWindow::RuntimeWindow(RuntimeController& controller)
+RuntimeWindow::RuntimeWindow(RuntimeController& controller, const std::string& gnss_map)
     : controller_(controller) {
   setWindowTitle("TigerCub SLAM");
   setWindowIcon(QIcon(":/tiger_vslam/logo.png"));
@@ -122,8 +122,11 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   brand->setObjectName("brandTitle");
   brand_row->addWidget(brand);
   auto* brand_subtitle = new QLabel(
-      controller_.vislam() ? "双目视觉惯性 SLAM" :
-      controller_.monocular() ? "单目视觉 SLAM 调试台" : "双目视觉 SLAM 调试台");
+      controller_.monocular()
+          ? (controller_.vislam() ? "单目视觉惯性里程计" : "单目视觉 SLAM 调试台")
+          : (controller_.vislam() ? "双目视觉惯性 SLAM" : "双目视觉 SLAM 调试台"));
+  if (controller_.gnss())
+    brand_subtitle->setText(controller_.monocular() ? "单目 GVINS" : "双目 GVINS");
   brand_subtitle->setObjectName("brandSubtitle");
   brand_row->addWidget(brand_subtitle);
   status_ = Label("statusLabel");
@@ -153,7 +156,18 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   else
     images->addWidget(stereo_);
   images->setSizes({430, 330});
-  trajectory_ = new TrajectoryView(nullptr, controller_.vislam());
+  std::optional<GroundMapOptions> ground;
+  if (controller_.gnss()) {
+    ground.emplace();
+    ground->online = gnss_map == "auto" || gnss_map == "osm";
+    if (gnss_map == "auto" || gnss_map == "offline")
+      ground->local_file = controller_.GnssDirectory() / "map.geojson";
+    else if (gnss_map != "osm")
+      ground->local_file = gnss_map;
+  }
+  trajectory_ = new TrajectoryView(nullptr, controller_.vislam(), ground);
+  if (controller_.gnss() && !controller_.loopsEnabled())
+    trajectory_->findChild<QCheckBox*>("loopEdgesControl")->hide();
   auto* center = new QSplitter(Qt::Vertical);
   center->setChildrenCollapsible(false);
   center->setHandleWidth(4);
@@ -169,6 +183,7 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   loop_layout->addWidget(loop_match_view_, 1);
   loop_layout->addWidget(loop_view_, 1);
   center->addWidget(loop_panel);
+  if (!controller_.loopsEnabled()) loop_panel->hide();
   center->setSizes({720, 280});
   split->addWidget(images);
   split->addWidget(center);
@@ -200,7 +215,9 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
       "按图像时间戳计算最近2秒。位移为首尾距离，速度为窗口内路程 / 2，"
       "转角为首尾相对旋转主角度。单目位移和速度使用地图相对单位。");
   motion_layout->addWidget(motion_);
-  const QString distance_unit = controller_.monocular() ? "地图单位" : "m";
+  const QString distance_unit = controller_.monocular() && !controller_.gnss() ? "地图单位" : "m";
+  if (controller_.gnss())
+    motion_->setToolTip("最近两秒已发布的 GVINS 机体位姿，距离以米为单位。");
   displacement_bar_ = new MetricBar("位移", distance_unit, QColor("#4da3ff"));
   speed_bar_ = new MetricBar("速度", distance_unit + "/s", QColor("#2ee6df"));
   rotation_bar_ = new MetricBar("转角", "°", QColor("#ff9f43"));
@@ -211,15 +228,24 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
 
   auto* telemetry = new QHBoxLayout;
   telemetry->setSpacing(5);
-  auto* localization = TelemetryCard(telemetry, "位姿与漂移");
-  pose_ = TelemetryValue(localization, 1, "XYZ", "poseLabel");
+  auto* localization = TelemetryCard(telemetry, controller_.gnss() ? "GVINS 机体位姿" : "位姿与漂移");
+  pose_ = TelemetryValue(localization, 1, controller_.gnss() ? "ENU" : "XYZ", "poseLabel");
   orientation_ = TelemetryValue(localization, 2, "RPY", "orientationLabel");
   const QString pose_help =
       "物理左相机 cam0 在 SLAM 地图中的位姿。XYZ 单位 m，RPY 单位度。"
       "RPY 采用 Rz(Yaw) Ry(Pitch) Rx(Roll)。";
   pose_->setToolTip(pose_help);
   orientation_->setToolTip(pose_help);
-  localization_ = TelemetryValue(localization, 3, "漂移", "localizationLabel");
+  localization_ = TelemetryValue(localization, 3, controller_.gnss() ? "椭球高" : "漂移",
+                                 "localizationLabel");
+  if (controller_.gnss()) {
+    gnss_ = TelemetryValue(localization, 4, "更新", "gnssStatusLabel");
+    gnss_->setToolTip("距上一次有效 GNSS 融合的时长。信号中断期间由 VIO 推算。");
+    localization_->setToolTip("GVINS 机体在 WGS84 椭球面上的高度，单位 m。");
+    enu_ = TelemetryValue(localization, 5, "纬经", "gnssGeodeticLabel");
+    pose_->setToolTip("IMU 原点相对 GNSS 原点的东、北、天位置，单位 m。");
+    orientation_->setToolTip("IMU 机体坐标系在 ENU 下的滚转、俯仰、偏航角，单位度。");
+  }
   auto* mapping = TelemetryCard(telemetry, "建图与性能");
   frame_ = TelemetryValue(mapping, 1, "帧", "frameLabel");
   statistics_ = TelemetryValue(mapping, 2, "追踪", "statisticsLabel");
@@ -232,7 +258,8 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   auto* comparison_layout = new QVBoxLayout(comparison_panel);
   comparison_layout->setContentsMargins(6, 4, 6, 4);
   comparison_layout->setSpacing(1);
-  auto* comparison_title = new QLabel("收尾回环精度");
+  auto* comparison_title = new QLabel(controller_.gnss() ? "GVINS 定位精度" :
+                                      controller_.vislam() ? "视觉惯性精度" : "收尾回环精度");
   comparison_title->setProperty("sectionTitle", true);
   comparison_layout->addWidget(comparison_title);
   final_loop_comparison_ = Label("finalLoopComparison");
@@ -242,14 +269,30 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
       "同一套真值和时间戳，比较收尾位姿与地图点联合优化提交前后。"
       "ATE 采用 SE3 对齐，RPE 使用 2 秒帧对，差值为优化后减优化前。"
       "有真值分段文件时，只使用覆盖区间内的轨迹，RPE 在各段内配对。");
+  if (controller_.vislam())
+    final_loop_comparison_->setToolTip(
+        "在线值取每帧首次发布的 IMU 机体位姿，固定尺度 SE3 对齐。"
+        "地图值使用相机轨迹，单目按视觉地图尺度对齐。二者分别评估。");
+  if (controller_.gnss())
+    final_loop_comparison_->setToolTip(
+        "GVINS 为融合结果。本地 VIO 仅供对照。两者分别对首次发布的机体位姿做固定尺度 SE3 对齐。\n"
+        "初始化时间可能不同。KITTI OXTS 定位和参考同源，仅供一致性检查。");
   comparison_layout->addWidget(final_loop_comparison_);
+  if (controller_.gnss()) {
+    gnss_input_ = Label("gnssInputLabel");
+    gnss_input_->setTextFormat(Qt::PlainText);
+    gnss_input_->setStyleSheet("font-size:11px;color:#79c9ff;");
+    comparison_layout->addWidget(gnss_input_);
+  }
   metrics->addWidget(comparison_panel);
 
-  translation_ = new MetricPlot("2 s RPE", "cm");
+  translation_ = new MetricPlot(controller_.gnss() ? "GVINS 2 s RPE" :
+                                controller_.vislam() ? "在线 2 s RPE" : "2 s RPE", "cm");
   translation_->setObjectName("translationRpePlot");
   times_ = new MetricPlot("单帧耗时", "ms");
   times_->setObjectName("frameTimePlot");
-  ate_ = new MetricPlot("ATE", "cm");
+  ate_ = new MetricPlot(controller_.gnss() ? "GVINS ATE" :
+                         controller_.vislam() ? "在线 ATE" : "ATE", "cm");
   ate_->setObjectName("atePlot");
   translation_rmse_ = Label("translationRmseLabel");
   translation_rmse_->setStyleSheet("color:#8fa6c0;font-size:10px;");
@@ -284,7 +327,9 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   translation_->setToolTip(
       "蓝色为平移（左轴 cm），橙色为旋转（右轴 °）。淡线为帧对误差，"
       "实线为累计 RMSE。虚线参考超出纵轴时，图底部标注参考阈值。");
-  ate_->setToolTip("ATE 随图像时间的累计曲线，采用 SE3 对齐，单位 cm。");
+  ate_->setToolTip(controller_.vislam()
+      ? "首次发布的 IMU 机体位姿累计 ATE，固定尺度 SE3 对齐。终局优化保留在线曲线。"
+      : "ATE 随图像时间的累计曲线，单位 cm。");
   times_->setToolTip("逐帧计算耗时，单位 ms。");
   split->addWidget(metric_widget);
   split->setSizes({300, 450, 250});
@@ -319,12 +364,14 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller)
   tails->setToolTip("最多80条短尾迹，关闭后仅显示特征点。");
   controls->addWidget(tails);
   AddControlDivider(controls);
-  save_poses_ = new QPushButton("保存位姿");
+  save_poses_ = new QPushButton(controller_.gnss() ? "保存局部位姿" : "保存位姿");
   save_poses_->setObjectName("savePosesButton");
   save_map_ = new QPushButton("保存地图");
   save_map_->setObjectName("saveMapButton");
   save_poses_->setToolTip(
       "暂停在帧边界或完整结束后可用；保存当前地图的 poses.tum 和 points.pcd。");
+  if (controller_.gnss())
+    save_poses_->setToolTip("保存局部相机位姿与点云。GVINS 机体轨迹自动写入输出目录的 global_poses.csv。");
   save_map_->setToolTip(
       "暂停在帧边界或完整结束后可用；保存当前地图的 poses.tum、points.pcd、"
       "keyframes.bin、bow.bin、meta.json。");
@@ -383,17 +430,26 @@ int RunStereoWindow(int argc, char** argv, const std::filesystem::path& dataset,
                     const std::filesystem::path& output,
                     const StereoConfig& config,
                     std::shared_ptr<const StereoSequence> sequence,
-                    LogLevel log_level, int pose_every, bool autoplay) {
+                    LogLevel log_level, int pose_every, bool autoplay, bool exit_on_finish,
+                    const std::string& gnss_map) {
   QApplication app(argc, argv);
   app.setApplicationName("TigerCub SLAM");
   app.setFont(QFont("Noto Sans CJK SC", 10));
   RuntimeController controller(dataset, output, config, std::move(sequence),
                                log_level, pose_every);
-  RuntimeWindow window(controller);
+  RuntimeWindow window(controller, gnss_map);
   const auto available = QApplication::primaryScreen()->availableGeometry();
   window.resize(std::min(1600, available.width() - 40),
                 std::min(950, available.height() - 50));
   window.show();
+  QTimer finished;
+  if (exit_on_finish) {
+    QObject::connect(&finished, &QTimer::timeout, &window, [&] {
+      const auto state = controller.State();
+      if (state.finished) app.exit(state.error.empty() ? 0 : 1);
+    });
+    finished.start(100);
+  }
   if (autoplay)
     QTimer::singleShot(0, &window, [&controller] { controller.Run(); });
   return app.exec();

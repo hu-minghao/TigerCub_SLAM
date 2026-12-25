@@ -1,3 +1,10 @@
+option(VSLAM_EXPERIMENTAL_MONO_INVERSE_DEPTH
+  "Use an anchored log inverse-depth chart on variable monocular VI tracks" OFF)
+if(VSLAM_EXPERIMENTAL_MONO_INVERSE_DEPTH)
+  set_property(SOURCE src/optimization/vislam_window.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS VSLAM_EXPERIMENTAL_MONO_INVERSE_DEPTH=1)
+endif()
+
 add_executable(tiger_vslam src/app/tiger_vslam.cpp)
 if(VSLAM_ENABLE_QT_GUI)
   set_target_properties(tiger_vslam PROPERTIES AUTORCC ON)
@@ -10,7 +17,15 @@ endif()
 set_target_properties(tiger_vslam PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/extras")
 
+add_library(tiger_gnss_objects OBJECT
+  src/optimization/gnss_graph.cpp
+  src/optimization/gnss_navigation.cpp
+  src/optimization/gnss_observations.cpp)
+target_link_libraries(tiger_gnss_objects PRIVATE tiger_vslam_options
+  Eigen3::Eigen opencv_core opencv_features2d)
 add_library(tiger_vslam_stereo STATIC
+  $<TARGET_OBJECTS:tiger_gnss_objects>
+  src/io/gnss_replay.cpp
   src/local_mapping/local_ba_scheduler.cpp
   include/tiger_vslam/local_ba_scheduler.h
   src/local_mapping/local_ba_controller.cpp
@@ -121,6 +136,8 @@ add_library(tiger_vslam_stereo STATIC
   src/map/observation_read_view.cpp
   src/map/canonical_observations.cpp
   src/loop/loop_fusion_matches.cpp
+  src/loop/metric_loop.cpp
+  src/loop/metric_loop_geometry.cpp
   src/loop/async_loop_worker.cpp
   src/loop/async_loop_correction.cpp
   src/loop/async_loop_graph.cpp
@@ -146,14 +163,27 @@ add_library(tiger_vslam_stereo STATIC
   src/optimization/imu_playback.cpp
   src/optimization/online_vislam.cpp
   src/optimization/vislam_window.cpp
+  src/optimization/vislam_gnss.cpp
   src/optimization/vislam_rig.cpp
   src/optimization/vislam_factors.cpp
+  src/optimization/vislam_tracking.cpp
   src/optimization/vislam_selection.cpp
   src/optimization/vislam_marginalization.cpp
   src/optimization/vislam_calibration.cpp
   src/optimization/imu_stationary.cpp
   src/optimization/inertial_initializer.cpp
   src/optimization/stereo_inertial.cpp
+  src/optimization/vislam_multiview.cpp
+  src/optimization/vislam_projection.cpp
+  src/optimization/vislam_landmark_precision.cpp
+  src/optimization/vislam_motion_scale.cpp
+  src/optimization/vislam_wide_revisit.cpp
+  src/optimization/vislam_revisit_registration.cpp
+  src/optimization/vislam_gyro_response.cpp
+  src/optimization/vislam_right_yaw.cpp
+  src/optimization/vislam_history.cpp
+  src/optimization/vislam_history_tracking.cpp
+  src/optimization/vislam_reobservation.cpp
   src/optimization/inertial_propagation.cpp
   src/frontend/stereo_relocalization.cpp
   src/loop/loop_bow.cpp
@@ -173,6 +203,8 @@ add_library(tiger_vslam_stereo STATIC
   src/loop/final_loop_optimization.cpp
   src/loop/final_loop_refinement.cpp
   src/pipeline/euroc_pipeline_finish.cpp
+  src/pipeline/mono_vi_seed.cpp
+  src/pipeline/stereo_vi_seed.cpp
   src/pipeline/euroc_pipeline.cpp)
 target_link_libraries(tiger_vslam_stereo
   PUBLIC tiger_vslam_options tiger_vslam_ceres Threads::Threads
@@ -187,6 +219,10 @@ else()
   message(STATUS "FBoW not found; global loop vocabulary support is unavailable")
 endif()
 add_library(tiger_vslam_run_logging STATIC src/app/run_logging.cpp)
+add_executable(tiger_gnss_replay src/app/gnss_replay_main.cpp)
+target_link_libraries(tiger_gnss_replay PRIVATE tiger_vslam_stereo yaml-cpp)
+set_target_properties(tiger_gnss_replay PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/extras")
 target_link_libraries(tiger_vslam_run_logging PUBLIC tiger_vslam_stereo)
 add_library(tiger_vslam_runtime INTERFACE)
 target_link_libraries(tiger_vslam_runtime INTERFACE tiger_vslam_run_logging)
@@ -203,6 +239,9 @@ add_library(tiger_vslam_qt STATIC
   src/visualization/runtime_controller.cpp
   src/visualization/runtime_feature_view.cpp
   src/visualization/runtime_trajectory_view.cpp
+  src/visualization/runtime_camera_rig.cpp
+  src/visualization/runtime_ground_map.cpp
+  src/visualization/runtime_map_tiles.cpp
   src/visualization/runtime_metric_plot.cpp
   src/visualization/runtime_metric_bar.cpp
   src/visualization/runtime_loop_view.cpp
@@ -211,6 +250,7 @@ add_library(tiger_vslam_qt STATIC
   src/visualization/runtime_window_export.cpp
   src/visualization/runtime_window.cpp)
 target_link_libraries(tiger_vslam_qt PUBLIC tiger_vslam_run_logging tiger_vslam_feature_history Qt5::Widgets opencv_freetype)
+target_link_libraries(tiger_vslam_qt PRIVATE Qt5::Network Qt5::Concurrent)
 target_compile_definitions(tiger_vslam_qt PUBLIC VSLAM_WITH_QT_GUI=1)
 target_link_libraries(tiger_vslam_runtime INTERFACE tiger_vslam_qt)
 endif()

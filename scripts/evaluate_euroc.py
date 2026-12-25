@@ -25,8 +25,8 @@ def read_calibration(path):
     return np.fromstring(text[start + 1:end].replace(",", " "), sep=" ").reshape(4, 4)
 
 
-def read_camera_times(dataset):
-    with (dataset / "cam0/data.csv").open() as stream:
+def read_camera_times(dataset, camera="cam0"):
+    with (dataset / camera / "data.csv").open() as stream:
         return np.array([int(row[0]) for row in csv.reader(stream)
                          if row and not row[0].startswith("#")], dtype=np.int64)
 
@@ -120,6 +120,16 @@ def summarize(errors):
 def relative_errors(times, positions, rotations, truth_positions, truth_rotations,
                     interval_ns=1_000_000_000, tolerance_ns=1_000_000,
                     scale=1.0, segments=None):
+    delta, _, angles = relative_error_vectors(
+        times, positions, rotations, truth_positions, truth_rotations,
+        interval_ns, tolerance_ns, scale, segments)
+    return np.linalg.norm(delta, axis=1), angles
+
+
+def relative_error_vectors(times, positions, rotations, truth_positions, truth_rotations,
+                           interval_ns=1_000_000_000, tolerance_ns=1_000_000,
+                           scale=1.0, segments=None):
+    """Return translation error and truth displacement in each start frame, and angles."""
     ends = np.searchsorted(times, times + interval_ns)
     previous = np.maximum(ends - 1, 0)
     ends = np.minimum(ends, len(times) - 1)
@@ -132,15 +142,14 @@ def relative_errors(times, positions, rotations, truth_positions, truth_rotation
         starts = starts[segments[starts] == segments[ends[starts]]]
     ends = ends[starts]
     if len(starts) == 0:
-        return np.array([]), np.array([])
+        return np.empty((0, 3)), np.empty((0, 3)), np.array([])
     rt = np.swapaxes(truth_rotations[starts], 1, 2)
     re = np.swapaxes(rotations[starts], 1, 2)
     truth_delta = np.einsum("nij,nj->ni", rt, truth_positions[ends] - truth_positions[starts])
     estimate_delta = np.einsum("nij,nj->ni", re, positions[ends] - positions[starts])
-    translation = np.linalg.norm(scale * estimate_delta - truth_delta, axis=1)
     rotation = np.swapaxes(rt @ truth_rotations[ends], 1, 2) @ (re @ rotations[ends])
     angles = np.rad2deg(np.linalg.norm(rotation_from_matrix(rotation).as_rotvec(), axis=1))
-    return translation, angles
+    return scale * estimate_delta - truth_delta, truth_delta, angles
 
 
 def trajectory_alignment(estimate, truth, mono):

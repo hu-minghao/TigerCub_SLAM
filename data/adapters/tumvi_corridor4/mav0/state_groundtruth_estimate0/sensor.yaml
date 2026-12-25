@@ -1,0 +1,4 @@
+# dataset-corridor4_512_16.bag, /vrpn_client/raw_transform
+# frame_id = optitrack, child_frame_id = imu0. Body coincides with imu0.
+T_BS:
+  data: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]

@@ -1,0 +1,24 @@
+# KITTI Odometry 00 rectified cam0 + cam1 and 100 Hz OXTS.
+# Baseline and both IMU-to-camera transforms come from the same calibration.
+use_imu: true
+loop_model: off
+preintegration: tangent
+vislam_window_hz: 10
+recent_full_states: 8
+historical_ba: false
+multiview_odometry: false
+gravity_aligned_odometry: true
+deterministic_vi_replay: true
+stereo_depth_filter: true
+cross_keyframe_landmarks: true
+
+# Same OXTS clock and noise assumptions as the monocular profile.
+accel_noise_scale: 10.0
+gyro_noise_scale: 1.0
+accel_walk_scale: 1.0
+gyro_walk_scale: 1.0
+time_offset: 0.055
+estimate_time_offset: true
+online_calibration: false
+estimate_extrinsic_rotation: false
+estimate_extrinsic_translation: false

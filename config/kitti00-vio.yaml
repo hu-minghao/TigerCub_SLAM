@@ -1,0 +1,28 @@
+# KITTI Odometry 00 rectified left camera + drive 0027 unsynced OXTS.
+# Run with scripts/run_vislam_accuracy.sh --kitti00-vio.
+use_imu: true
+loop_model: off
+mono_fast_init: true
+mono_scale_window_s: 6.0
+preintegration: tangent
+# Density multipliers before covariance propagation. The moving platform
+# needs headroom for model error and vibration during weak visual turns.
+accel_noise_scale: 10.0
+gyro_noise_scale: 1.0
+accel_walk_scale: 1.0
+gyro_walk_scale: 1.0
+vislam_window_hz: 10
+recent_full_states: 8
+historical_ba: false
+# Keep the joint window as the only odometry anchor. The rolling scale
+# check uses raw IMU samples and committed poses within each valid segment.
+multiview_odometry: false
+
+# Nominal camera-to-packet delay estimated from visual rotations versus
+# gyroscope increments. The timestamps themselves remain unmodified.
+# t_imu = t_cam0 + time_offset. The OXTS and cam0 extrinsics are fixed.
+time_offset: 0.055
+estimate_time_offset: true
+online_calibration: false
+estimate_extrinsic_rotation: false
+estimate_extrinsic_translation: false

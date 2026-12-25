@@ -110,6 +110,12 @@ LocalMappingBackend::SampleLandmarksForDisplay(size_t limit,
   const auto append = [&](int id) {
     samples.push_back({id, points_[id].position,
                        PointStateWithObserverBudget(id, observer_budget)});
+    const int host = landmarks_.origins_[id].birth_keyframe;
+    if (host >= 0 && static_cast<size_t>(host) < frames_.size()) {
+      auto& sample = samples.back();
+      sample.host_timestamp_ns = frames_[host].timestamp;
+      sample.host_position = frames_[host].pose.Transform(sample.position);
+    }
   };
   std::unordered_set<int> current;
   if (!frames_.empty()) {

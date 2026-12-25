@@ -3,14 +3,29 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
 
+#include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/run_logging.h"
 #include "tiger_vslam/runtime_data.h"
 namespace keyframe {
+// One-way, bounded display tap. Rendering, pause and export cannot take
+// ownership of the estimator's packet queue or slow its subscriber.
+class ImuDisplayQueue {
+ public:
+  void Post(const ImuOdometrySample& packet, int generation);
+  void Reset(int generation);
+  std::vector<ImuOdometrySample> Take();
+
+ private:
+  std::mutex mutex_;
+  std::deque<ImuOdometrySample> packets_;
+  int generation_ = 0;
+};
 struct RuntimeControlState {
   bool paused = true, finished = false;
   int generation = 0;
@@ -26,6 +41,11 @@ class RuntimeController {
   ~RuntimeController();
   StereoImageMode imageMode() const { return config_.image_mode; }
   bool vislam() const { return config_.online_vislam.has_value(); }
+  bool gnss() const { return config_.gnss_mode != GnssMode::kOff; }
+  bool loopsEnabled() const { return config_.loop_model != LoopModel::kOff; }
+  std::filesystem::path GnssDirectory() const {
+    return config_.gnss_dir.empty() ? dataset_ / "gnss0" : config_.gnss_dir;
+  }
   std::vector<ImuOdometrySample> TakeImu();
   bool monocular() const { return config_.monocular; }
   void Run();
@@ -64,8 +84,7 @@ class RuntimeController {
   std::shared_ptr<const MapBundle> map_bundle_;
   std::chrono::steady_clock::time_point last_start_{};
   // Single UI consumer. Only the display copy may be dropped.
-  std::vector<ImuOdometrySample> imu_display_;
-  bool imu_started_ = false;
+  ImuDisplayQueue imu_display_;
   // The packet clock must not contend with GUI snapshot/display work.
   std::atomic<double> imu_speed_{-1.};
   std::thread worker_;

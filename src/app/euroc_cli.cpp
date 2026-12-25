@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "tiger_vslam/gnss_replay.h"
 #include "tiger_vslam/local_ba_neighborhood.h"
 #include "tiger_vslam/observation_contract.h"
 #include "tiger_vslam/run_logging.h"
@@ -51,12 +52,18 @@ int RunEuroc(int argc, char** argv) {
   std::filesystem::path dataset, output = "results/extras/keyframe_euroc";
   StereoConfig config;
   std::optional<double> accel_noise_override;
+  std::optional<GnssMode> gnss;
+  bool gnss_joint = false;
+  bool calibrate_camera_imu = false;
+  bool gvins = false;
+  std::optional<std::string> gnss_map;
   std::optional<std::filesystem::path> backend_config;
-  std::optional<bool> gui;
+  std::optional<bool> gui, async_history;
   StereoFolderInput folders;
   std::filesystem::path calibration, imu_root;
   bool mode_explicit = false, auto_mode = false;
-  bool autoplay = false, offline_imu = false;
+  bool autoplay = false, offline_imu = false, exit_on_finish = false;
+  bool check_config = false;
   std::optional<double> offset_override;
   bool live_preview = false;
   bool monocular = false;
@@ -73,6 +80,13 @@ int RunEuroc(int argc, char** argv) {
           << "TigerVSLAM stereo inputs\n"
              "  --euroc-dir MAV0_DIR --output DIR [--config FILE]\n"
              "  --config FILE  Backend YAML with use_imu and optional preintegration\n"
+             "  --gvins                             Use fix or raw from gnss0/sensor.yaml\n"
+      "  --gnss-joint                        Fuse GNSS in the main VI window and its marginal prior\n"
+             "  --calibrate-camera-imu              Estimate camera/IMU extrinsics and time online\n"
+             "  --gnss off|fix|raw [--gnss-dir DIR]  Global VI localization (default MAV0/gnss0)\n"
+             "  --estimate-gnss-extrinsic | --fixed-gnss-extrinsic  Override antenna lever arm estimation\n"
+             "  --gnss-map auto|osm|offline|FILE   GUI ground map (auto uses online tiles if missing)\n"
+             "  --check-config  Validate options and backend YAML without starting playback\n"
              "  --calibration FILE --left-dir DIR --right-dir DIR "
              "(--timestamps CSV | --fps FPS) --output DIR\n"
              "  --imu-root DIR  Folder VISLAM with --timestamps and DIR/imu0/{sensor.yaml,data.csv}\n"
@@ -80,6 +94,7 @@ int RunEuroc(int argc, char** argv) {
              "  --pose-every N  Log a pose every N frames (default 20, "
              "0 disables)\n"
              "  --autoplay  Start playback when the --gui window opens\n"
+             "  --exit-on-finish  Close the --gui window when playback finishes\n"
              "  --live-preview  Save live images and tracks (folder input "
              "with --fps and --no-gui)\n"
              "Options: --image-mode auto|rectified|raw "
@@ -98,7 +113,7 @@ int RunEuroc(int argc, char** argv) {
              "--no-ba --defer-local-ba --realtime-priority "
              "--no-realtime-priority "
              "--gui --no-gui "
-             "--monocular  Monocular frontend (EuRoC cam0, arbitrary scale)\n"
+             "--monocular  Monocular frontend (EuRoC cam0, metric with VI)\n"
              "  --baseline --dense-local-ba "
              "--anchor-tracking --lk-orb-check --no-lk-orb-check --lk-orb-threshold BITS "
              "--multiview --model-multiview --photometric-stereo "
@@ -108,6 +123,8 @@ int RunEuroc(int argc, char** argv) {
              "--stereo-depth-filter --no-stereo-depth-filter "
              "--weak-depth-rescue --no-weak-depth-rescue "
              "--cross-keyframe-association "
+             "--loop-model auto|off|sim3|se3|4dof --compare-loop-models "
+             "--history-mode async|sync "
              "--async-loop-keyframe-stride N "
              "--async-loop-max-queue-wait-ms MS --async-pgo-time-ms MS "
              "--no-landmark-quality "
@@ -125,13 +142,13 @@ int RunEuroc(int argc, char** argv) {
              "--record-online-odometry --record-optimization-stages "
              "--loop-vocabulary FILE "
              "--save-map --save-long-term-map --refine-map FILE --vislam|--vislam-midpoint "
-             "--vislam-solve-budget-ms MS --offline-imu "
+             "--vislam-solve-budget-ms MS --offline-imu --vi-relative-covariance "
              "--imu-offset-s SEC --fixed-imu-offset --estimate-imu-extrinsics --imu "
              "--imu-constant-bias "
              "--visual-sigma PIXELS --imu-stride N --gravity-sigma M_S2 "
              "--imu-noise-scale FACTOR "
              "--imu-init --imu-stationary --imu-rounds N "
-             "--imu-solver auto|sparse|jacobi|cluster "
+             "--imu-solver auto|sparse|jacobi|cluster|staged|multiview "
              "--support-diagnostics\n";
       return 0;
     }
@@ -158,6 +175,7 @@ int RunEuroc(int argc, char** argv) {
       config.backend_threads = 2;
       config.loop_features = 2000;
       config.profile_frontend = false;
+      config.vi_relative_covariance = false;
       config.record_online_odometry = false;
       config.map_vocabulary.clear();
       config.stereo_temporal_cycle = false;
@@ -166,7 +184,9 @@ int RunEuroc(int argc, char** argv) {
       if (backend_config)
         throw std::invalid_argument("Specify --config only once");
       backend_config = value();
-    } else if (arg == "--euroc-dir")
+    } else if (arg == "--check-config")
+      check_config = true;
+    else if (arg == "--euroc-dir")
       dataset = value();
     else if (arg == "--imu-root")
       imu_root = value();
@@ -281,7 +301,16 @@ int RunEuroc(int argc, char** argv) {
       config.photometric_stereo = true;
     else if (arg == "--photometric-ba")
       config.photometric_bundle = true;
-    else if (arg == "--async-loop-keyframe-stride")
+    else if (arg == "--loop-model")
+      config.loop_model = ParseLoopModel(value());
+    else if (arg == "--compare-loop-models")
+      config.compare_loop_models = true;
+    else if (arg == "--history-mode") {
+      const auto mode = value();
+      if (mode != "async" && mode != "sync")
+        throw std::invalid_argument("Expected --history-mode async or sync");
+      async_history = mode == "async";
+    } else if (arg == "--async-loop-keyframe-stride")
       config.async_loop_keyframe_stride = std::stoi(value());
     else if (arg == "--async-loop-max-queue-wait-ms")
       config.async_loop_max_queue_wait_ms = std::stod(value());
@@ -305,6 +334,8 @@ int RunEuroc(int argc, char** argv) {
       config.loop_features = std::stoi(value());
     else if (arg == "--profile-frontend")
       config.profile_frontend = true;
+    else if (arg == "--vi-relative-covariance")
+      config.vi_relative_covariance = true;
     else if (arg == "--record-optimization-stages")
       config.record_optimization_stages = true;
     else if (arg == "--record-online-odometry")
@@ -350,6 +381,21 @@ int RunEuroc(int argc, char** argv) {
           config.keyframe_lifecycle_apply_local_ba = true;
     else if (arg == "--reclaim-retired-payloads")
       config.reclaim_retired_payloads = true;
+    else if (arg == "--gvins")
+      gvins = true;
+    else if (arg == "--gnss-joint")
+      gnss_joint = true;
+    else if (arg == "--gnss")
+      gnss = ParseGnssMode(value());
+    else if (arg == "--gnss-dir")
+      config.gnss_dir = value();
+    else if (arg == "--estimate-gnss-extrinsic" || arg == "--fixed-gnss-extrinsic") {
+      if (config.estimate_gnss_extrinsic.has_value())
+        throw std::invalid_argument("Choose one GNSS extrinsic option");
+      config.estimate_gnss_extrinsic = arg == "--estimate-gnss-extrinsic";
+    }
+    else if (arg == "--gnss-map")
+      gnss_map = value();
     else if (arg == "--vislam")
       config.online_vislam = PreintegrationMethod::kTangent;
     else if (arg == "--vislam-midpoint")
@@ -362,6 +408,8 @@ int RunEuroc(int argc, char** argv) {
       offset_override = std::stod(value());
     else if (arg == "--fixed-imu-offset")
       config.estimate_time_offset = false;
+    else if (arg == "--calibrate-camera-imu")
+      calibrate_camera_imu = true;
     else if (arg == "--estimate-imu-extrinsics")
       config.estimate_imu_extrinsics = true;
     else if (arg == "--imu")
@@ -395,6 +443,8 @@ int RunEuroc(int argc, char** argv) {
       gui = false;
     else if (arg == "--autoplay")
       autoplay = true;
+    else if (arg == "--exit-on-finish")
+      exit_on_finish = true;
     else if (arg == "--live-preview")
       live_preview = true;
     else if (arg == "--monocular")
@@ -404,6 +454,8 @@ int RunEuroc(int argc, char** argv) {
   }
   if (autoplay && !gui.value_or(false))
     throw std::invalid_argument("--autoplay requires --gui");
+  if (exit_on_finish && !gui.value_or(false))
+    throw std::invalid_argument("--exit-on-finish requires --gui");
   const bool folder_mode = !calibration.empty() || !folders.left.empty() ||
                            !folders.right.empty() ||
                            !folders.timestamps.empty() || folders.fps != 0;
@@ -433,7 +485,21 @@ int RunEuroc(int argc, char** argv) {
       throw std::invalid_argument("--monocular requires --euroc-dir MAV0_DIR");
     config.monocular = true;
   }
+  const bool fixed_offset = !config.estimate_time_offset;
   if (backend_config) config = LoadBackendConfig(*backend_config, config);
+  if (calibrate_camera_imu) {
+    config.online_calibration = true;
+    config.estimate_time_offset = !fixed_offset;
+    config.estimate_extrinsic_rotation = true;
+    config.estimate_extrinsic_translation = true;
+    if (config.multiview_gyro_rotation_sigma_rad > 0.) {
+      std::clog << "[TigerVSLAM INFO] Holding gyro axis calibration fixed "
+                   "while estimating camera-to-IMU rotation\n";
+      config.multiview_gyro_rotation_sigma_rad = 0.;
+    }
+  }
+  if (gnss) config.gnss_mode = *gnss;
+  if (gnss_joint) config.gnss_joint_viba = true;
   if (folder_mode) {
     if (!imu_root.empty() && !config.online_vislam)
       throw std::invalid_argument("--imu-root requires online VISLAM");
@@ -443,12 +509,25 @@ int RunEuroc(int argc, char** argv) {
           "Folder VISLAM requires --imu-root and --timestamps without --fps");
     dataset = imu_root;
   } else if (!dataset.empty() && !mode_explicit &&
-             (auto_mode || (config.online_vislam && !monocular))) {
+             (auto_mode || config.online_vislam)) {
     config.image_mode = DetectEurocImageMode(dataset, monocular);
   }
+  if (gvins) {
+    if (gnss) throw std::invalid_argument("Choose --gvins or --gnss MODE");
+    config.gnss_mode = GnssReplay::DetectMode(
+        config.gnss_dir.empty() ? dataset / "gnss0" : config.gnss_dir);
+  }
+  if (async_history) config.async_history = *async_history;
   if (accel_noise_override) config.imu_noise_scale = *accel_noise_override;
   if (offset_override) config.camera_imu_offset_s = *offset_override;
   config = ValidateStereoPipelineConfig(config);
+  if (gnss_map) {
+    if (!gui.value_or(folder_mode) || config.gnss_mode == GnssMode::kOff)
+      throw std::invalid_argument("--gnss-map requires --gui and GNSS positioning");
+    if (*gnss_map != "auto" && *gnss_map != "osm" && *gnss_map != "offline" &&
+        !std::filesystem::is_regular_file(*gnss_map))
+      throw std::invalid_argument("Expected --gnss-map auto|osm|offline or a GeoJSON file");
+  }
   if (offline_imu && gui.value_or(folder_mode))
     throw std::invalid_argument("--offline-imu requires --no-gui");
   if (offline_imu && !config.online_vislam)
@@ -467,6 +546,8 @@ int RunEuroc(int argc, char** argv) {
       config.gravity_sigma < 0 || config.gravity_sigma > .2 ||
       config.inertial_rounds < 1 || config.inertial_rounds > 20 ||
       (config.inertial_solver != "auto" && config.inertial_solver != "sparse" &&
+       config.inertial_solver != "staged" &&
+       config.inertial_solver != "multiview" &&
        config.inertial_solver != "jacobi" &&
        config.inertial_solver != "cluster"))
     throw std::runtime_error("Invalid EuRoC configuration");
@@ -478,13 +559,51 @@ int RunEuroc(int argc, char** argv) {
   if (config.record_online_odometry && !config.map_input.empty())
     throw std::runtime_error(
         "Online odometry is unavailable with --refine-map");
+#ifndef VSLAM_WITH_QT_GUI
+  if (gui.value_or(false))
+    throw std::runtime_error("TigerVSLAM was built without Qt. Use --no-gui.");
+#endif
+  if (check_config) {
+    GnssSettings receiver;
+    if (config.gnss_mode != GnssMode::kOff)
+      receiver = GnssReplay::Check(
+          config.gnss_dir.empty() ? dataset / "gnss0" : config.gnss_dir,
+          config.gnss_mode, config.estimate_gnss_extrinsic);
+    std::cout << "Configuration OK"
+              << " camera=" << (config.monocular ? "mono" : "stereo")
+              << " image_mode="
+              << (config.image_mode == StereoImageMode::kRawModel ? "raw"
+                                                                 : "rectified")
+              << " multiview_odometry="
+              << (config.multiview_odometry ? "true" : "false")
+              << " imu_solver="
+              << (config.inertial_adjustment ? config.inertial_solver : "off")
+              << " loop_model=" << LoopModelName(*config.loop_model)
+              << " async_history=" << (config.async_history ? "true" : "false")
+              << " compare_loop_models=" << (config.compare_loop_models ? "true" : "false")
+              << " gnss_mode=" << GnssModeName(config.gnss_mode)
+              << " gnss_joint_viba=" << (config.gnss_joint_viba ? "true" : "false")
+              << " accel_noise_scale=" << config.imu_noise_scale
+              << " estimate_lever_arm=" << (receiver.estimate_lever_arm ? "true" : "false")
+              << " online_calibration=" << (config.online_calibration ? "true" : "false")
+              << " estimate_extrinsic_rotation=" << (config.EstimateRotation() ? "true" : "false")
+              << " estimate_extrinsic_translation=" << (config.EstimateTranslation() ? "true" : "false")
+              << " estimate_time_offset=" << (config.estimate_time_offset ? "true" : "false")
+              << " gravity_aligned_odometry=" << (config.UsesGravityOdometry() ? "true" : "false")
+              << " deterministic_vi_replay=" << (config.deterministic_vi_replay ? "true" : "false")
+              << " online_vislam=" << (config.online_vislam ? "true" : "false")
+              << " online_preintegration="
+              << (!config.online_vislam ? "disabled"
+                  : *config.online_vislam == PreintegrationMethod::kTangent
+                      ? "tangent" : "midpoint")
+              << '\n';
+    return 0;
+  }
 #ifdef VSLAM_WITH_QT_GUI
   if (gui.value_or(folder_mode))
     return RunStereoWindow(argc, argv, dataset, output, config, sequence,
-                           log_level, pose_every, autoplay);
-#else
-  if (gui.value_or(false))
-    throw std::runtime_error("TigerVSLAM was built without Qt. Use --no-gui.");
+                           log_level, pose_every, autoplay, exit_on_finish,
+                           gnss_map.value_or("auto"));
 #endif
   PipelineHooks hooks;
   hooks.offline_imu = offline_imu;

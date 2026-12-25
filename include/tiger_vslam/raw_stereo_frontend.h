@@ -21,7 +21,8 @@ class RawStereoFrontend {
                                  const cv::Mat& current,
                                  const std::vector<Observation>& features,
                                  double previous_over_current_gain,
-                                 const std::vector<cv::Point2f>& predictions = {}) const;
+                                 const std::vector<cv::Point2f>& predictions = {},
+                                 TemporalPyramids* pyramids = nullptr) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;

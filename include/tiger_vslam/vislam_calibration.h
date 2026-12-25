@@ -25,12 +25,22 @@ struct BatchSeed {
   std::vector<StationaryWindow> stationary;
 };
 
-// Metric camera poses in the current gravity frame. Refine only tilt and
-// accelerometer bias after sufficient rotation, keeping rig and clock fixed.
-std::optional<Vector3> RefineGravity(const std::vector<StereoFrame>& poses,
-                                     const ImuData& imu,
-                                     const StereoConfig& config,
-                                     Calibration& calibration);
+// Metric camera poses in the current gravity frame. Refine tilt and
+// accelerometer bias with fixed rig and clock. Monocular VI can also recover
+// a scale correction from excited motion with a separate validation interval.
+std::optional<Vector3> RefineGravity(
+    const std::vector<StereoFrame>& poses, const ImuData& imu,
+    const StereoConfig& config, Calibration& calibration,
+    const Matrix3& gyro_response = Matrix3::Identity());
+
+// Displacement after profiling out gravity, velocity and observable biases.
+// Report the uncommitted candidate as well, including weak-motion trials.
+struct ScaleDiagnostics {
+  double candidate = 0.;
+  double residual_m = 0., excitation_m = 0., required_m = 0.;
+  double gravity_norm = 0., accel_bias_norm = 0.;
+  int accel_rank = 0;
+};
 
 enum class CalibrationMode { kMonocular, kStereo };
 // Stereo baseline already fixes the metric scale. This many metric poses are
@@ -42,6 +52,7 @@ constexpr size_t kStereoStartupFrames = 15;
 std::optional<Calibration> Calibrate(
     const std::vector<StereoFrame>& poses, const ImuData& imu,
     const StereoConfig& config, const CameraPose& nominal,
-    CalibrationMode mode = CalibrationMode::kMonocular);
+    CalibrationMode mode = CalibrationMode::kMonocular,
+    ScaleDiagnostics* diagnostics = nullptr);
 }  // namespace keyframe::inertial
 #endif

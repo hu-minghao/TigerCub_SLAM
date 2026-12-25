@@ -56,6 +56,13 @@ class AsyncLoopSession {
                            const EventHandler& event_handler = {},
                            const Checkpoint& checkpoint = {},
                            int online_effect_frame = -1);
+  // Finish the current prefix without closing the queue. The owner must
+  // acknowledge pose queries and corrections while the worker is active.
+  AsyncLoopPumpResult PumpUntilIdle(LocalMappingBackend& owner,
+                                    Relocalizer& relocalizer,
+                                    const EventHandler& event_handler = {},
+                                    const Checkpoint& checkpoint = {},
+                                    int online_effect_frame = -1);
   void Drain(LocalMappingBackend& owner, Relocalizer& relocalizer,
              const EventHandler& event_handler = {},
              const Checkpoint& checkpoint = {});

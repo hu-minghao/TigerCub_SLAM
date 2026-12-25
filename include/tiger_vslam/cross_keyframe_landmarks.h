@@ -36,7 +36,7 @@ struct CrossKeyframeGeometry {
 std::optional<CrossKeyframeGeometry> TriangulateCrossKeyframe(
     const StereoFactorFactory& factory, const CameraPose& host,
     const CameraPose& current, cv::Point2f host_pixel,
-    cv::Point2f current_pixel);
+    cv::Point2f current_pixel, double meters_per_unit = 1.);
 
 bool CheckCrossKeyframeSupport(const StereoFactorFactory& factory,
                                const CameraPose& host,

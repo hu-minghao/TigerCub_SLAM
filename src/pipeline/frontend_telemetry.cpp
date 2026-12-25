@@ -30,6 +30,7 @@ constexpr std::array<const char*, static_cast<size_t>(FrontendStage::kCount)>
                    "relocalizer_index",
                    "enqueue",
                    "hooks_output",
+                   "candidate_tracking",
                    "snapshot",
                    "unattributed"};
 }  // namespace

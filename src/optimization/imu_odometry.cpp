@@ -36,7 +36,7 @@ ImuOdometrySample OdometryFrame::Project(ImuOdometrySample sample) {
 }
 
 bool ImuPropagation::Valid() const {
-  return Finite(previous) &&
+  return Finite(previous) && gyro_response.allFinite() &&
          Eigen::Map<const Eigen::VectorXd>(state.pose.data(), 15).allFinite();
 }
 
@@ -46,7 +46,8 @@ bool ImuPropagation::Advance(const ImuSample& packet) {
       packet.timestamp - a.timestamp > kMaxGapNs)
     return false;
   const double dt = (packet.timestamp - a.timestamp) * 1e-9;
-  const Vector3 w = .5 * (a.gyro + packet.gyro) - state.BiasValues().head<3>();
+  const Vector3 w = gyro_response *
+                    (.5 * (a.gyro + packet.gyro) - state.BiasValues().head<3>());
   const Vector3 acc = .5 * (a.acceleration + packet.acceleration) -
                       state.BiasValues().tail<3>();
   Matrix3 half = Matrix3::Identity();
@@ -62,6 +63,20 @@ bool ImuPropagation::Advance(const ImuSample& packet) {
   return Valid();
 }
 
+bool ImuPropagation::AlignOutput(const ImuPropagation& old,
+                                 OdometryFrame& frame) const {
+  auto predicted = old;
+  if (previous.timestamp != predicted.previous.timestamp) {
+    auto endpoint = previous;
+    endpoint.interpolated = false;
+    if (!predicted.Advance(endpoint)) return false;
+  }
+  const CameraPose before{predicted.state.Rotation(), predicted.state.Position()};
+  const CameraPose after{state.Rotation(), state.Position()};
+  frame.Rebase(Compose(after, Inverse(before)), previous.timestamp);
+  return true;
+}
+
 ImuOdometrySample ImuPropagation::Sample(int64_t anchor_ns,
                                          uint64_t segment) const {
   return {previous.timestamp, {state.Rotation(), state.Position()},
@@ -69,8 +84,9 @@ ImuOdometrySample ImuPropagation::Sample(int64_t anchor_ns,
 }
 
 bool ImuOdometry::Correct(const ImuSample& at, const inertial::State& state,
-                          uint64_t segment) {
-  ImuPropagation candidate{at, state};
+                          uint64_t segment, OdometryFrame* continuing_output,
+                          const Matrix3& gyro_response) {
+  ImuPropagation candidate{at, state, gyro_response};
   if (!candidate.Valid()) return false;
   std::unique_lock<std::mutex> lock(mutex_);
   for (;;) {
@@ -80,6 +96,9 @@ bool ImuOdometry::Correct(const ImuSample& at, const inertial::State& state,
         (segment == segment_ && live_ && at.timestamp <= update_ns_))
       return false;
     if (segment != segment_ || !live_) {
+      if (continuing_output &&
+          (!live_ || !candidate.AlignOutput(*live_, *continuing_output)))
+        *continuing_output = {};
       pending_.clear();
       evicted_ns_.reset();
       break;

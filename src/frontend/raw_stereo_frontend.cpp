@@ -26,12 +26,13 @@ std::vector<Observation> RawStereoFrontend::Track(
     const cv::Mat& previous, const cv::Mat& current,
     const std::vector<Observation>& features,
     double previous_over_current_gain,
-    const std::vector<cv::Point2f>& predictions) const {
+    const std::vector<cv::Point2f>& predictions, TemporalPyramids* pyramids) const {
   if (features.empty()) return {};
   std::vector<cv::Point2f> before, after, reverse;
   for (const auto& feature : features) before.push_back(feature.pixel);
   auto flow = previous_over_current_gain == 1.
-                  ? ImageTemporalFlow(previous, current, before, false, predictions)
+                  ? ImageTemporalFlow(previous, current, before, false, predictions,
+                                      .6, pyramids, parallel_)
                   : ExposureTemporalFlow(previous, current, before, false,
                                          previous_over_current_gain);
   after = std::move(flow.forward);

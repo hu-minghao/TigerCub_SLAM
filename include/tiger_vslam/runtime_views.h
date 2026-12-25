@@ -19,14 +19,16 @@ struct RuntimeLoopSegment {
 };
 std::vector<RuntimeLoopSegment> ResolveLoopSegments(
     const std::vector<RuntimePose>& trajectory,
-    const std::vector<std::pair<int, int>>& edges);
+    const std::vector<std::pair<int, int>>& edges,
+    const std::vector<RuntimeGlobalPoint>* global = nullptr);
 struct RuntimeAssociationSegment {
   Vector3 from, to;
   int shared = 0;
 };
 std::vector<RuntimeAssociationSegment> ResolveAssociationSegments(
     const std::vector<RuntimePose>& trajectory,
-    const std::vector<RuntimeAssociationEdge>& edges);
+    const std::vector<RuntimeAssociationEdge>& edges,
+    const std::vector<RuntimeGlobalPoint>* global = nullptr);
 QColor AgeColor(double seconds, double maximum);
 class FeatureView : public QWidget {
  public:
@@ -45,9 +47,15 @@ class FeatureView : public QWidget {
   QImage left_, right_;
   std::shared_ptr<const RuntimeSnapshot> snapshot_;
 };
+struct GroundMapOptions {
+  std::filesystem::path local_file;
+  bool online = false;
+};
+class GroundMapLayer;
 class TrajectoryView : public QWidget {
  public:
-  explicit TrajectoryView(QWidget* parent = nullptr, bool imu = false);
+  explicit TrajectoryView(QWidget* parent = nullptr, bool imu = false,
+                          std::optional<GroundMapOptions> ground = std::nullopt);
   void AppendImu(const std::vector<ImuOdometrySample>& samples, int generation,
                  bool paused = false, bool finished = false);
   void SetImuVisible(bool visible);
@@ -74,6 +82,7 @@ class TrajectoryView : public QWidget {
     CameraPose reference_from_body;
     uint64_t segment;
     bool inertial_only;
+    CameraPose odom_from_body;
   };
   std::deque<ImuPoint> imu_points_;
   std::deque<int64_t> imu_arrivals_;
@@ -82,14 +91,27 @@ class TrajectoryView : public QWidget {
   bool imu_visible_;
   enum class ViewMode { kFit, kFollow, kManual };
   QRect SceneRect() const;
-  QPointF Project(const Vector3& point) const;
   void FitBounds();
   void UpdateViewport();
+  bool GlobalScene() const;
+  void SetGroundVisible(bool visible);
+  void SetGlobalVisible(bool visible);
+  void SetGnssVisible(bool visible);
+  void SetKeyframesVisible(bool visible);
+  void SetRigMagnified(bool enabled);
+  void UpdateRigControl();
+  GroundMapLayer* ground_ = nullptr;
+  bool ground_visible_ = true, global_visible_ = true, keyframes_visible_ = true;
+  bool gnss_visible_ = false;
+  QCheckBox* gnss_control_ = nullptr;
+  bool magnify_rig_ = true;
+  QCheckBox* magnify_control_ = nullptr;
   QPushButton* fit_button_;
   QWidget* layers_;
   QCheckBox *follow_control_, *before_control_, *after_control_;
   std::shared_ptr<const RuntimeSnapshot> snapshot_;
   Vector3 center_ = Vector3::Zero();
+  Matrix3 live_from_world_ = Matrix3::Identity();
   double yaw_ = -.4, pitch_ = -.9, scale_ = 25;
   ViewMode view_mode_ = ViewMode::kFit;
   bool map_ = true, truth_ = true;

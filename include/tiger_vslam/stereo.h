@@ -2,6 +2,7 @@
 #define TIGER_VSLAM_STEREO_H_
 
 #include "tiger_vslam/euroc.h"
+#include "tiger_vslam/gnss.h"
 #include "tiger_vslam/landmark_manager.h"
 #include "tiger_vslam/loop_event.h"
 #include "tiger_vslam/mapping_correction.h"
@@ -30,6 +31,7 @@ struct FrameDiagnostics {
   double milliseconds = 0;
   MappingCorrection correction;
   std::optional<OnlinePoseSample> online_pose = std::nullopt;
+  std::optional<GlobalPose> global_pose = std::nullopt;
   TrackingState tracking_state = TrackingState::kLost;
   TrackingQuality tracking_quality;
   bool relocalized = false;
@@ -47,6 +49,15 @@ struct DisplayFrame {
   FrameDiagnostics diagnostics;
   std::shared_ptr<const DisplayMapSample> map;
   size_t keyframe_count = 0, landmark_count = 0;
+  // Physical cam0 extrinsics at this publication. Display only.
+  std::optional<CameraPose> body_from_cam0 = std::nullopt;
+  double map_meters_per_unit = 1.;
+};
+// Exact change of coordinates performed on export, independent of any BA.
+// A live map point x becomes scale * gravity_from_map.Transform(x).
+struct FinalMapTransform {
+  CameraPose gravity_from_map;
+  double scale = 1.;
 };
 // Callbacks run synchronously at the relevant pipeline boundary, including the
 // mapping worker for some events. References are valid only during the call.
@@ -87,10 +98,14 @@ struct PipelineHooks {
   // Optional playback control. Negative pauses, zero runs unpaced.
   std::function<double()> imu_playback_speed;
   std::function<void(const KeyframeEvent&)> keyframe;
+  std::function<void(const GlobalPose&)> global_pose;
   std::function<void(std::vector<LandmarkDisplaySample>)> landmark_display;
   std::function<void(FinalLoopStatus, const std::vector<StereoFrame>&,
                      const std::vector<StereoFrame>&)>
       final_loop_comparison;
+  std::function<void(const std::vector<StereoFrame>&, const FinalMapTransform&)>
+      before_refinement;
+  GnssInputCallback gnss_input;
 };
 // For online VI, imu_root contains imu0/{sensor.yaml,data.csv}. Image
 // timestamps must share the IMU clock up to the configured time offset.
