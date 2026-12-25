@@ -24,6 +24,7 @@ option(VSLAM_WARNINGS_AS_ERRORS "Treat project compiler warnings as errors" OFF)
 set(VSLAM_EUROC_MAV0_DIR "" CACHE PATH "EuRoC MH_01 mav0 path for dataset tests")
 set(VSLAM_TUMVI_MAV0_DIR "" CACHE PATH "TUM VI corridor4 mav0 path for dataset tests")
 set(VSLAM_TUMVI_ROOM1_MAV0_DIR "" CACHE PATH "TUM VI room1 mav0 path for slow-start tests")
+set(VSLAM_VINS_MONO_ROOT "" CACHE PATH "Optional VINS-Mono source tree for the startup benchmark")
 set(VSLAM_LOOP_TEST_VOCABULARY "" CACHE FILEPATH
   "Optional fixed vocabulary for synthetic loop adapter tests")
 
@@ -76,6 +77,9 @@ target_include_directories(tiger_vslam_ceres SYSTEM INTERFACE ${CERES_INCLUDE_DI
 target_link_libraries(tiger_vslam_ceres INTERFACE Eigen3::Eigen ${CERES_LIBRARIES})
 
 include(cmake/KeyframeTargets.cmake)
+if(VSLAM_VINS_MONO_ROOT)
+  add_subdirectory(scripts/vins_mono_init EXCLUDE_FROM_ALL)
+endif()
 configure_file(data/vocabulary/orb_vocab.fbow data/vocabulary/orb_vocab.fbow COPYONLY)
 
 if(VSLAM_ENABLE_ROS)

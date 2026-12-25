@@ -46,3 +46,38 @@ scripts/run_vislam_accuracy.sh "${COMMON[@]}" --imu-offset-s -0.01325 \
 - 米制对齐后，异步 RS 单目模式在原图上补点时，LK 最多迭代 20 次，收敛阈值为 0.01 像素。反向检验、三角化和重投影门限仍然保留。常规跟踪、对齐前补点及对比度增强后的重试仍使用 40 次和 0.001 像素。
 
 快速启动不会保证每帧都在 50 ms 内完成。若发现卡顿，先按帧号对齐 `frontend_stages.csv` 与 `tracking_budget.csv`，核对位姿估计和惯性优化各自的时间、补点搜索的候选数及有效观测数。再对比 `frontend_timeline.csv` 的发布时间间隔与图像时间间隔，检查是否持续积压。
+
+## 在同一批曝光上运行 VINS-Mono 对照
+
+这是可选的离线对照工具。需要本机 VINS-Mono 源码，根目录下应包含 `vins_estimator/`、`feature_tracker/`、`camera_model/`。以下用 Linux、GCC、OpenCV 4、Ceres 和已能编译 Tiger 的环境。从普通 Tiger 构建目录复制所需的依赖路径参数，另建一个构建目录即可。默认 Tiger 构建没有 VINS 或 ROS1 依赖。
+
+```bash
+VINS_SRC=/path/to/VINS-Mono
+cmake -S . -B build-vins -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH="$PWD/_deps/fbow" -DBUILD_TESTING=OFF \
+  -DVSLAM_ENABLE_QT_GUI=OFF -DVSLAM_ENABLE_LEGACY=OFF \
+  -DVSLAM_VINS_MONO_ROOT="$VINS_SRC"
+cmake --build build-vins --target tiger_vslam vins_mono_init -j2
+
+# 清单和缓存的组织方式见 WorldCode 数据指南的批量评测小节
+SET=/path/to/sfm_release_eval/datasets/v1.0
+CACHE=/path/to/cache
+BATCH=results/worldcode_startup
+python3 scripts/run_worldcode_mocap.py --dataset "$SET" --cache "$CACHE" \
+  --binary build-vins/extras/tiger_vslam --output "$BATCH" --ids 9 --modes mono
+python3 scripts/run_vins_mono_init.py "$BATCH" results/vins_startup \
+  --build-dir build-vins --cases 009_lh 009_rh --modes shared
+```
+
+`run_worldcode_mocap.py` 创建含配置、掩码和标定快照的批次。已有批次时可直接从第二条 Python 命令开始。两条命令分别去掉 `--ids 9` 和 `--cases 009_lh 009_rh` 可运行整张清单。可用 `--scratch` 指定临时解码目录。仅指定一只手且已有该手传感器元数据时，`--mav0 /path/to/mav0` 可复用相同的已解码序列。工具检查传感器文件和 20 Hz 选帧时间戳。缓存可恢复续跑，更换可执行文件、数据批次或计时设置后需要新的输出目录。
+
+| 模式 | 跟踪图像 | 送入 VINS 估计器 | RS 与同步 |
+| --- | --- | --- | --- |
+| `shared`，主对照 | 与 Tiger 一致的 20 Hz | 不二次降频 | 图像端陀螺仪校正，时间偏移固定 |
+| `shared10` | 同上 | VINS 的 10 Hz 发布控制 | 同上 |
+| `native` | 原始频率 | VINS 的 10 Hz 发布控制 | VINS 行延时模型与时间偏移估计 |
+| `native20` | 20 Hz | 不二次降频 | 同上 |
+
+读取进程输出灰度图、有效区域、时间戳和标定。独立进程编译并调用外部 VINS-Mono 的特征跟踪、SfM、惯性对齐和滑窗估计器。离线输入替代 ROS1 节点通信，兼容层提供所需消息、日志及新版 Ceres 接口。使用固定外参，120 个特征上限，最小间距 30 像素。估计器不读取真值，实测结果对应上述输入协议和本地源码版本。
+
+每种模式保存 `startup.csv`、`summary.csv`，按日期和左右手统计。逐路目录有 `selected.txt`、`events.csv`、`metrics.json` 和 `run.log`。VINS-Mono 的 `first_s` 从第一张选中曝光到首次处理图像后进入 `NON_LINEAR` 的曝光。`stable_s` 取连续维持至少 2 秒的首次启动时刻，期间如重启则重新计时。默认确认 2 秒后停止，`--hold -1` 跑完整条记录，`--hold 0` 只测首发。未启动的手计入分母，分位数仅基于成功的手。这里的 2 秒状态持续时间与 2 秒相对位姿误差是两个不同指标。

@@ -165,6 +165,8 @@ add_test(NAME extra_worldcode_evaluation COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/worldcode_evaluation_test.py")
 add_test(NAME extra_worldcode_mocap COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/worldcode_mocap_test.py")
+add_test(NAME extra_vins_mono_init COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/vins_mono_init_test.py")
 add_test(NAME extra_vislam_completion COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/vislam_completion_test.py")
 add_test(NAME extra_euroc_distance_evaluation COMMAND ${Python3_EXECUTABLE}
