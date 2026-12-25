@@ -111,6 +111,8 @@ cmake --build build-headless --target tiger_vslam -j2
 
 ## 精度
 
+单目视觉惯性的七条全序列对照见 [7ed5b27 单目 VIO 经验报告](docs/benchmarks/mono-vio-7ed5b27/report.md)。报告分别列出在线与终局误差、初始化时刻、逐帧耗时、失跟记录，以及相机外参和时间偏移的估计结果。
+
 以下结果由本工程 GUI 输出的 `runtime_evaluation.json` 统计。RPE 使用 2 秒帧对的平移/旋转 RMSE；ATE 为轨迹位置误差，真值只参与评估，不进入估计器。
 
 | 数据集 | 相机模型 | 帧数 | ATE | 平移 RPE | 旋转 RPE |

@@ -1,0 +1,29 @@
+{
+  "complete": true,
+  "version": "7ed5b278170338dd75f13a4e3f9a111efff404d1",
+  "settings_tested": 31,
+  "attempts": 62,
+  "failed": 5,
+  "groups": 29,
+  "trials": 57,
+  "frames": 165637,
+  "matched": 147981,
+  "terminal_trials": 49,
+  "terminal_status": {
+    "NO_CONVERGENCE": 49
+  },
+  "packet_count": 1578381,
+  "reconstructed_poses": 163142,
+  "reconstruction_disagreement_m": 3.5869964509925413e-13,
+  "reconstruction_disagreement_deg": 1.859454149089986e-13,
+  "score_difference_max": 6.821210263296962e-12,
+  "common_frames": {
+    "MH01": 3595,
+    "MH04": 1820,
+    "V201": 1986,
+    "Room1": 2577,
+    "Room3": 2435,
+    "Corridor4": 1007,
+    "KITTI00": 4447
+  }
+}

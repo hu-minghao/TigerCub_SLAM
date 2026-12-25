@@ -1,0 +1,12 @@
+{
+  "exposures": 4541,
+  "last_timestamp_ns": 1317647005520659200,
+  "last_vi_timestamp_ns": 1317647005520659200,
+  "time_offset_ns": 55000000,
+  "gaps_over_20_ms": 11,
+  "exposures_inside_gaps": 136,
+  "online_imu_gap_states": 141,
+  "exit_code": 1,
+  "terminal_started": true,
+  "error": "Error: IMU gap at image timestamp"
+}

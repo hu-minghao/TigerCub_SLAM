@@ -1,0 +1,357 @@
+{
+  "commit": "7ed5b278170338dd75f13a4e3f9a111efff404d1",
+  "binary_sha256": "0733b2617a03b7c38bd7222f675e05a9fc0ca2227040ba7aea0551b07ae95087",
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1"
+  },
+  "datasets": {
+    "MH01": {
+      "profile": "pinhole",
+      "frames": 3682,
+      "imu_samples": 36820,
+      "sha256": {
+        "cam0/data.csv": "62db628a8e6358f43df81e66ddb4597ab40b19a10f3d6cd80cc04d590b5adb12",
+        "cam0/sensor.yaml": "191748edddda5d1368188f5b0a3c4bed6c48842c178ef9d83c50cba17d66e819",
+        "imu0/data.csv": "226470999dc8ba758c838982fd7eb2bc9f3f2b489e85a38d0ecf8b9d40785a5b",
+        "imu0/sensor.yaml": "91e6c408416f549f87e7405830b83849cca10521f3d3fc8bb3de862c2bc882d0",
+        "state_groundtruth_estimate0/data.csv": "aae2d7c5684724c8afe364d2fd8499a6ed77a9169adf03736531f67d8e7b2117",
+        "state_groundtruth_estimate0/sensor.yaml": "e02cacbad1b654908f1fad9f8997672a2928ec348840225919259f73f1084a95"
+      }
+    },
+    "MH04": {
+      "profile": "pinhole",
+      "frames": 2033,
+      "imu_samples": 20320,
+      "sha256": {
+        "cam0/data.csv": "d65a02647a3dd01e52e8bc0da432b2108915e98b4a51dc52c9a9e2e2ac489e89",
+        "cam0/sensor.yaml": "191748edddda5d1368188f5b0a3c4bed6c48842c178ef9d83c50cba17d66e819",
+        "imu0/data.csv": "330c25e4532c1f27853d0eeee06968d5c4c00c16be1187fdcfd909cfe060360c",
+        "imu0/sensor.yaml": "91e6c408416f549f87e7405830b83849cca10521f3d3fc8bb3de862c2bc882d0",
+        "state_groundtruth_estimate0/data.csv": "c13de3d5ba9ead60688505d4773286c290fa642264943c88aa182d0eac9f4960",
+        "state_groundtruth_estimate0/sensor.yaml": "e02cacbad1b654908f1fad9f8997672a2928ec348840225919259f73f1084a95"
+      }
+    },
+    "V201": {
+      "profile": "pinhole",
+      "frames": 2280,
+      "imu_samples": 22800,
+      "sha256": {
+        "cam0/data.csv": "168b9eefc483d56cdf26385f1efed3058ea29f1d7d54bacd3f427bd95cff2eb7",
+        "cam0/sensor.yaml": "191748edddda5d1368188f5b0a3c4bed6c48842c178ef9d83c50cba17d66e819",
+        "imu0/data.csv": "ee0fc3cb6db685f5178ad37f4644f850df012700ba5cbd2418dfcc1a98fda84b",
+        "imu0/sensor.yaml": "91e6c408416f549f87e7405830b83849cca10521f3d3fc8bb3de862c2bc882d0",
+        "state_groundtruth_estimate0/data.csv": "315807fd7d91868ed6085a3d8fde40315842135f13199ed83e2e6270eb5b5126",
+        "state_groundtruth_estimate0/sensor.yaml": "85a44ae5ab0d2fc2240767482dacf69fa4bd335aa53fede062f2b34784486c5e"
+      }
+    },
+    "Room1": {
+      "profile": "fisheye",
+      "frames": 2821,
+      "imu_samples": 28122,
+      "sha256": {
+        "cam0/data.csv": "95420d52db3c4f392d7df8a4b562abb353b7b8db0d4f73fb76a3031330bd5ddb",
+        "cam0/sensor.yaml": "accd3397c65457d5f86ec8953e88384cf01585c6ee0c8298dad21b335749b05b",
+        "cam0/exposure.csv": "c0be294c975613efb31be13ddad71350a033fc12f2ce677343edb02e520e4bf4",
+        "imu0/data.csv": "8cd471ca2c1425260534228fbe0f3e27bd6711199dfce7c971447cdf184569e2",
+        "imu0/sensor.yaml": "a49bd76bd48d7bb92b8cd0eeb1847fe59e2934e937fbea3d0b9e5d21c3201c5f",
+        "state_groundtruth_estimate0/data.csv": "24c577e2dcddcd54a4b5d9d988277d00b3b1b64785033bce93775da75eb95fa5",
+        "state_groundtruth_estimate0/sensor.yaml": "f222d32057e9347ab2a2a1cdd096672250c766ccb612ac0dc7130be5705e0fd1",
+        "state_groundtruth_estimate0/coverage.csv": "ae4359937dc8b4ab589870dc9a1d8d104f3090e4995b7ca340922753d64aeb33"
+      }
+    },
+    "Corridor4": {
+      "profile": "fisheye",
+      "frames": 1927,
+      "imu_samples": 19218,
+      "sha256": {
+        "cam0/data.csv": "550e38d07d3f2c8441658ed0dd85b75ee7d79eb56f68d26305c979055a6d847b",
+        "cam0/sensor.yaml": "accd3397c65457d5f86ec8953e88384cf01585c6ee0c8298dad21b335749b05b",
+        "cam0/exposure.csv": "66b259cf1f485d84f23a45265aece80f834a9f0c13ef6b40619edbd1e46f1bba",
+        "imu0/data.csv": "13c5e7eaa6a5d64f577fd9de9812f2caecbd79773d4e9e06dd92399bba4f761a",
+        "imu0/sensor.yaml": "a49bd76bd48d7bb92b8cd0eeb1847fe59e2934e937fbea3d0b9e5d21c3201c5f",
+        "state_groundtruth_estimate0/data.csv": "bae16404f0c90230714fd909c000809e8b84338db66c783c30e2623adc23ceaa",
+        "state_groundtruth_estimate0/sensor.yaml": "dfc0218eab3aede835e7e08a40e36e95af56d7e09277a11647ab31ae6a7dbb8e",
+        "state_groundtruth_estimate0/coverage.csv": "eb6e087b3d7d1f7ebec3871c21875213d44ac9755a9c83d8f8a4621b4a120b06"
+      }
+    },
+    "Room3": {
+      "profile": "fisheye",
+      "frames": 2821,
+      "imu_samples": 28124,
+      "sha256": {
+        "cam0/data.csv": "b32b7e2b283022bfe3db78e3463bfaf85b5b9bff3ec667c18de9493ec357e101",
+        "cam0/sensor.yaml": "accd3397c65457d5f86ec8953e88384cf01585c6ee0c8298dad21b335749b05b",
+        "cam0/exposure.csv": "587b7ce365e67858180b1ab9e6966fd582c8031beb3e4d68c95f534efc8565bb",
+        "imu0/data.csv": "7f280b289400bd305acd14934236807a2877ea3ceace1fb3ae832bc73c4ca94b",
+        "imu0/sensor.yaml": "a49bd76bd48d7bb92b8cd0eeb1847fe59e2934e937fbea3d0b9e5d21c3201c5f",
+        "state_groundtruth_estimate0/data.csv": "7fe5023521d9adc57dd999c600462328cec54c76f762ee507c85165a509d45de",
+        "state_groundtruth_estimate0/sensor.yaml": "f222d32057e9347ab2a2a1cdd096672250c766ccb612ac0dc7130be5705e0fd1",
+        "state_groundtruth_estimate0/coverage.csv": "6ac41e0328c31edae91b51f07741b87b4550bdacd20ee5715ec5a3146d501612"
+      }
+    },
+    "KITTI00": {
+      "profile": "kitti",
+      "frames": 4541,
+      "imu_samples": 45692,
+      "sha256": {
+        "cam0/data.csv": "09ce139db28e00234872e55ca764ce3762614f5e448b31b75d01d6bdd5928060",
+        "cam0/sensor.yaml": "4c0440ecef6d38b97adad22f41f75c8d1aa5073c729271ae544cb146d6965505",
+        "imu0/data.csv": "09da7a3db6c77ae9369b7ebd9140397c8ae9af19a6e53b2bc0777a5ca172d087",
+        "imu0/sensor.yaml": "e26d6ffd43e648bbcd424465158f0b2db1995ec8eb437d9cf8e9a6cc14b083e3",
+        "state_groundtruth_estimate0/data.csv": "d0d8cf43027fcfa43794240f4c3646375ba896468a86c4c391d0595a4f06d3db",
+        "state_groundtruth_estimate0/sensor.yaml": "9cf3c02e2d64928ca9f50f78c188012cc148785f99d370a92d23420ac42c2c1f"
+      }
+    }
+  },
+  "profiles": {
+    "pinhole": {
+      "base": "config/vislam-accuracy-mono.yaml",
+      "base_sha256": "33e27e971d293b572a41bbdc69b2c712559c0a3d8596fb5d84edab5e1803e598",
+      "args": [
+        "--euroc-dir",
+        "MAV0",
+        "--image-mode",
+        "auto",
+        "--monocular",
+        "--features",
+        "320",
+        "--cv-threads",
+        "1",
+        "--backend-threads",
+        "1",
+        "--ba-window",
+        "8",
+        "--ba-iterations",
+        "4",
+        "--visual-sigma",
+        "0.5",
+        "--loop-features",
+        "500",
+        "--async-loop-keyframe-stride",
+        "1",
+        "--loop-model",
+        "auto",
+        "--history-mode",
+        "async",
+        "--async-loop-max-queue-wait-ms",
+        "0",
+        "--profile-frontend",
+        "--record-online-odometry",
+        "--no-gui",
+        "--imu",
+        "--imu-solver",
+        "multiview",
+        "--imu-rounds",
+        "1",
+        "--global-iterations",
+        "10",
+        "--gnss",
+        "off",
+        "--config",
+        "CONFIG",
+        "--output",
+        "OUT"
+      ],
+      "settings": {
+        "fixed": {
+          "overrides": {},
+          "sha256": "33e27e971d293b572a41bbdc69b2c712559c0a3d8596fb5d84edab5e1803e598"
+        },
+        "rig": {
+          "overrides": {
+            "online_calibration": "true",
+            "estimate_extrinsic_rotation": "true",
+            "estimate_extrinsic_translation": "true"
+          },
+          "sha256": "8ec2f30fdad54cbc2d5eb56593f99071b6b51d02b0d08419d222bc09ed59cbde"
+        },
+        "clock": {
+          "overrides": {
+            "online_calibration": "true",
+            "estimate_time_offset": "true"
+          },
+          "sha256": "d492ed5746a7882f41c7dc5b49a058f02f6d1e6cc79ff629acd03f0ca75a9b5b"
+        },
+        "joint": {
+          "overrides": {
+            "online_calibration": "true",
+            "estimate_time_offset": "true",
+            "estimate_extrinsic_rotation": "true",
+            "estimate_extrinsic_translation": "true"
+          },
+          "sha256": "6733d467d4c489cddad526e56e691ebc667c32c7e773baabfa57c72b8fc4c376"
+        }
+      }
+    },
+    "fisheye": {
+      "base": "config/vislam-accuracy-fisheye-mono.yaml",
+      "base_sha256": "0a7b6ad711b283fe534d2e04c9dacfbe18d1113092f6165ce898d6ce0f457a5f",
+      "args": [
+        "--euroc-dir",
+        "MAV0",
+        "--image-mode",
+        "auto",
+        "--monocular",
+        "--features",
+        "320",
+        "--cv-threads",
+        "2",
+        "--backend-threads",
+        "2",
+        "--ba-window",
+        "8",
+        "--ba-iterations",
+        "4",
+        "--visual-sigma",
+        "0.5",
+        "--loop-features",
+        "500",
+        "--async-loop-keyframe-stride",
+        "1",
+        "--loop-model",
+        "auto",
+        "--history-mode",
+        "async",
+        "--async-loop-max-queue-wait-ms",
+        "0",
+        "--profile-frontend",
+        "--record-online-odometry",
+        "--no-gui",
+        "--imu",
+        "--imu-solver",
+        "multiview",
+        "--imu-rounds",
+        "1",
+        "--global-iterations",
+        "10",
+        "--gnss",
+        "off",
+        "--config",
+        "CONFIG",
+        "--output",
+        "OUT"
+      ],
+      "settings": {
+        "fixed": {
+          "overrides": {},
+          "sha256": "0a7b6ad711b283fe534d2e04c9dacfbe18d1113092f6165ce898d6ce0f457a5f"
+        },
+        "axis_fixed": {
+          "overrides": {
+            "multiview_gyro_rotation_sigma_rad": "0.0"
+          },
+          "sha256": "9830ed97c3eca0e2d5c7147c4fbfa2e15e81e2f1970cf677bc447c892452352d"
+        },
+        "rig": {
+          "overrides": {
+            "multiview_gyro_rotation_sigma_rad": "0.0",
+            "online_calibration": "true",
+            "estimate_extrinsic_rotation": "true",
+            "estimate_extrinsic_translation": "true"
+          },
+          "sha256": "e82614b077ea168fb1305d1d5fc6f40b46f2187705b54f5053397dd1ca9461c1"
+        },
+        "clock": {
+          "overrides": {
+            "multiview_gyro_rotation_sigma_rad": "0.0",
+            "online_calibration": "true",
+            "estimate_time_offset": "true"
+          },
+          "sha256": "fa658d5e0948c7635978fbb94907c1c9045ef238a3f2e5667342ca99f7b8f632"
+        },
+        "joint": {
+          "overrides": {
+            "multiview_gyro_rotation_sigma_rad": "0.0",
+            "online_calibration": "true",
+            "estimate_time_offset": "true",
+            "estimate_extrinsic_rotation": "true",
+            "estimate_extrinsic_translation": "true"
+          },
+          "sha256": "3526f592c8bac8f7879ce8c4389e68cc80a43d157c23fa46c8674698cf7681b1"
+        }
+      }
+    },
+    "kitti": {
+      "base": "config/kitti00-vio.yaml",
+      "base_sha256": "3b0eb1feb77b59cb8aca28591e97c90cb8d05de8f3112cdc1ba23829aeab9b89",
+      "args": [
+        "--euroc-dir",
+        "MAV0",
+        "--image-mode",
+        "auto",
+        "--monocular",
+        "--features",
+        "850",
+        "--no-realtime-priority",
+        "--tracking-max-observations",
+        "450",
+        "--local-ba-max-points",
+        "1800",
+        "--local-ba-max-observations",
+        "12000",
+        "--cv-threads",
+        "2",
+        "--backend-threads",
+        "1",
+        "--ba-window",
+        "7",
+        "--ba-iterations",
+        "5",
+        "--visual-sigma",
+        "0.5",
+        "--loop-features",
+        "500",
+        "--async-loop-keyframe-stride",
+        "1",
+        "--loop-model",
+        "off",
+        "--history-mode",
+        "sync",
+        "--async-loop-max-queue-wait-ms",
+        "0",
+        "--profile-frontend",
+        "--record-online-odometry",
+        "--no-gui",
+        "--gnss",
+        "off",
+        "--config",
+        "CONFIG",
+        "--output",
+        "OUT"
+      ],
+      "settings": {
+        "fixed": {
+          "overrides": {
+            "estimate_time_offset": "false"
+          },
+          "sha256": "722ffdda132f54eb9b4d2a820c7c294bbe2b3202d7039cf43864afbda0e4a71f"
+        },
+        "rig": {
+          "overrides": {
+            "estimate_time_offset": "false",
+            "online_calibration": "true",
+            "estimate_extrinsic_rotation": "true",
+            "estimate_extrinsic_translation": "true"
+          },
+          "sha256": "25b51777b7e7f782283fed1b105d8c487757b7159820c36a825c116638094933"
+        },
+        "clock": {
+          "overrides": {
+            "online_calibration": "true"
+          },
+          "sha256": "210e9bf557e1e3fdf5369cab87caa9dfd669af8180416397f69a6f4e8808173a"
+        },
+        "joint": {
+          "overrides": {
+            "online_calibration": "true",
+            "estimate_extrinsic_rotation": "true",
+            "estimate_extrinsic_translation": "true"
+          },
+          "sha256": "91b0bda154296f2b404b3a50ea6424589b91221a30bac404e6aaca35b69a869b"
+        }
+      }
+    }
+  }
+}
