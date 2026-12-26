@@ -1,6 +1,8 @@
 #ifndef TIGER_VSLAM_VISLAM_HISTORY_H_
 #define TIGER_VSLAM_VISLAM_HISTORY_H_
+#include <array>
 #include <iosfwd>
+#include <optional>
 
 #include "tiger_vslam/vislam_calibration.h"
 #include "tiger_vslam/metric_loop.h"
@@ -15,6 +17,16 @@ inline constexpr double kMonoAccelSigma = .08;  // m/s²
 bool RejectAccelSeed(const Bias& bias);
 
 bool SignificantDepthChange(double ratio, bool refitted, double accel_step);
+// A short start cannot fully separate tilt from horizontal accelerometer
+// bias. Only allow the first longer metric fit to replace that prior if
+// the change in measured specific force agrees with the change in tilt.
+inline bool ConsistentStartupBias(double tilt, double accel, double mismatch) {
+  return tilt >= .004 && tilt < .035 && accel >= kMonoAccelSigma &&
+         accel < 3. * kMonoAccelSigma && mismatch < .75 * accel;
+}
+
+std::optional<double> StableDepthRatio(std::array<double, 3> ratios, size_t views,
+                                       size_t supported, bool async_rs);
 
 struct HistorySchedule {
   size_t capacity = 56;

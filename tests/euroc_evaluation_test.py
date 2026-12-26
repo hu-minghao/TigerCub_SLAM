@@ -1,6 +1,7 @@
 """Regression checks for coordinate conversion, metrics and honest coverage."""
 
 import csv
+import json
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -54,6 +55,25 @@ class EvaluationTest(unittest.TestCase):
                 writer.writerow([self.times[i], *positions[i],
                                  *EVALUATOR.rotation_from_matrix(rotations[i]).as_quat(), int(i != invalid)])
         return path
+
+    def test_input_rate_coverage(self):
+        ids = range(0, len(self.times), 2)
+        manifest = dict(image_rate_hz=10, frames=len(ids), completed=True)
+        (self.dataset / "run.json").write_text(json.dumps(manifest))
+        path = self.dataset / "image_selection.csv"
+        with path.open("w") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["frame", "source_frame", "timestamp_ns"])
+            writer.writerows((k, i, self.times[i]) for k, i in enumerate(ids))
+        trajectory = self.trajectory(ids)
+        result = EVALUATOR.evaluate(self.dataset, trajectory, adjacent_interval_ns=100_000_000)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["expected_frames"], len(ids))
+        self.assertFalse(EVALUATOR.evaluate(
+            self.dataset, self.trajectory(ids[:-1]), adjacent_interval_ns=100_000_000)["complete"])
+        path.write_text(path.read_text().replace("1,2,", "1,3,"))
+        with self.assertRaisesRegex(ValueError, "Incorrect input"):
+            EVALUATOR.evaluate(self.dataset, trajectory, adjacent_interval_ns=100_000_000)
 
     def test_extrinsic_and_global_rigid_transform(self):
         alignment = EVALUATOR.matrix(Rotation.from_euler("xyz", [31, -16, 72], degrees=True))

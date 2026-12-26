@@ -58,7 +58,8 @@ int RunEuroc(int argc, char** argv) {
   bool gvins = false;
   std::optional<std::string> gnss_map;
   std::optional<std::filesystem::path> backend_config;
-  std::optional<bool> gui, async_history;
+  std::optional<bool> gui, async_history, track_outliers;
+  std::optional<double> image_rate_hz;
   StereoFolderInput folders;
   std::filesystem::path calibration, imu_root;
   bool mode_explicit = false, auto_mode = false;
@@ -114,6 +115,13 @@ int RunEuroc(int argc, char** argv) {
              "--no-realtime-priority "
              "--gui --no-gui "
              "--monocular  Monocular frontend (EuRoC cam0, metric with VI)\n"
+             "  --rolling-shutter | --no-rolling-shutter  Gyro row correction\n"
+             "  --rs-row-delay-us US --rs-time-offset-ms MS  Prepared image timing\n"
+             "  --track-ray-check | --no-track-ray-check  Temporal ray filter\n"
+             "  --track-ray-imu | --no-track-ray-imu  Gyro or visual rotation\n"
+             "  --track-ray-threshold-deg DEG --track-ray-window-s SEC\n"
+             "  --image-rate-hz HZ  Limit camera inputs on sensor time (0 keeps all)\n"
+             "  --track-outliers | --no-track-outliers  Screen gyro-compensated tracks before PnP\n"
              "  --baseline --dense-local-ba "
              "--anchor-tracking --lk-orb-check --no-lk-orb-check --lk-orb-threshold BITS "
              "--multiview --model-multiview --photometric-stereo "
@@ -153,6 +161,8 @@ int RunEuroc(int argc, char** argv) {
       return 0;
     }
     if (arg == "--baseline") {
+      config.rolling_shutter = false;
+      config.track_ray_check = false;
       config.realtime_priority = false;
       config.anchor_tracking = false;
       config.multiview_triangulation = false;
@@ -400,6 +410,28 @@ int RunEuroc(int argc, char** argv) {
       config.online_vislam = PreintegrationMethod::kTangent;
     else if (arg == "--vislam-midpoint")
       config.online_vislam = PreintegrationMethod::kMidpoint;
+    else if (arg == "--image-rate-hz") {
+      const auto rate = value();
+      size_t used = 0;
+      image_rate_hz = std::stod(rate, &used);
+      if (used != rate.size()) throw std::invalid_argument("Invalid --image-rate-hz");
+    }
+    else if (arg == "--track-outliers" || arg == "--no-track-outliers")
+      track_outliers = arg == "--track-outliers";
+    else if (arg == "--rolling-shutter" || arg == "--no-rolling-shutter")
+      config.rolling_shutter = arg == "--rolling-shutter";
+    else if (arg == "--rs-row-delay-us")
+      config.rolling_shutter_row_delay_s = std::stod(value()) * 1e-6;
+    else if (arg == "--rs-time-offset-ms")
+      config.rolling_shutter_time_offset_s = std::stod(value()) * 1e-3;
+    else if (arg == "--track-ray-check" || arg == "--no-track-ray-check")
+      config.track_ray_check = arg == "--track-ray-check";
+    else if (arg == "--track-ray-imu" || arg == "--no-track-ray-imu")
+      config.track_ray_use_imu = arg == "--track-ray-imu";
+    else if (arg == "--track-ray-threshold-deg")
+      config.track_ray_threshold_deg = std::stod(value());
+    else if (arg == "--track-ray-window-s")
+      config.track_ray_window_s = std::stod(value());
     else if (arg == "--offline-imu")
       offline_imu = true;
     else if (arg == "--vislam-solve-budget-ms")
@@ -518,6 +550,8 @@ int RunEuroc(int argc, char** argv) {
         config.gnss_dir.empty() ? dataset / "gnss0" : config.gnss_dir);
   }
   if (async_history) config.async_history = *async_history;
+  if (image_rate_hz) config.image_rate_hz = *image_rate_hz;
+  if (track_outliers) config.track_outliers = *track_outliers;
   if (accel_noise_override) config.imu_noise_scale = *accel_noise_override;
   if (offset_override) config.camera_imu_offset_s = *offset_override;
   config = ValidateStereoPipelineConfig(config);
@@ -596,6 +630,10 @@ int RunEuroc(int argc, char** argv) {
               << (!config.online_vislam ? "disabled"
                   : *config.online_vislam == PreintegrationMethod::kTangent
                       ? "tangent" : "midpoint")
+              << " rolling_shutter=" << (*config.rolling_shutter ? "true" : "false")
+              << " track_ray_check=" << (*config.track_ray_check ? "true" : "false")
+              << " image_rate_hz=" << config.image_rate_hz
+              << " track_outliers=" << (config.track_outliers ? "true" : "false")
               << '\n';
     return 0;
   }

@@ -4,6 +4,8 @@
 #include <ceres/rotation.h>
 
 #include <Eigen/Geometry>
+
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -16,22 +18,49 @@ namespace keyframe {
 namespace {
 // q maps the body into the world. A left increment around world +Z
 // preserves q^-1 * g for every node, including vertical camera views.
-class YawParameterization final : public ceres::LocalParameterization {
+class YawParameterization final : public ceres_compat::CustomParameterization {
  public:
+#if TIGER_CERES_HAS_MANIFOLD
+  int AmbientSize() const override { return 4; }
+  int TangentSize() const override { return 1; }
+  bool PlusJacobian(const double* q, double* j) const override {
+    Jacobian(q, j);
+    return true;
+  }
+  bool Minus(const double* y, const double* x, double* delta) const override {
+    const double inverse[4] = {x[0], -x[1], -x[2], -x[3]};
+    double relative[4];
+    ceres::QuaternionProduct(y, inverse, relative);
+    delta[0] = 2. * std::atan2(relative[3], relative[0]);
+    return true;
+  }
+  bool MinusJacobian(const double* q, double* j) const override {
+    // The yaw tangent of a unit quaternion has norm 1/2.
+    Jacobian(q, j);
+    for (int i = 0; i < 4; ++i) j[i] *= 4.;
+    return true;
+  }
+#else
   int GlobalSize() const override { return 4; }
   int LocalSize() const override { return 1; }
+  bool ComputeJacobian(const double* q, double* j) const override {
+    Jacobian(q, j);
+    return true;
+  }
+#endif
   bool Plus(const double* q, const double* delta, double* output) const override {
     const double h = .5 * delta[0];
     const double yaw[4] = {std::cos(h), 0., 0., std::sin(h)};
     ceres::QuaternionProduct(yaw, q, output);
     return true;
   }
-  bool ComputeJacobian(const double* q, double* j) const override {
+
+ private:
+  static void Jacobian(const double* q, double* j) {
     j[0] = -.5 * q[3];
     j[1] = -.5 * q[2];
     j[2] =  .5 * q[1];
     j[3] =  .5 * q[0];
-    return true;
   }
 };
 
@@ -250,12 +279,11 @@ StereoPoseGraphResult SolvePoseGraph(
   ceres::Problem problem;
   for (auto& node : nodes) {
     problem.AddParameterBlock(node.center.data(), 3);
-    ceres::LocalParameterization* rotation;
-    if (model == LoopModel::kGravity4DoF)
-      rotation = new YawParameterization;
-    else
-      rotation = new ceres::QuaternionParameterization;
-    problem.AddParameterBlock(node.camera_to_world.data(), 4, rotation);
+    problem.AddParameterBlock(node.camera_to_world.data(), 4);
+    ceres_compat::SetManifold(
+        problem, node.camera_to_world.data(),
+        model == LoopModel::kGravity4DoF ? new YawParameterization
+                                         : ceres_compat::Quaternion());
   }
   for (const auto& edge : edges) {
     Matrix3 rotation = edge.measurement.rotation;

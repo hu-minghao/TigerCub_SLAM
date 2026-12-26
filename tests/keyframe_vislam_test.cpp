@@ -484,6 +484,18 @@ void GravityWindow(PreintegrationMethod method, size_t recent = 0) {
 void PlaybackTest(const std::filesystem::path& dir) {
   ImuData imu(dir);
   constexpr int64_t start = 1000000000, tick = 5000000;
+  {
+    // Pacing before the metric anchor is based on camera time and must
+    // never fabricate an IMU publication, even with lookahead enabled.
+    ImuPlayback warm(imu, {}, {}, {}, ImuPlayback::ClockPolicy::kImageSynchronized);
+    const auto first = std::chrono::steady_clock::now();
+    warm.WaitForImage(start, start + 20 * tick, true);
+    warm.WaitForImage(start + 6 * tick, start + 24 * tick, true);
+    Check(std::chrono::steady_clock::now() - first >= std::chrono::milliseconds(29) &&
+              !warm.HasReached(start) && !warm.Latest(),
+          "Rate-limited VI replay ran ahead during startup");
+    warm.Stop();
+  }
   State state;
   const Matrix3 r = Eigen::AngleAxisd(.4, Vector3::UnitZ()).toRotationMatrix();
   state.SetPose(r, {1, 0, 0});
@@ -678,6 +690,56 @@ void IndependentClock(const std::filesystem::path& dir) {
             received.size() == 1202 && !received.back().InertialOnly() &&
             received.back().odom_from_body.translation.norm() < 1e-8,
         "Long delay lost history, duplicated publication or failed to recover");
+}
+
+void ShortVerticalBias(const std::filesystem::path& dir) {
+  std::filesystem::create_directories(dir / "imu0");
+  std::ofstream(dir / "imu0/sensor.yaml")
+      << "T_BS: [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]\n"
+      << "gyroscope_noise_density: .005\naccelerometer_noise_density: .01\n"
+      << "gyroscope_random_walk: .000004\naccelerometer_random_walk: .0002\n";
+  // One horizontal acceleration cycle with no body rotation. The fixed
+  // gravity magnitude constrains only vertical accelerometer bias.
+  Bias bias = Bias::Zero();
+  bias[5] = .09;
+  constexpr double scale = .08;
+  std::ofstream csv(dir / "imu0/data.csv");
+  csv << std::setprecision(16);
+  for (int k = 0; k <= 180; ++k)
+    csv << 1000000000LL + k * 5000000LL << ",0,0,0,"
+        << .7 * std::sin(2 * CV_PI * k / 180.) << ",0," << -9.81 + bias[5] << '\n';
+  csv.close();
+  const ImuData imu(dir);
+  std::vector<StereoFrame> poses(19);
+  State state;
+  for (size_t i = 0; i < poses.size(); ++i) {
+    const int64_t stamp = 1000000000LL + i * 50000000LL;
+    poses[i].timestamp = stamp;
+    if (i)
+      state = Propagate(state, TangentPreintegrate(
+          imu.Between(stamp - 50000000, stamp), imu.noise(), bias),
+          VislamWindow::Gravity());
+    poses[i].pose.translation = -state.Position() / scale;
+  }
+  StereoConfig config;
+  config.monocular = true;
+  config.online_vislam = PreintegrationMethod::kTangent;
+  config.estimate_imu_extrinsics = false;
+  config.estimate_time_offset = false;
+  config.mono_scale_excitation_floor = .01;
+  config.mono_scale_residual_factor = 2.;
+  ScaleDiagnostics fit;
+  const auto solution = Calibrate(poses, imu, config, CameraPose{},
+                                  CalibrationMode::kMonocularShort, &fit);
+  Check(solution && solution->scale_observable && fit.accel_rank == 1 &&
+            std::abs(solution->scale / scale - 1) < .02 &&
+            (solution->bias - bias).norm() < .01 && fit.residual_m < .001,
+        "Short fit must separate vertical bias from horizontal motion");
+  for (auto& pose : poses) pose.pose.translation.setZero();
+  const auto degenerate = Calibrate(poses, imu, config, CameraPose{},
+                                    CalibrationMode::kMonocularShort);
+  Check(degenerate && !degenerate->scale_observable,
+        "Vertical bias alone must not make scale observable");
 }
 
 void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
@@ -902,6 +964,21 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
     Check(moving_result && long_fit.required_m >= .12 &&
               (dynamic || !moving_result->scale_observable),
           "Moving-start calibration needs a minimum independent displacement");
+    auto short_config = monocular;
+    short_config.mono_scale_excitation_floor = .01;
+    short_config.mono_scale_residual_factor = 2.;
+    std::vector<StereoFrame> short_span(visual.begin(), visual.begin() + 19);
+    const auto short_fit = Calibrate(short_span, imu, short_config, bc,
+                                     CalibrationMode::kMonocularShort, &fit);
+    Check(short_fit && short_fit->scale_observable == dynamic &&
+              short_fit->offset_ns == 4000000 &&
+              short_fit->body_from_camera.rotation == bc.rotation &&
+              short_fit->body_from_camera.translation == bc.translation,
+          "Short alignment must keep the supplied clock and rig and reject rest");
+    if (dynamic)
+      Check(std::abs(short_fit->scale / scale - 1.) < .06 &&
+                std::abs(short_fit->gravity_local.norm() - 9.81) < .01,
+            "Incorrect short-window metric scale or gravity");
     if (dynamic) {
       Check(std::abs(aligned->scale / scale - 1.) < .03 &&
                 (aligned->gravity_local - VislamWindow::Gravity()).norm() < .1 &&
@@ -917,6 +994,11 @@ void CalibrationTest(const std::filesystem::path& dir, bool dynamic) {
             "Constant velocity was counted as independent displacement");
       Check(uniform && !uniform->scale_observable,
             "Constant velocity cannot identify monocular scale");
+      visual.resize(19);
+      const auto short_uniform = Calibrate(visual, imu, short_config, bc,
+                                            CalibrationMode::kMonocularShort, &fit);
+      Check(short_uniform && !short_uniform->scale_observable,
+            "A short constant-velocity interval cannot identify scale");
     }
   }
   if (dynamic) {
@@ -1169,6 +1251,7 @@ int main(int argc, char** argv) {
     StereoPitchTest();
     RevisitTest();
     RecentProjectionTest();
+    ShortVerticalBias(std::filesystem::path(argv[1]) / "short_bias");
     CalibrationTest(argv[1], false);
     PlaybackTest(argv[1]);
     IndependentClock(argv[1]);

@@ -706,7 +706,8 @@ def compare(dataset, directory, frontend, max_frames=None, online=False):
     info = json.loads(manifest.read_text()) if manifest.exists() else {}
     mono_vi = info.get("mode") == "monocular" and info.get("online_vislam")
     cam0 = sensor_times(dataset, "cam0")
-    pairs = (cam0 if mono_vi else np.intersect1d(cam0, sensor_times(dataset, "cam1")))[:max_frames]
+    pairs = cam0 if mono_vi else np.intersect1d(cam0, sensor_times(dataset, "cam1"))
+    pairs = evaluate_euroc.selected_camera_times(pairs, directory, info, max_frames)
     times, positions, _, valid, _ = evaluate_euroc.read_estimates(path)
     result = {
         "run": directory.name,
@@ -743,11 +744,13 @@ def compare(dataset, directory, frontend, max_frames=None, online=False):
         anchor = int(seed.get("anchor_frame", 0))
         history = int(seed.get("verified_history", 0))
         gyro_seed = seed.get("model") == "gyro"
+        flow_seed = (info.get("mono_fast_init") and seed.get("flow_seed")
+                     and seed.get("model") == "gyro_flow")
         if gyro_seed:
             bias = np.asarray(seed.get("gyro_bias", []), dtype=float)
             if bias.shape != (3,) or not np.isfinite(bias).all() or np.linalg.norm(bias) > .3:
                 raise ValueError("Invalid gyro seed bias")
-        if not 0 <= anchor < first_frame - 1 or (anchor and not gyro_seed):
+        if not 0 <= anchor < first_frame - 1 or (anchor and not (gyro_seed or flow_seed)):
             raise ValueError("Invalid monocular initialization anchor")
         if not 0 <= history <= min(16, first_frame - anchor - 2) or (
                 history and not (gyro_seed or
@@ -755,8 +758,8 @@ def compare(dataset, directory, frontend, max_frames=None, online=False):
             raise ValueError("Invalid monocular initialization history")
         # Only final exports include the contiguous verified prefix. The
         # synchronization log still starts one frame after the second seed.
-        expected = (pairs[begin:] if online else
-                    np.r_[pairs[anchor:anchor+1], pairs[first_frame-1-history:]])
+        expected = (pairs[begin:] if online else evaluate_euroc.monocular_terminal_times(
+            directory, pairs, anchor, first_frame - 1 - history, first_frame - 1))
         result.pop("stereo_pairs")
         result.pop("stereo_coverage")
         result.update(cam0_frames=len(pairs), metric_start_frame=begin,

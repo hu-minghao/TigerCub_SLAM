@@ -518,6 +518,10 @@ def run(exe, demo, root):
     solved = rows(batch / "inertial_states.csv")
     body = rows(batch / "trajectory_imu.csv")
     assert len(solved) == len(body) == 70
+    report = (batch / "inertial_solver_round_0.txt").read_text().splitlines()
+    observations = sum(int(row["observations"]) for row in rows(batch / "trajectory.csv"))
+    assert "VI states: 70" in report and "IMU intervals: 69" in report
+    assert observations > 0 and f"Visual observations: {observations}" in report
     for s, p in zip(solved, body):
         assert s["timestamp_ns"] == p["timestamp_ns"]
         assert [float(s[k]) for k in ("gx", "gy", "gz")] == [0., 0., 9.81]

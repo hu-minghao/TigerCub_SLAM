@@ -132,7 +132,9 @@ estimate_extrinsic_translation: false
 ./scripts/run_vislam_gui.sh --monocular --fast-init "$HOME/data/euroc/MH_01_easy/mav0"
 ```
 
-配置项 `mono_fast_init` 默认关闭，仅支持针孔单目 VI。开启时，在第 5 至 40 帧间用首帧角点和往返 LK 匹配估计本质矩阵。要求至少 65 个三角化点、占匹配数至少 55%、中位视差至少 1.25°，且经后续 6 帧 PnP 验证保留约四分之三。检查失败时回到原来的 ORB 两视图搜索。成功时将初始中位深度归一到 10 个视觉地图单位，平移和 XYZ 同比例调整。这个选择用于适配现有建点距离门限，米制尺度仍由惯性对齐确定。
+基础配置 [vislam-mono.yaml](../../config/vislam-mono.yaml) 默认关闭 `mono_fast_init`。下面的参数针对 MH_01 针孔单目 VI。[WorldCode 鱼眼单目](../getting-started/worldcode.md) 也开启了该选项，使用陀螺仪辅助的视觉启动和独立的短窗对齐条件。
+
+针孔单目快速启动时，在第 5 至 40 帧间用首帧角点和往返 LK 匹配估计本质矩阵。要求至少 65 个三角化点、占匹配数至少 55%、中位视差至少 1.25°，且经后续 6 帧 PnP 验证保留约四分之三。检查失败时回到原来的 ORB 两视图搜索。成功时将初始中位深度归一到 10 个视觉地图单位，平移和 XYZ 同比例调整。这个选择用于适配现有建点距离门限，米制尺度仍由惯性对齐确定。
 
 从第二个建图帧向前回跟至多 16 张图像，每帧 PnP 至少保留 30 个内点，遇到第一次失败即停止。通过验证的普通帧以 `mono_verified` 写入视觉地图，参与启动时的运动估计。`monocular_initialization.json` 的 `flow_seed` 和 `verified_history` 分别记录实际采用的种子来源及回跟帧数。不会给未验证的图像插值，也不会回填在线米制里程计。启动仍要求至少 41 个位姿和约两秒可观测运动，并复核相邻两次对齐结果。
 

@@ -54,6 +54,27 @@ with TemporaryDirectory() as temp:
     write_rows(tiger / "online_poses.csv",
                [["timestamp_ns", "session_id", *headers]] +
                [[a, 1 + int(a >= t[40]), *p, *p] for a, p in zip(t, poses)])
+    # A complete timestamp-selected mission should not be mistaken for a
+    # truncated replay. The logger must prove which exposures were selected.
+    selected = root / "sampled"
+    selected.mkdir()
+    (selected / "run.json").write_text(json.dumps(dict(
+        manifest, image_rate_hz=10., frames=len(t[::2]), inertial_ba=False)))
+    write_rows(selected / "image_selection.csv",
+               [["frame", "source_frame", "timestamp_ns"]] +
+               [[i, 2 * i, a] for i, a in enumerate(t[::2])])
+    write_rows(selected / "online_poses.csv",
+               [["timestamp_ns", "session_id", *headers]] +
+               [[a, 1, *p, *p] for a, p in zip(t[::2], poses[::2])])
+    assert compare(root, [selected], [])["online"]["samples"] == len(t[::2])
+    (selected / "run.json").write_text(json.dumps(dict(
+        manifest, image_rate_hz=10., frames=len(t[::2]))))
+    try:
+        compare(root, [selected, tiger], [])
+    except ValueError as error:
+        assert "selected camera" in str(error)
+    else:
+        raise AssertionError("Mixed exposure sets compared without a warning")
     # An independent 10% scale error must survive rigid-body alignment.
     np.savetxt(orb / "f_live.txt", np.c_[t, xyz * 1.1, r.as_quat()])
     tbc = np.eye(4)
@@ -399,9 +420,46 @@ with TemporaryDirectory() as tmp:
     assert "--offline-imu" not in cmd
     assert cmd[cmd.index("--imu-solver") + 1] == "multiview"
     assert cmd[cmd.index("--config") + 1].endswith("vislam-accuracy-mono.yaml")
+    # CPU-only WorldCode mono avoids the first ORB driver's cold start.
+    # Leave stereo, synchronous processing and explicit runtime choices alone.
+    runtime_probe = root / "print runtime"
+    runtime_probe.write_text('#!/bin/bash\necho "${OPENCV_OPENCL_RUNTIME-unset}"\n')
+    runtime_probe.chmod(0o755)
+    probe_env = dict(env, TIGER_VSLAM_BIN=str(runtime_probe))
+    probe_env.pop("OPENCV_OPENCL_RUNTIME", None)
+    for flags, expected in ((["--monocular"], "disabled"), ([], "unset"),
+                            (["--monocular", "--history-mode", "sync"], "unset"),
+                            (["--monocular", "--no-realtime-priority"], "unset")):
+        probe = [runner, "--check-config", "--worldcode", *flags, data, check_out]
+        assert subprocess.check_output(probe, env=probe_env, text=True).strip() == expected
+    probe_env["OPENCV_OPENCL_RUNTIME"] = "explicit-runtime"
+    assert subprocess.check_output([*check_args, "--worldcode", data, check_out],
+                                   env=probe_env, text=True).strip() == "explicit-runtime"
     invalid = subprocess.run([*check_args, "--repeat", "2", data, check_out],
                              env=env, capture_output=True)
     assert invalid.returncode == 2 and not check_out.exists()
+    full_budget = subprocess.check_output(
+        [runner, "--monocular", "--offline-imu", "--worldcode", "--rolling-shutter",
+         "--no-realtime-priority", data, check_out], env=env, text=True).splitlines()
+    assert "--no-realtime-priority" in full_budget and "--features" not in full_budget
+    assert "--monocular" in full_budget and "--rolling-shutter" in full_budget
+    for solver in ("sparse", "staged"):
+        options = ["--worldcode", "--offline-imu", "--imu-solver", solver,
+                   "--global-iterations", "25", "--imu-offset-s", "-0.012",
+                   "--rs-row-delay-us", "38.04", "--no-track-ray-check"]
+        cmd = subprocess.check_output([runner, *options, data, check_out],
+                                      env=env, text=True).splitlines()
+        assert cmd[cmd.index("--config") + 1].endswith("vislam-worldcode-fisheye.yaml")
+        assert "--imu" in cmd and "--no-track-ray-check" in cmd
+        for key in ("--imu-solver", "--global-iterations", "--imu-offset-s",
+                    "--rs-row-delay-us"):
+            assert cmd.count(key) == 1
+            assert cmd[cmd.index(key) + 1] == options[options.index(key) + 1]
+    for options in (["--online-only", "--imu-solver", "sparse"],
+                    ["--imu-solver", "typo"], ["--global-iterations", "0"]):
+        invalid = subprocess.run([runner, *options, data, check_out],
+                                 env=env, capture_output=True)
+        assert invalid.returncode == 2
     args = [runner, "--online-only", data, root / "single"]
     cmd = subprocess.check_output(args, env=env, text=True).splitlines()
     assert "--stereo-cycle" in cmd and "--imu" not in cmd and "--imu-solver" not in cmd

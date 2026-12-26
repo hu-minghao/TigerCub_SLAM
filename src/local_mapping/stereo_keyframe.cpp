@@ -37,7 +37,8 @@ size_t StereoKeyframeInserter::CountNear(
       if (observation.right >= 0 && observation.right_y >= 0 &&
           raw_context_->rig().Triangulate(
               {observation.pixel.x, observation.pixel.y},
-              {observation.right, observation.right_y}, .3, 65, point) &&
+              {observation.right, observation.right_y},
+              raw_context_->minLandmarkRange(), 65, point) &&
           point.norm() < near_depth_ - 1e-6)
         ++count;
       continue;

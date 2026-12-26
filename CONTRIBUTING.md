@@ -6,7 +6,7 @@
 - 完整运行命令、输入类型和相机模型。使用公开数据时注明数据集和序列，使用自有数据时可以提供可分享的最小样本。
 - 预期结果、实际行为和相关的 `run.log` 或 `run.json`。提交前请移除日志中的本地私密路径和数据。
 
-提交 Pull Request 时，说明改动和验证结果。按快速开始安装依赖，再准备 Python 3、NumPy 和 SciPy 后，可运行无界面测试。[快速开始](README.md#快速开始)
+提交 Pull Request 时，说明改动和验证结果。按快速开始安装依赖，再准备 Python 3、NumPy、SciPy、Matplotlib、OpenCV Python 和 PyYAML 后，可运行无界面测试。[快速开始](README.md#快速开始)
 
 ```bash
 cmake -S . -B build-test -DCMAKE_PREFIX_PATH="$PWD/_deps/fbow" \

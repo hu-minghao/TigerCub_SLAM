@@ -1,18 +1,48 @@
 #include <algorithm>
 #include <iostream>
+#include <opencv2/imgproc.hpp>
+#include <type_traits>
 
 #include "../src/frontend/vi_stereo_tracks.h"
 #include "keyframe_frontend_fixture.h"
 #include "keyframe_seed_fixture.h"
 #include "tiger_vslam/feature_parallel.h"
+#include "tiger_vslam/fisheye/camera_model.h"
 #include "tiger_vslam/frame_tracker.h"
 #include "tiger_vslam/pose_refinement_internal.h"
 #include "tiger_vslam/raw_stereo_frontend.h"
+#include "tiger_vslam/stereo_camera_rig.h"
+#include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/temporal_orb_appearance.h"
 
 namespace {
 using namespace keyframe;
 using keyframe_test::Check;
+static_assert(std::is_constructible_v<
+                  FrameTracker, Camera, const StereoConfig&, FeatureParallelExecutor*,
+                  std::shared_ptr<const StereoModelContext>,
+                  std::shared_ptr<const StereoFactorFactory>,
+                  std::shared_ptr<const GyroRotation>>,
+              "Tracking must accept the same read-only exposure clock as image correction");
+void RejectWeakForegroundRotation() {
+  StereoFrame frame;
+  frame.observations.resize(20);
+  const CameraPose predicted{Matrix3::Identity(), Vector3::Zero()};
+  frame.pose = predicted;
+  frame.pose.translation.x() = 2.;
+  Check(!WeakRotationConflict(frame, predicted, 75),
+        "A different visual scale cannot cause an angular conflict");
+  frame.pose.rotation = Eigen::AngleAxisd(.09, Vector3::UnitY()).toRotationMatrix();
+  Check(WeakRotationConflict(frame, predicted, 75),
+        "Sparse foreground motion conflicts with the independently propagated rotation");
+  frame.status = "relocalized";
+  Check(!WeakRotationConflict(frame, predicted, 75), "Relocalization can change the map frame");
+  frame.status = "tracking";
+  frame.observations.resize(100);
+  Check(!WeakRotationConflict(frame, predicted, 75),
+        "A well supported solution remains subject to the joint visual gate");
+}
+
 void RetainOnlyVerifiedLeftRays() {
   const std::vector<Observation> before{
       {10, {40, 50}, 35, 50}, {11, {50, 60}, 44, 60}, {12, {60, 70}, 54, 70},
@@ -76,6 +106,176 @@ void InertialSeedsForFastMotion() {
             features.size(),
         "Out-of-view projections must fall back to the visual seed");
 }
+void BackgroundMotion(const StereoFactorFactory& factory, int64_t time) {
+  Check(PreferGyroTranslation(90, 100, 80, .021, .009) &&
+            !PreferGyroTranslation(100, 90, 79, .021, .009) &&
+            !PreferGyroTranslation(90, 100, 79, .021, .009) &&
+            !PreferGyroTranslation(40, 40, 34, .021, .009) &&
+            !PreferGyroTranslation(90, 90, 90, .018, .013) &&
+            !PreferGyroTranslation(90, 90, 90, .030, .015),
+        "A gyro fit must retain visual support and reduce the metric discrepancy");
+  Check(NearTracksDominate(50, 30) && !NearTracksDominate(50, 29) &&
+            !NearTracksDominate(100, 70) && !NearTracksDominate(24, 26),
+        "Only a close majority with scarce distant support needs a retry");
+  Check(NearTracksDominate(53, 28, 7) && !NearTracksDominate(53, 28, 3) &&
+            !NearTracksDominate(53, 26, 7) && !NearTracksDominate(52, 26, 7) &&
+            NearTracksDominate(50, 25, 4),
+        "Use ray rejects to request independent support for a close majority");
+  const auto& model = *factory.geometry()->workingModel();
+  const auto& rig = model.rig();
+  std::vector<SnapshotPoint> points;
+  StereoFrame measured;
+  measured.id = 3;
+  measured.timestamp = time;
+  // 20 distant static landmarks, a stationary close point and a patch
+  // moving by 4 cm. Map units are deliberately different from metres.
+  for (int i = 0; i < 60; ++i) {
+    const double x = (.24 + .13 * (i % 5)) * model.width() + i / 20;
+    const double y = (.26 + .16 * ((i / 5) % 4)) * model.height() + i / 20;
+    Vector3 ray;
+    Check(rig.UnprojectLeft({x, y}, ray), "Background fixture ray");
+    const auto position = (ray * (i < 20 ? 9. : 2.)).eval();
+    points.push_back({i, position});
+    Eigen::Vector2d pixel;
+    Check(rig.ProjectLeft(position + Vector3(i > 20 ? .4 : 0., 0., 0.), pixel),
+          "Background fixture projection");
+    measured.observations.push_back(
+        {i, cv::Point2f(static_cast<float>(pixel.x()), static_cast<float>(pixel.y()))});
+  }
+  ObservationPublisher publisher(factory.session(), factory.geometry(), factory.noise());
+  publisher.Stamp(measured, .01, .01);
+  auto map = LocalMapSnapshot::Create(
+      {factory.session(), 0, 0, -1, 0, "camera", "noise"}, {}, points, {});
+  auto frame = measured;
+  frame.pose.translation.x() = .4;
+  const CameraPose prediction;
+  auto sparse = measured.observations;
+  sparse.erase(sparse.begin(), sparse.begin() + 6);
+  Check(!RetryBackgroundTranslation(frame, true, prediction, .1, sparse, factory, *map) &&
+            frame.pose.translation.x() == .4 && frame.observations.size() == 60,
+        "Insufficient independent depth support must leave PnP untouched");
+  Check(RetryBackgroundTranslation(frame, true, prediction, .1,
+                                   measured.observations, factory, *map) &&
+            frame.pose.Center().norm() < 1.e-4 &&
+            frame.observations.size() == 21 && frame.observations.back().point == 20,
+        "Retry must reject moving pixels and keep static close points");
+  Check(!RetryBackgroundTranslation(frame, true, prediction, .1,
+                                    measured.observations, factory, *map),
+        "Do not replace a pose already supported by the distant pixels");
+}
+void TemporalMeasurementsMustBeDistinct() {
+  StereoFrame pose;
+  pose.observations.resize(40);
+  const CameraPose prediction;
+  pose.pose.translation.x() = .3;
+  Check(!WeakPoseConflict(pose, prediction, .1), "Translation alone requested a retry");
+  pose.pose.rotation = Eigen::AngleAxisd(.02, Vector3::UnitY()).toRotationMatrix();
+  Check(WeakPoseConflict(pose, prediction, .1) && !WeakPoseConflict(pose, prediction, .05) &&
+            !WeakPoseConflict(pose, prediction, 0.),
+        "Compare sparse motion in metres only after scale alignment");
+  pose.observations.resize(50);
+  Check(!WeakPoseConflict(pose, prediction, .1), "Ordinary PnP triggered extra searches");
+  Check(TemporalSearchFor(false, 51, false, true) == TemporalSearch::kCombine &&
+            TemporalSearchFor(false, 0, false, true) == TemporalSearch::kCombine,
+        "Failed PnP must allow recovery even before VI alignment");
+  Check(TemporalSearchFor(true, 15, false, true) == TemporalSearch::kAlternate &&
+            TemporalSearchFor(true, 15, true, true) == TemporalSearch::kCombine,
+        "Keep a sparse visual solution unless recovering from a bridge");
+  Check(TemporalSearchFor(true, 18, true, true) == TemporalSearch::kSingle &&
+            TemporalSearchFor(false, 51, false, false) == TemporalSearch::kAlternate,
+        "Keep the ordinary and synchronous search budgets");
+  const CrossKeyframeMatch a{8, {40, 30}, {75, 75}, 9, {55, 65}};
+  CrossKeyframeMatch b{8, {90, 30}, {95, 75}, 9, {85, 65}};
+  Check(!OverlapsTemporalMatch(a, b), "Separate temporal matches must survive");
+  b.current_pixel = {78, 75};
+  Check(OverlapsTemporalMatch(a, b), "Repeated current measurement counted twice");
+  b.current_pixel = {95, 75};
+  b.support_pixel = {56, 64};
+  Check(OverlapsTemporalMatch(a, b), "Repeated middle measurement counted twice");
+  b.support_pixel = {85, 65};
+  b.host_pixel = {42, 31};
+  Check(OverlapsTemporalMatch(a, b), "Repeated host measurement counted twice");
+  b.host = 7;
+  Check(!OverlapsTemporalMatch(a, b), "Pixel coordinates alone cannot identify a host");
+}
+void RecoverPendingPixels() {
+  auto lens = std::make_shared<fisheye::KannalaBrandt4>(
+      fisheye::KannalaBrandt4({260, 260, 320, 240, .01, -.002, 0, 0, 640, 480}));
+  StereoCameraRig rig(lens, lens, Matrix3::Identity(), Vector3(-.05, 0., 0.));
+  cv::Mat image(480, 640, CV_8U);
+  cv::RNG(93).fill(image, cv::RNG::UNIFORM, 0, 256);
+  cv::GaussianBlur(image, image, {5, 5}, 1.);
+  TemporalPyramids pair;
+  pair.Prepare(image, image.clone());
+  const std::vector<MonoCandidate> pending = {
+      {15, {240, 220}}, {22, {320, 240}}, {39, {390, 225}}, {70, {460, 250}}};
+  TemporalFlowResult flow;
+  flow.forward = {{243, 221}, {}, {}, {}};
+  flow.valid = {1, 0, 0, 0};
+  cv::Mat mask(image.size(), CV_8U, cv::Scalar(255));
+  mask.at<uchar>(225, 390) = 0;
+  std::vector<Observation> dense = {{0, {455, 235}}, {1, {480, 251}}, {2, {499, 213}}};
+  Check(RetryCandidateFlow(rig, pair, {}, .1, mask, dense, pending, flow) == 1 &&
+            flow.forward[0] == cv::Point2f(243, 221) &&
+            cv::norm(flow.forward[1] - pending[1].pixel) < .1 &&
+            flow.valid == std::vector<unsigned char>({1, 1, 0, 0}),
+        "Candidate retry changed existing flow, ignored the mask or overfilled a cell");
+
+  // The texture now moves vertically. A local LK match is photometrically
+  // valid, but incompatible with the independent horizontal camera motion.
+  cv::Mat shifted;
+  const cv::Mat shift = (cv::Mat_<double>(2, 3) << 1., 0., 0., 0., 1., 3.);
+  cv::warpAffine(image, shifted, shift, image.size());
+  pair.Prepare(image, shifted);
+  CameraPose motion;
+  motion.translation.x() = .02;
+  flow.valid[1] = 0;
+  Check(!RetryCandidateFlow(rig, pair, motion, .1, mask, dense, pending, flow) &&
+            !flow.valid[1], "An epipolar conflict must stay rejected");
+}
+void RotationCompensatedRemeasurement() {
+  fisheye::KannalaBrandt4 lens({260, 260, 320, 240, .01, -.002, 0, 0, 640, 480});
+  auto model = std::make_shared<fisheye::KannalaBrandt4>(lens);
+  StereoCameraRig rig(model, model, Matrix3::Identity(), Vector3(-.05, 0., 0.));
+  StereoImages before, after;
+  before.left.create(480, 640, CV_8UC1);
+  cv::RNG rng(88);
+  rng.fill(before.left, cv::RNG::UNIFORM, 0, 256);
+  cv::GaussianBlur(before.left, before.left, {5, 5}, .9);
+  constexpr double angle = .22;
+  const auto rotation = Eigen::AngleAxisd(angle, Vector3::UnitZ()).toRotationMatrix();
+  cv::warpAffine(before.left, after.left,
+                 cv::getRotationMatrix2D({320, 240}, -angle * 180 / CV_PI, 1.),
+                 before.left.size());
+  after.left_mask = cv::Mat(before.left.size(), CV_8U, cv::Scalar(255));
+  std::vector<Observation> source;
+  std::vector<cv::Point2f> seeds, truth;
+  for (int y = 100; y <= 340; y += 40)
+    for (int x = 120; x <= 480; x += 40) {
+      const cv::Point2f p(x, y);
+      const Vector3 v = rotation * Vector3(x - 320, y - 240, 0);
+      source.push_back({static_cast<int>(source.size()), p, p.x - 20, p.y});
+      truth.emplace_back(320 + v.x(), 240 + v.y());
+      seeds.push_back(truth.back() + cv::Point2f(1.4f, -.7f));
+    }
+  cv::circle(after.left_mask, truth[1], 6, 0, -1);
+  seeds[2] = {-1, -1};
+  std::vector<Observation> tracks{{0, truth[0]}};
+  RecoverRotatedTracks(rig, before, after, rotation, source, seeds, tracks, nullptr);
+  Check(tracks.size() >= 50 && tracks.front().pixel == truth[0],
+        "Fast rotation recovery lost texture or replaced a good observation");
+  for (size_t i = 1; i < tracks.size(); ++i) {
+    const auto& o = tracks[i];
+    Check(o.point >= 3 && cv::norm(o.pixel - truth.at(o.point)) < .55 &&
+              o.right < 0 && o.right_y < 0,
+          "Recovery copied a prediction, inherited disparity or ignored the mask");
+  }
+  after.left.setTo(0);
+  tracks.clear();
+  RecoverRotatedTracks(rig, before, after, rotation, source, seeds, tracks, nullptr);
+  Check(tracks.empty(), "No predicted pixel on a blank image is a measurement");
+}
+
 void AppearanceRejectsDrift() {
   cv::Mat initial(120, 160, CV_8UC1), different(initial.size(), initial.type());
   cv::RNG random(17);
@@ -242,6 +442,8 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
   auto factory = std::make_shared<const StereoFactorFactory>(
       reader.camera(), geometry, 7, noise);
   ObservationPublisher publisher(7, geometry, noise);
+  if (mode == StereoImageMode::kRawModel)
+    BackgroundMotion(*factory, reader.timestamps().at(3));
   FrameTracker tracker(
       reader.camera(), config, nullptr,
       mode == StereoImageMode::kRawModel ? reader.model() : nullptr, factory);
@@ -290,6 +492,12 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
     Check(serial.point == parallel.point && serial.pixel == parallel.pixel,
           "Parallel recovery changed a point, pixel, or acceptance order");
   }
+  StereoFrame masked_recovery;
+  const cv::Mat blocked(images.left.size(), CV_8UC1, cv::Scalar(0));
+  parallel_tracker.RecoverMapObservations(masked_recovery, *recovery_map,
+                                          images.left, 0, 1., blocked);
+  Check(masked_recovery.observations.empty(),
+        "Patch recovery reintroduced measurements inside the camera mask");
   auto snapshot = history;
   auto point_snapshot = points;
   FrameTrackingCallbacks callbacks;
@@ -519,8 +727,12 @@ int main(int argc, char** argv) {
     Check(argc == 2, "root required");
     keyframe_test::Fixture(argv[1]);
     cv::setNumThreads(1);
+    RejectWeakForegroundRotation();
     RetainOnlyVerifiedLeftRays();
     InertialSeedsForFastMotion();
+    TemporalMeasurementsMustBeDistinct();
+    RecoverPendingPixels();
+    RotationCompensatedRemeasurement();
     AppearanceRejectsDrift();
     for (auto mode :
          {StereoImageMode::kRawModel, StereoImageMode::kRectified}) {

@@ -8,6 +8,7 @@
 #include <Eigen/QR>
 #include <chrono>
 
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include "tiger_vslam/inertial_residuals.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 #include "tiger_vslam/stereo_model_context.h"
@@ -611,7 +612,8 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
                                     geometry->body_from_camera);
         const double depth = anchor.rotation.col(2).dot(t.position - anchor.translation);
         if (depth > 1e-4)
-          problem.SetParameterization(t.position.data(), new InverseDepth(anchor));
+          ceres_compat::SetManifold(problem, t.position.data(),
+                                    new InverseDepth(anchor));
       }
 #endif
       if (!defer) order->AddElementToGroup(t.position.data(), 0);
@@ -759,19 +761,19 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
   // best baseline falls below the temporal depth gate, give the next
   // joint solve one chance to relinearize before retiring a keyframe.
   // A second overflow forces removal even if tracking is still weak.
-  auto drop = geometry ? SelectRemoval(*geometry) : SelectRemoval({});
+  const auto drop = geometry ? SelectRemoval(*geometry) : SelectRemoval({});
+  const bool drop_keyframe = drop && frames[*drop].keyframe;
   const size_t keys = std::count_if(frames.begin(), frames.end(),
                                    [](const WindowFrame& f) { return f.keyframe; });
-  if (mono && stats.latest_only && drop && frames[*drop].keyframe &&
-      keys == keyframe_capacity + 1 && median_parallax < .01)
-    drop.reset();
+  const bool defer_keyframe = mono && stats.latest_only && drop_keyframe &&
+                              keys == keyframe_capacity + 1 && median_parallax < .01;
   // The incoming frame may fill the ordinary queue while a keyframe
   // eviction is pending. Marginalize both in a single QR update.
   bool excess = mono && frames.size() - keys > kRecentOrdinary &&
-                (!drop || frames[*drop].keyframe);
+                (!drop || drop_keyframe);
   std::vector<size_t> drops;
   for (size_t i = 0; i < frames.size(); ++i) {
-    if (drop && i == *drop) {
+    if (!defer_keyframe && drop == i) {
       dropped_id = frames[i].id;
       drops.push_back(i);
     } else if (!frames[i].keyframe &&

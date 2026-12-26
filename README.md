@@ -113,6 +113,8 @@ cmake --build build-headless --target tiger_vslam -j2
 
 单目视觉惯性的七条全序列对照见 [7ed5b27 单目 VIO 经验报告](docs/benchmarks/mono-vio-7ed5b27/report.md)。报告分别列出在线与终局误差、初始化时刻、逐帧耗时、失跟记录，以及相机外参和时间偏移的估计结果。
 
+ISuit-V3 单目和双目鱼眼可按 [WorldCode 指南](docs/getting-started/worldcode.md)准备带曝光时刻的输入，使用陀螺仪逐行校正、动态射线过滤和[单目快速启动](docs/getting-started/mono-vio-startup.md)。[合并评审](docs/design/worldcode-integration.md)区分新增能力和主线改动，也说明了对 KITTI、GNSS 及全局快门的保护。参阅[合并前后实测](docs/benchmarks/worldcode-merge/report.md)，查看真实录包、模拟逐行曝光、动态遮挡和全局快门对照。
+
 以下结果由本工程 GUI 输出的 `runtime_evaluation.json` 统计。RPE 使用 2 秒帧对的平移/旋转 RMSE；ATE 为轨迹位置误差，真值只参与评估，不进入估计器。
 
 | 数据集 | 相机模型 | 帧数 | ATE | 平移 RPE | 旋转 RPE |

@@ -211,6 +211,7 @@ bool RecoverTrackingPose(
     const std::function<bool(const CameraPose&, const Observation&)>& inlier,
     CameraPose& pose, std::vector<Observation>& inliers) {
   if (!factory.geometry()) return false;
+  const double gate_scale = factory.geometry()->workingModel()->rollingShutter() ? 16. : 4.;
   const int stereo_dimension = factory.kind() == StereoFactorKind::kModelPixel
                                    ? 4 : 3;
   for (const auto* seed : {&frame.pose, pnp}) {
@@ -221,7 +222,7 @@ bool RecoverTrackingPose(
     for (const auto& obs : frame.observations) {
       if (obs.point < 0) continue;
       const int dimension = obs.right < 0 ? 2 : stereo_dimension;
-      const double gate = 4 * factory.noise()->ChiSquareThreshold(dimension);
+      const double gate = gate_scale * factory.noise()->ChiSquareThreshold(dimension);
       double squared;
       if (factory.TrackingResidualSquared(refined, variables, obs,
                                           points[obs.point].position, squared) &&
@@ -357,8 +358,17 @@ bool StereoOptimizer::Track(StereoFrame& frame,
   };
   if (!try_consensus() &&
       !RecoverTrackingPose(*factory_, frame, solved ? &ransac_pose : nullptr,
-                           points, budget_, inlier, pose, accepted))
-    return false;
+                           points, budget_, inlier, pose, accepted)) {
+    if (!factory_->geometry() ||
+        !factory_->geometry()->workingModel()->rollingShutter()) return false;
+    const auto relaxed = [&](const CameraPose& candidate, const Observation& obs) {
+      return obs.point >= 0 && factory_->InlierForValidatedMeasurement(
+          candidate, obs, points[obs.point], 2.5, 4.);
+    };
+    if (!RecoverTrackingPose(*factory_, frame, solved ? &ransac_pose : nullptr,
+                             points, budget_, relaxed, pose, accepted))
+      return false;
+  }
   if (diagnostics)
     diagnostics->refined_inliers = static_cast<int>(accepted.size());
   accepted.insert(accepted.end(), candidates.begin(), candidates.end());

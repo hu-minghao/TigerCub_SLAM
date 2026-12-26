@@ -71,6 +71,7 @@ FrameCommitDecision PrepareFrameCommit(
         {images.left_exposure_seconds, images.right_exposure_seconds}, {}};
     if (config.monocular || config.cross_keyframe_landmarks.value_or(false))
       proposal.candidates = frontend.monoCandidates();
+    if (config.monocular) proposal.temporal_matches = tracked.temporal_matches;
     decision.keyframe = std::move(proposal);
   }
   // A requested promotion can still fail after stereo seed validation.

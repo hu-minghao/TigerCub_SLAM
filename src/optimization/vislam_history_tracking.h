@@ -36,6 +36,7 @@ State TrackMetric(const ViewProjection& camera, const State& prediction,
                   const std::unordered_map<int, Vector3>& points,
                   const StereoFrame& frame, const State& fallback,
                   HistoryTracking* tracking = nullptr,
-                  const TrackingPairs* pairs = nullptr);
+                  const TrackingPairs* pairs = nullptr,
+                  double max_inertial_s = 1.5);
 }  // namespace keyframe::inertial
 #endif

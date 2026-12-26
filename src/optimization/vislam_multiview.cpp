@@ -7,6 +7,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include "tiger_vslam/depth_loss.h"
 #include "tiger_vslam/inertial_residuals.h"
 #include "tiger_vslam/stereo_factor_factory.h"
@@ -19,6 +20,8 @@
 #include "vislam_landmark_precision.h"
 #include "vislam_reobservation.h"
 #include "vislam_right_yaw.h"
+#include "vislam_startup_recovery.h"
+#include "vislam_startup_scale.h"
 
 namespace keyframe::inertial {
 namespace {
@@ -38,14 +41,6 @@ class CancelCheck final : public ceres::IterationCallback {
  private:
   const Check& check_;
 };
-
-CameraPose CameraFromState(const State& s, const Calibration& cal) {
-  const Matrix3 r =
-      cal.body_from_camera.rotation.transpose() * s.Rotation().transpose();
-  const Vector3 c =
-      s.Position() + s.Rotation() * cal.body_from_camera.translation;
-  return {r, -(r * c) / cal.scale};
-}
 
 // Low-parallax tracks can move to infinity while the pixel cost decreases.
 // Only use a ray once there is a second centre with transverse baseline, or
@@ -163,7 +158,7 @@ class Batch {
     return integrate(samples, motion_noise_, bias);
   }
 
-  void Initialize(Frames& views, Solution& seed) {
+  void Initialize(Frames& views, Points& points, Solution& seed) {
     seed.states.resize(views.size());
     seed.gravity = VislamWindow::Gravity();
     auto& states = seed.states;
@@ -180,12 +175,33 @@ class Batch {
     const auto integrate = [&](size_t i) {
       return Delta(views[i].timestamp, views[i + 1].timestamp, cal_.bias);
     };
+    const bool check_scale = config_.monocular && config_.async_history &&
+        config_.rolling_shutter.value_or(false) && cal_.mono_alignment_ns &&
+        std::none_of(views.begin(), views.end(), [](const auto& f) {
+          return f.status == "placeholder";
+        });
+    std::vector<StartupInterval> intervals;
+    size_t last_unscaled = 0;
+    if (check_scale) intervals.reserve(views.size() - 1);
     for (size_t i = 0; i + 1 < views.size(); ++i) {
       const auto d = integrate(i);
       states[i].Velocity() = (states[i + 1].Position() - states[i].Position() -
                               .5 * seed.gravity * d.dt * d.dt -
                               states[i].Rotation() * d.position) /
                              d.dt;
+      if (check_scale) {
+        if (views[i].timestamp < *cal_.mono_alignment_ns) last_unscaled = i;
+        intervals.push_back({
+            d.dt,
+            (views[i + 1].pose.Center() - views[i].pose.Center()) * (cal_.scale / d.dt),
+            states[i].Velocity(),
+            seed.gravity * d.dt + states[i].Rotation() * d.velocity});
+      }
+    }
+    if (const auto fit = EstimateStartupScale(intervals, last_unscaled, seed.gravity)) {
+      RescaleStartup(*fit, cal_.scale, intervals, views, points, states);
+      startup_scale_ = *fit;
+      startup_scale_->pivot = views[fit->pivot].id;
     }
     states.back().Velocity() = states[states.size() - 2].Velocity();
     if (config_.monocular)
@@ -236,9 +252,32 @@ class Batch {
   double RightYaw() const { return right_yaw_.angle; }
 
   void ReportCalibration(const std::filesystem::path& output) const {
+    if (startup_scale_) {
+      std::ofstream log(output / "startup_scale.csv");
+      log << "pivot_frame,ratio,agreement\n" << std::setprecision(16)
+          << startup_scale_->pivot << ',' << startup_scale_->ratio << ','
+          << startup_scale_->agreement << '\n';
+      log.close();
+      if (!log) throw std::runtime_error("Cannot write startup scale diagnostics");
+    }
     gyro_.Write(output / "multiview_gyro.csv");
     if (config_.multiview_right_yaw_sigma_rad > 0.)
       right_yaw_.Write(output / "multiview_right_yaw.csv");
+  }
+
+  size_t RecoverStartup(const StereoSequence& reader,
+                        const std::filesystem::path& output,
+                        const Frames& frames, const Points& points,
+                        size_t first, Solution& full) {
+    if (!config_.monocular || !projection_.raw() ||
+        !config_.rolling_shutter.value_or(false))
+      return first;
+    const StartupInputs input{reader, config_, cal_, imu_, motion_noise_,
+                              factory_, publisher_, check_,
+                              [&](int64_t a, int64_t b, const Bias& bias) {
+                                return Delta(a, b, bias);
+                              }};
+    return RecoverMonocularStartup(input, output, frames, points, first, full);
   }
 
   bool Solve(const char* stage, Frames& views, Points& points, Solution& seed,
@@ -334,8 +373,8 @@ class Batch {
     AddStationary(problem, views, stationary_, states);
     problem.SetParameterBlockConstant(seed.gravity.data());
     double* first = states.front().pose.data();
-    problem.SetParameterization(
-        first, new ceres::SubsetParameterization(6, {3, 4, 5}));
+    ceres_compat::SetManifold(problem, first,
+                              ceres_compat::Subset(6, {3, 4, 5}));
     problem.AddResidualBlock(
         new ceres::AutoDiffCostFunction<NavigationAnchor, 9, 6, 9>(
             new NavigationAnchor(anchor_)),
@@ -399,6 +438,7 @@ class Batch {
   }
 
  private:
+  std::optional<StartupScale> startup_scale_;
   const StereoConfig& config_;
   const Calibration& cal_;
   const ImuData& imu_;
@@ -543,7 +583,7 @@ Solution SolveMultiviewBatch(const StereoSequence& reader,
          "verified,wide_confirmed,wide_linked\n"
       << std::setprecision(16);
   Batch batch(reader, config, cal, imu, checkpoint, stationary, log);
-  batch.Initialize(views, seed);
+  batch.Initialize(views, optimized, seed);
   const auto screen = [&](double gate) {
     if (!Screen(ViewProjection(reader), views, optimized, cal.scale, gate,
                 batch.RightYaw()))
@@ -601,8 +641,9 @@ Solution SolveMultiviewBatch(const StereoSequence& reader,
         r, cal.scale * pose.Center() - r * cal.body_from_camera.translation);
   }
   if (checkpoint) checkpoint();
-  WriteInertialSolution(output / "inertial_states.csv", frames, full, first);
   Install(ViewProjection(reader), full, cal, views, optimized, frames, points);
+  const size_t recovered = batch.RecoverStartup(reader, output, frames, points, first, full);
+  WriteInertialSolution(output / "inertial_states.csv", frames, full, recovered);
   full.geometry_changed = full.points_changed = true;
   return full;
 }

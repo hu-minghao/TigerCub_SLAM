@@ -20,6 +20,17 @@ int Fail(const std::string& msg) {
 bool CheckFisheyeInitialization() {
   const CameraCalibration calibration{CameraProjection::kKannalaBrandt4,
       512, 512, {185, 185, 256, 256}, {.003, .0007, -.002, .0002}};
+  // A textured occluder can match perfectly across two frames. Exclude it
+  // from ORB detection on either side of the initialization pair.
+  cv::Mat texture(512, 512, CV_8U);
+  cv::RNG(19).fill(texture, cv::RNG::UNIFORM, 0, 256);
+  const cv::Mat hidden = cv::Mat::zeros(texture.size(), CV_8U);
+  MonoInitializerConfig detect;
+  detect.min_matches = 2000;  // Only exercise feature extraction and matching.
+  if (InitializeMonocular(texture, texture, calibration, detect).matches == 0 ||
+      InitializeMonocular(texture, texture, calibration, detect, hidden).matches ||
+      InitializeMonocular(texture, texture, calibration, detect, {}, hidden).matches)
+    return false;
   const auto camera = MakeCameraModel(calibration);
   const auto rotation =
       Eigen::AngleAxisd(.08, Eigen::Vector3d::UnitY()).toRotationMatrix();

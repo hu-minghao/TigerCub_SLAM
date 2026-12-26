@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "tiger_vslam/backend_load.h"
+#include "tiger_vslam/cross_keyframe_landmarks.h"
 #include "tiger_vslam/euroc.h"
 #include "tiger_vslam/observation_contract.h"
 
@@ -65,6 +66,8 @@ struct KeyframeProposal {
   std::array<double, 2> exposure_seconds{0, 0};
   // Unmapped left-image tracks with measurements in this keyframe.
   std::vector<MonoCandidate> candidates;
+  // Three measured pixels. The map owner triangulates in its own revision.
+  std::vector<CrossKeyframeMatch> temporal_matches = {};
   // Frozen at proposal time. Geometry stays in the local map gauge.
   double meters_per_unit = 1.;
 };

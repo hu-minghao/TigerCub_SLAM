@@ -98,14 +98,16 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
     for (auto& point : points)
       point.position = c.gravity_from_map->Transform(point.position);
     changed = true;
+    std::vector<StereoFrame> startup_frames;
     if (c.batch_seed) {
       if (hooks.stage)
         hooks.stage("inertial_ba", 0,
                     config.global_iterations * config.inertial_rounds);
-      SolveInertialBatch(reader, dataset, output, frames, points, config,
-                         c.batch_seed->stationary,
-                         hooks.optimization_checkpoint,
-                         &c.batch_seed->calibration);
+      auto solution = SolveInertialBatch(reader, dataset, output, frames, points, config,
+                                         c.batch_seed->stationary,
+                                         hooks.optimization_checkpoint,
+                                         &c.batch_seed->calibration);
+      startup_frames = std::move(solution.startup_frames);
       for (auto& frame : frames)
         if (!frame.keyframe)
           frame.from_anchor =
@@ -115,6 +117,8 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
       capture_stage("post_inertial");
     }
     auto rows = CaptureTrajectoryPoseRows(frames);
+    for (const auto& earlier : startup_frames)
+      rows.at(earlier.id) = CaptureTrajectoryPoseRow(earlier);
     for (auto& row : rows) {
       row.pose.translation *= c.metric_scale;
       row.pose = Compose(c.body_from_camera, row.pose);

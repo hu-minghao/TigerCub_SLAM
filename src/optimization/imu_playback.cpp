@@ -192,8 +192,40 @@ int64_t ImuPlayback::PredictionAgeNs() const {
   return propagation_ ? std::max<int64_t>(0, last_sent_ - anchor_) : 0;
 }
 
-void ImuPlayback::WaitForImage(int64_t time_ns, int64_t horizon_ns) {
+void ImuPlayback::WaitForImage(int64_t time_ns, int64_t horizon_ns,
+                               bool pace_startup) {
   std::unique_lock<std::mutex> lock(mutex_);
+  // The IMU worker has nothing to propagate until Correct() receives the
+  // first metric state. Use the actual selected timestamps in the meantime.
+  // Correct() resets the clock, so the two pacing mechanisms never overlap.
+  if (pace_startup && policy_ == ClockPolicy::kImageSynchronized &&
+      !propagation_ && !last_sent_) {
+    const auto previous = requested_;
+    const auto base = deadline_;
+    while (!error_ && !stopping_ && !propagation_) {
+      const auto now = Clock::now();
+      const double speed = speed_ ? speed_() : 1.;
+      if (!std::isfinite(speed))
+        throw std::invalid_argument("Nonfinite image playback rate");
+      if (base == Clock::time_point{} || speed <= 0 || time_ns <= previous ||
+          time_ns - previous > 250000000) {
+        deadline_ = now;
+        break;
+      }
+      const auto period = std::chrono::nanoseconds(
+          std::llround((time_ns - previous) / speed));
+      const auto due = base + period;
+      if (now >= due) {
+        // Until the first metric state, a slow visual initialization
+        // frame must not delay every later exposure by the same amount.
+        // Keep the selected camera clock during short overruns. Rebase
+        // after a long pause, without changing the IMU packet clock below.
+        deadline_ = now - due > std::chrono::seconds(1) ? now : due;
+        break;
+      }
+      changed_.wait_until(lock, std::min(due, now + kControlPoll));
+    }
+  }
   requested_ = time_ns;
   lookahead_ns_ = std::max(time_ns, horizon_ns);
   changed_.notify_all();

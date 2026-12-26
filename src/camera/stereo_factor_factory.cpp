@@ -235,7 +235,7 @@ bool StereoFactorFactory::Inlier(const CameraPose& pose, const Observation& o,
 }
 bool StereoFactorFactory::InlierForValidatedMeasurement(
     const CameraPose& pose, const Observation& o, const Landmark& point,
-    double threshold) const {
+    double threshold, double squared_scale) const {
   if (geometry_) {
     const Vector3 local = pose.Transform(point.position);
     Eigen::Vector2d left, right;
@@ -269,7 +269,7 @@ bool StereoFactorFactory::InlierForValidatedMeasurement(
         dof = 3;
       }
     }
-    return std::isfinite(squared) && squared < noise_->ChiSquareThreshold(dof);
+    return std::isfinite(squared) && squared < squared_scale * noise_->ChiSquareThreshold(dof);
   }
   return BundleInlier(camera_, pose, o, point, threshold);
 }

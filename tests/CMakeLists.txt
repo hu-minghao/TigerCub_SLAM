@@ -97,6 +97,10 @@ vslam_test(extra_local_map_model_test keyframe_local_map_model_test.cpp tiger_vs
 add_test(NAME extra_local_map_model COMMAND extra_local_map_model_test "${test_output}/local_map_model")
 vslam_test(extra_snapshot_tracking_test keyframe_snapshot_tracking_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_snapshot_tracking COMMAND extra_snapshot_tracking_test "${test_output}/snapshot_tracking")
+vslam_test(extra_rolling_shutter_test keyframe_rolling_shutter_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_rolling_shutter COMMAND extra_rolling_shutter_test "${test_output}/rolling_shutter")
+vslam_test(extra_track_ray_outlier_test keyframe_track_ray_outlier_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_track_ray_outlier COMMAND extra_track_ray_outlier_test)
 vslam_test(extra_frame_tracker_test keyframe_frame_tracker_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_frame_tracker COMMAND extra_frame_tracker_test "${test_output}/frame_tracker")
 vslam_test(extra_mono_initializer_test keyframe_mono_initializer_test.cpp tiger_vslam_stereo)
@@ -157,6 +161,14 @@ add_test(NAME extra_fisheye_rig COMMAND extra_fisheye_rig_test)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME extra_euroc_evaluation COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/euroc_evaluation_test.py")
+add_test(NAME extra_worldcode_evaluation COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/worldcode_evaluation_test.py")
+add_test(NAME extra_worldcode_mocap COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/worldcode_mocap_test.py")
+add_test(NAME extra_vins_mono_init COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/vins_mono_init_test.py")
+add_test(NAME extra_vislam_completion COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/vislam_completion_test.py")
 add_test(NAME extra_euroc_distance_evaluation COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/euroc_distance_evaluation_test.py")
 add_test(NAME extra_map_quality_evaluation COMMAND ${Python3_EXECUTABLE}
@@ -311,6 +323,10 @@ add_test(NAME extra_kitti_vio_adapter COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/prepare_kitti_vio_test.py")
 add_test(NAME extra_gnss_map_adapter COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/gnss_map_test.py")
+add_test(NAME extra_worldcode_adapter COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/prepare_worldcode_test.py")
+add_test(NAME extra_worldcode_stereo COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/worldcode_stereo_test.py")
 add_test(NAME extra_imu_axes COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/imu_axes_test.py")
 vslam_test(extra_vislam_projection_test keyframe_vislam_projection_test.cpp tiger_vslam_stereo)
@@ -351,6 +367,13 @@ if(VSLAM_ENABLE_FBOW)
     "${PROJECT_SOURCE_DIR}/data/adapters/kitti00/mav0" "${test_output}/config_only")
   set_tests_properties(extra_kitti00_vio_config PROPERTIES
     PASS_REGULAR_EXPRESSION "camera=mono image_mode=rectified multiview_odometry=false imu_solver=off loop_model=off async_history=false")
+  add_test(NAME extra_worldcode_vio_config COMMAND ${CMAKE_COMMAND} -E env
+    "TIGER_VSLAM_BIN=$<TARGET_FILE:tiger_vslam>"
+    "${PROJECT_SOURCE_DIR}/scripts/run_vislam_accuracy.sh" --monocular --check-config
+    --worldcode --track-outliers "${PROJECT_SOURCE_DIR}/data/adapters/tumvi_corridor4/mav0"
+    "${test_output}/config_only")
+  set_tests_properties(extra_worldcode_vio_config PROPERTIES
+    PASS_REGULAR_EXPRESSION "rolling_shutter=true track_ray_check=true image_rate_hz=20 track_outliers=true")
   foreach(model 4dof se3)
     add_test(NAME extra_vi_compare_${model} COMMAND tiger_vslam
       --euroc-dir "${PROJECT_SOURCE_DIR}/data/demo/euroc_mh01/mav0"

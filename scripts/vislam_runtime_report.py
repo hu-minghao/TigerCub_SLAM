@@ -112,10 +112,47 @@ def exposure_timing(timeline, states, packets, stamps, segments):
     return result
 
 
+def display_report(rows, timeline):
+    """Measure distinct feature-pane paints, not polling ticks or compute FPS."""
+    if not rows:
+        return {}
+    live = {int(row["frame"]): row for row in timeline}
+    frames = [int(r["frame"]) for r in rows]
+    rendered = np.array([int(r["painted_ns"]) for r in rows], dtype=np.int64)
+    posted = np.array([int(r["posted_ns"]) for r in rows], dtype=np.int64)
+    if (not live or any(i not in live for i in frames) or
+            (np.diff(frames) <= 0).any() or (np.diff(rendered) <= 0).any() or
+            (rendered < posted).any()):
+        raise ValueError("Display log does not follow the frontend timeline")
+    elapsed = np.diff(rendered) * 1e-6
+    stats = dict(painted=len(frames), skipped=len(live) - len(frames),
+                 coverage_pct=100 * len(frames) / len(live),
+                 interval_ms=distribution(elapsed),
+                 delivery_to_paint_ms=distribution((rendered - posted) * 1e-6))
+    if len(elapsed):
+        stats["painted_hz"] = 1000. / float(elapsed.mean())
+    for name in ("queue_ms", "prepare_ms", "gui_ms", "paint_ms"):
+        stats[name] = distribution([float(r[name]) for r in rows])
+    samples = [float(r.get("sample_ms", 0)) for r in rows]
+    stats["map_sample_ms"] = distribution([v for v in samples if v > 0])
+    if "published_steady_ns" in timeline[0]:
+        ages = []
+        for r in rows:
+            frame = live[int(r["frame"])]
+            if int(r["timestamp_ns"]) != int(frame["timestamp_ns"]):
+                raise ValueError("Display and camera timestamp mismatch")
+            delay = (int(r["painted_ns"]) - int(frame["published_steady_ns"])) * 1e-6
+            ages.append(delay + float(frame["published_ms"]) - float(frame["frame_start_ms"]))
+        stats["frame_start_to_paint_ms"] = distribution(ages)
+    return stats
+
+
 def report(root):
     timeline = read_rows(root / "frontend_timeline.csv")
     stages = read_rows(root / "frontend_stages.csv")
     result = replay_summary(timeline, stages, int(timeline[0]["frame"]) if timeline else 0)
+    if (root / "display_timing.csv").is_file():
+        result["display"] = display_report(read_rows(root / "display_timing.csv"), timeline)
     durations = np.array([float(row["frontend_total_ms"]) for row in stages])
     intervals = np.diff([float(row["published_ms"]) for row in timeline])
     within = result["frames"] - result["over_50_ms"]

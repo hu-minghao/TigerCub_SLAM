@@ -32,7 +32,10 @@ class ImuPlayback {
   void Invalidate();
   // Permit packet-clock overlap through the supplied upper time bound.
   // Paused single-step playback always stops at time_ns.
-  void WaitForImage(int64_t time_ns, int64_t horizon_ns = 0);
+  // A rate-limited replay can pace images before the first metric anchor.
+  // This never publishes a prediction without an initialized state.
+  void WaitForImage(int64_t time_ns, int64_t horizon_ns = 0,
+                    bool pace_startup = false);
   int64_t PredictionAgeNs() const;
   bool HasReached(int64_t time_ns) const;
   // Immediately available even if a subscriber or disk writer is behind.

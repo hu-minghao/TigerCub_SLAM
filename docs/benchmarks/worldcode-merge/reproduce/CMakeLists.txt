@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+project(readout_residual LANGUAGES CXX)
+find_package(TigerVSLAM CONFIG REQUIRED)
+add_executable(readout_residual readout_residual.cpp)
+target_link_libraries(readout_residual PRIVATE TigerVSLAM::core)

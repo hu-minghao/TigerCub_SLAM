@@ -39,7 +39,8 @@ CameraPose VisualFallback::Recenter(int64_t timestamp, const CameraPose& camera_
 }
 
 size_t AppendHistoryTracks(StereoFrame& frame, const LocalMapSnapshot& map,
-                           const std::vector<Observation>& matches, size_t limit) {
+                           const std::vector<Observation>& matches, size_t limit,
+                           const cv::Mat& allowed_mask) {
   const size_t before = frame.observations.size();
   if (before >= limit || matches.empty()) return 0;
   std::unordered_set<int> present;
@@ -50,6 +51,12 @@ size_t AppendHistoryTracks(StereoFrame& frame, const LocalMapSnapshot& map,
     if (!p || present.count(p->canonical_id) || !std::isfinite(hit.pixel.x) ||
         !std::isfinite(hit.pixel.y))
       continue;
+    if (!allowed_mask.empty()) {
+      const cv::Point pixel(cvRound(hit.pixel.x), cvRound(hit.pixel.y));
+      if (!cv::Rect({}, allowed_mask.size()).contains(pixel) ||
+          !allowed_mask.at<uchar>(pixel))
+        continue;
+    }
     if (std::any_of(frame.observations.begin(), frame.observations.end(),
                     [&](const auto& o) {
                       return cv::norm(o.pixel - hit.pixel) < 2.5;

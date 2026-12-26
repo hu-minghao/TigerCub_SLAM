@@ -1,6 +1,7 @@
 #ifndef TIGER_VSLAM_RUNTIME_DATA_H_
 #define TIGER_VSLAM_RUNTIME_DATA_H_
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -153,6 +154,9 @@ struct RuntimeSnapshot {
   RuntimeMotion motion;
   std::vector<PlotSample> frame_times, inlier_rates;
   StereoImageMode image_mode = StereoImageMode::kRectified;
+  // Delivery timestamps are on the host steady clock, never the sensor clock.
+  std::chrono::steady_clock::time_point display_posted{}, display_started{}, display_ready{};
+  double display_sample_ms = 0.;
 };
 class RuntimeEvaluator;
 class RuntimeRecorder {

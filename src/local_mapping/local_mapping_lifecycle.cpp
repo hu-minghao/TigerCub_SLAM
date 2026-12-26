@@ -10,6 +10,7 @@
 #include "tiger_vslam/landmark_quality.h"
 #include "tiger_vslam/local_mapping_backend.h"
 #include "tiger_vslam/raw_stereo_frontend.h"
+#include "tiger_vslam/temporal_recovery.h"
 
 namespace keyframe {
 namespace {
@@ -23,12 +24,13 @@ void ReserveAppend(std::vector<T>& values, size_t extra) {
   values.reserve(std::max(needed, grown));
 }
 void ValidateSeedGeometry(const StereoSeed& seed,
-                          const StereoFactorFactory& factory, double meters_per_unit) {
+                          const StereoFactorFactory& factory,
+                          double meters_per_unit) {
   const bool raw = factory.kind() == StereoFactorKind::kModelPixel;
-  const bool mono = factory.geometry()->workingModel()->monocular();
-  const double range = mono ? seed.position.norm() * meters_per_unit
-                            : (raw ? seed.position.norm() : seed.position.z());
-  if (!(range >= .3 && range <= 65))
+  const auto& model = *factory.geometry()->workingModel();
+  const bool mono = model.monocular();
+  const double range = raw || mono ? seed.position.norm() : seed.position.z();
+  if (!model.validLandmarkRange(range, mono ? meters_per_unit : 1.))
     throw std::invalid_argument("Stereo seed range outside limits");
   const auto& rig = factory.geometry()->workingModel()->rig();
   const auto& m = seed.measurement;
@@ -120,6 +122,15 @@ KeyframeAdmission LocalMappingBackend::Admit(KeyframeProposal proposal,
   auto error = ValidateSource(proposal.frame, proposal.source,
                               allow_ancestor_source, &rebased);
   if (!proposal.demand.requested) error = "No keyframe demand";
+  const size_t recovery = proposal.temporal_matches.size();
+  if (recovery || proposal.frame.status == "temporal_recovery") {
+    if (!factory_->geometry() || !factory_->geometry()->workingModel()->monocular() ||
+        !factory_->geometry()->workingModel()->rollingShutter() ||
+        proposal.frame.status != "temporal_recovery" || !proposal.seeds.empty() ||
+        recovery < kMinTemporalRecovery || recovery > kMaxTemporalRecovery ||
+        proposal.frame.observations.size() + recovery > max_observations_)
+      error = "Invalid temporal recovery proposal";
+  }
   if (proposal.frame.observations.size() > max_observations_ ||
       proposal.seeds.size() >
           max_observations_ -
@@ -192,6 +203,8 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
       int host;
       size_t ordinal;
       CrossKeyframeGeometry geometry;
+      int support = -1;
+      size_t support_ordinal = 0;
     };
     std::vector<CandidateBirth> births;
     std::map<int, StereoFrame> hosts;
@@ -199,6 +212,8 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
     std::unordered_set<uint64_t> promoted_tracks;
     if (factory_->geometry() &&
         factory_->geometry()->workingModel()->monocular()) {
+      const auto& model = *factory_->geometry()->workingModel();
+      const double scale = proposal.meters_per_unit;
       auto& remaining = next_candidates[frame.id];
       // Index the measurements once. The matching host set and first
       // measurement per host are the same as in a per-candidate linear scan.
@@ -215,7 +230,55 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
             match->second.emplace_back(host_id, earlier.pixel);
         }
       }
+      // Recovery brings only measurements. Rebuild depths from two older
+      // views on the owner and verify the current pixel independently.
+      // All three observations are staged before any map write.
+      for (const auto& match : proposal.temporal_matches) {
+        if (match.host < 0 || match.host >= match.support_frame ||
+            match.support_frame >= frame.id ||
+            !ValidTemporalHost(frame, match.host, frames_.at(match.host).timestamp))
+          throw std::invalid_argument("Invalid temporal recovery views");
+        auto& a = hosts.try_emplace(match.host, frames_.at(match.host)).first->second;
+        auto& b = hosts.try_emplace(match.support_frame, frames_.at(match.support_frame))
+                      .first->second;
+        if (a.observations.size() >= max_observations_ ||
+            b.observations.size() >= max_observations_ ||
+            // A propagated pose is never a visual depth measurement.
+            a.status == "imu_bridge" || a.status == "imu_supported" ||
+            b.status == "imu_bridge" || b.status == "imu_supported" ||
+            frames_.at(match.host).observations.empty() ||
+            frames_.at(match.support_frame).observations.empty() ||
+            !FreePixel(a, match.host_pixel) || !FreePixel(b, match.support_pixel) ||
+            !FreePixel(frame, match.current_pixel) ||
+            std::any_of(all_seeds.begin(), all_seeds.end(), [&](const auto& seed) {
+              return cv::norm(seed.measurement.pixel - match.current_pixel) <= 3.;
+            }))
+          continue;
+        const auto geometry = TriangulateCrossKeyframe(
+            *factory_, a.pose, b.pose, match.host_pixel, match.support_pixel, scale);
+        if (!geometry ||
+            !CheckCrossKeyframeSupport(*factory_, a.pose, b.pose, frame.pose,
+                                       geometry->world, match.current_pixel, scale))
+          continue;
+        const Vector3 local = frame.pose.Transform(geometry->world);
+        if (!model.validLandmarkRange(local.norm(), scale)) continue;
+        const int point = static_cast<int>(points_.size() + all_seeds.size());
+        births.push_back({a.id, a.observations.size(), *geometry,
+                          b.id, b.observations.size()});
+        a.observations.push_back({point, match.host_pixel});
+        b.observations.push_back({point, match.support_pixel});
+        all_seeds.push_back({{-1, match.current_pixel}, local});
+      }
+      if (!proposal.temporal_matches.empty() && births.size() < kMinTemporalRecovery)
+        throw std::invalid_argument("Insufficient three-view support in the current map");
       for (const auto& candidate : proposal.candidates) {
+        if (!proposal.temporal_matches.empty()) {
+          if (std::none_of(all_seeds.begin(), all_seeds.end(), [&](const auto& seed) {
+                return cv::norm(seed.measurement.pixel - candidate.pixel) <= 3.;
+              }))
+            remaining.push_back(candidate);
+          continue;
+        }
         if (promoted_tracks.count(candidate.track) ||
             !FreePixel(frame, candidate.pixel))
           continue;
@@ -231,12 +294,11 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
               !FreePixel(host, host_pixel))
             continue;
           auto geometry = TriangulateCrossKeyframe(
-              *factory_, host.pose, frame.pose, host_pixel, candidate.pixel,
-              proposal.meters_per_unit);
+              *factory_, host.pose, frame.pose, host_pixel, candidate.pixel, scale);
           if (geometry) {
-            const double range =
-                proposal.meters_per_unit * frame.pose.Transform(geometry->world).norm();
-            if (!(range >= .3 && range <= 65)) continue;
+            const double range = frame.pose.Transform(geometry->world).norm();
+            if (!model.validLandmarkRange(range, scale))
+              continue;
           }
           if (geometry && (!best || geometry->relative_sigma < best->relative_sigma ||
                            (geometry->relative_sigma == best->relative_sigma &&
@@ -260,7 +322,15 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
         all_seeds.push_back({{-1, candidate.pixel}, frame.pose.Transform(best->world)});
         promoted_tracks.insert(candidate.track);
       }
-      for (auto& [id, host] : hosts) Stamp(host);
+      // Hosts are ordered by frame ID. Propagate the original track ID
+      // before assigning the supporting view its own measurement identity.
+      for (auto& [id, host] : hosts) {
+        for (const auto& birth : births)
+          if (birth.support == id)
+            host.observations[birth.support_ordinal].binding =
+                hosts.at(birth.host).observations[birth.ordinal].binding;
+        Stamp(host);
+      }
     } else if (!proposal.candidates.empty()) {
       next_candidates.emplace(frame.id, proposal.candidates);
     }
@@ -350,7 +420,9 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
         frame.observations.size() >= 18 &&
         frame.observations.size() < kMinimumKeyframeSupport &&
         std::count(information.begin(), information.end(), 1.f) >= 2;
-    if (frame.observations.size() < kMinimumKeyframeSupport && !recoverable &&
+    const bool recovered = !proposal.temporal_matches.empty() &&
+                           births.size() >= kMinTemporalRecovery;
+    if (frame.observations.size() < kMinimumKeyframeSupport && !recovered && !recoverable &&
         !replenish)
       throw InsufficientKeyframeSupport(proposal.frame.observations.size(),
                                         promoted.size());
@@ -369,9 +441,12 @@ const StereoFrame& LocalMappingBackend::Process(KeyframeTicket ticket) {
       const auto& birth = births[i];
       auto& origin = origins[origins.size() - births.size() + i];
       origin.source = LandmarkSource::kMonocularTemporal;
+      const auto support = birth.support < 0 ? Observation{} :
+          hosts.at(birth.support).observations[birth.support_ordinal];
       origin.cross_keyframe = std::make_shared<const CrossKeyframeBirth>(
           CrossKeyframeBirth{birth.host, hosts.at(birth.host).observations[birth.ordinal],
-                             birth.geometry.relative_sigma, birth.geometry.parallax_radians, -1, {}});
+                             birth.geometry.relative_sigma, birth.geometry.parallax_radians,
+                             birth.support, support});
     }
     observation_records.push_back(FreezeObservations(frame));
     PreparedObservationWrite prepared(observations_,

@@ -14,8 +14,10 @@
 #include "../src/optimization/vislam_landmark_precision.h"
 #include "../src/optimization/vislam_motion_scale.h"
 #include "tiger_vslam/local_map_snapshot.h"
+#include "../src/optimization/vislam_bootstrap.h"
 #include "../src/optimization/vislam_inverse_depth.h"
 #include "../src/optimization/vislam_load.h"
+#include "../src/optimization/vislam_startup_scale.h"
 #include "../src/optimization/vislam_rig.h"
 #include "tiger_vslam/depth_loss.h"
 #include "tiger_vslam/stereo_factor_factory.h"
@@ -93,9 +95,39 @@ void RecoveredAliases() {
   Check(AppendHistoryTracks(frame, *map, matches, 3) == 0 &&
             frame.observations.size() == 3,
         "Ignored the combined tracking budget");
+  frame.observations.resize(1);
+  cv::Mat allowed(90, 90, CV_8UC1, cv::Scalar(255));
+  allowed.at<uchar>(30, 30) = 0;
+  Check(AppendHistoryTracks(frame, *map, matches, 10, allowed) == 2 &&
+            frame.observations[1].point == 2 &&
+            frame.observations[1].pixel == cv::Point2f(55, 55) &&
+            frame.observations[2].point == 4,
+        "Masked or out-of-bounds history pixels must not reserve landmark IDs");
 }
 
 void HistoryStartup() {
+  Check(ConsistentStartupBias(.012, .11, .025) &&
+            !ConsistentStartupBias(.012, .11, .1) &&
+            !ConsistentStartupBias(.012, .03, .01) &&
+            !ConsistentStartupBias(.012, .25, .01) &&
+            !ConsistentStartupBias(.04, .11, .02) &&
+            !ConsistentStartupBias(.002, .11, .01),
+        "A short start only permits a consistent tilt and bias adjustment");
+  const std::array<double, 3> stable{.874, .865, .870};
+  Check(StableDepthRatio(stable, 12, 160, true) == .870 &&
+            StableDepthRatio({1.13, 1.12, 1.125}, 12, 160, true) == 1.125 &&
+            StableDepthRatio({.915, .921, .925}, 12, 160, true) == .921,
+        "Three agreeing depth fits can detect a large startup scale error");
+  Check(!StableDepthRatio(stable, 11, 200, true) &&
+            !StableDepthRatio(stable, 12, 159, true) &&
+            !StableDepthRatio(stable, 12, 160, false) &&
+            !StableDepthRatio({.865, .870, .89}, 12, 160, true) &&
+            !StableDepthRatio({.976, .981, .980}, 12, 160, true),
+        "An early scale proposal needs strong and consistent RS support");
+  Check(StableDepthRatio({.865, .870, .89}, 14, 40, false) == .870 &&
+            !StableDepthRatio({.865, .870, .91}, 14, 40, true) &&
+            !StableDepthRatio(stable, 14, 39, true),
+        "Retain the standard depth agreement and support checks");
   Check(SignificantDepthChange(.929, false, .24) &&
             SignificantDepthChange(.875, true, .03) &&
             SignificantDepthChange(1.09, true, .22),
@@ -222,6 +254,16 @@ void ConditionalHistoryTracking() {
   State state{};
   auto fit = [&] { return TrackMetric(projection, state, delta, {}, points, frame, state); };
   const auto stereo = fit();
+  {
+    auto stale = delta;
+    stale.dt = 1.3;
+    State propagated = state;
+    propagated.SetPose(state.Rotation(), Vector3(.35, 0., 0.));
+    const auto held = TrackMetric(projection, propagated, stale, {}, points,
+                                  StereoFrame{}, state, nullptr, nullptr, .5);
+    Check((held.Position() - state.Position()).norm() < 1.e-9,
+          "stale inertial estimate replaced local VI without visual support");
+  }
   for (auto& obs : frame.observations) obs.right = -1.f;
   const auto mono = fit();
   Check(stereo.Position().norm() < mono.Position().norm() &&
@@ -390,6 +432,11 @@ void InverseDepthChart() {
   InverseDepth chart(anchor);
   Eigen::Matrix<double, 3, 3, Eigen::RowMajor> jac;
   Check(chart.ComputeJacobian(point.data(), jac.data()), "Invalid chart");
+#if TIGER_CERES_HAS_MANIFOLD
+  Eigen::Matrix<double, 3, 3, Eigen::RowMajor> inverse;
+  Check(chart.MinusJacobian(point.data(), inverse.data()) &&
+            (inverse * jac).isIdentity(1.e-12), "Inconsistent inverse depth tangent");
+#endif
   for (int i = 0; i < 3; ++i) {
     Vector3 d = 1e-6 * Vector3::Unit(i), a, b;
     Check(chart.Plus(point.data(), d.data(), a.data()), "Positive step");
@@ -501,6 +548,135 @@ void RestartUncertainty() {
   prior.root(18, 18) = 0;
   Check(!prior.BiasCovariance(), "Unobservable restart prior accepted");
 }
+void MonocularBatchStart() {
+  const Vector3 gravity = VislamWindow::Gravity();
+  std::vector<StartupInterval> intervals;
+  constexpr size_t pivot = 10;
+  const auto velocity = [](size_t i) -> Vector3 {
+    return {.25 * std::cos(1.6 * i), .35 * std::sin(1.6 * i), .10};
+  };
+  for (size_t i = 0; i < 24; ++i) {
+    const double dt = i % 2 ? .3 : .2;
+    const Vector3 v = (i < pivot ? 20. : 1.) * velocity(i);
+    // Constant tilt in the early map and non-uniform camera times.
+    const Vector3 tilt = i < pivot ? Vector3(.3, .1, 0.) : Vector3::Zero();
+    intervals.push_back({dt, v, v, velocity(i + 1) - velocity(i) + .25 * tilt});
+  }
+  const auto fit = EstimateStartupScale(intervals, pivot + 2, gravity);
+  Check(fit && fit->pivot == pivot && std::abs(fit->ratio - .05) < 1.e-8,
+        "Failed to recover a large pre-alignment visual scale change");
+  Check(!EstimateStartupScale(intervals, 5, gravity),
+        "Do not refit an already metric part of the map");
+  std::vector<StereoFrame> views(intervals.size() + 1);
+  std::vector<State> states(views.size());
+  for (size_t i = 0; i < views.size(); ++i) {
+    views[i].pose.translation = {-double(i), .5, 0.};
+    states[i].SetPose(Matrix3::Identity(), 2. * views[i].pose.Center() + Vector3(.05, 0., 0.));
+    if (i < intervals.size()) states[i].Velocity() = intervals[i].body_velocity;
+  }
+  std::vector<Landmark> points(2);
+  points[0].position = {1., .2, 2.};
+  points[1].position = {2., 1., 3.};
+  views[0].observations.push_back({0, {}});
+  views[pivot + 1].observations.push_back({1, {}});
+  const auto later = views[pivot + 1].pose;
+  const Vector3 bearing = views[0].pose.Transform(points[0].position).normalized();
+  RescaleStartup(*fit, 2., intervals, views, points, states);
+  Check(views[0].pose.Transform(points[0].position).normalized().isApprox(bearing) &&
+            states[0].Velocity().isApprox(velocity(0)) &&
+            (states[0].Position() - 2. * views[0].pose.Center()).isApprox(Vector3(.05, 0., 0.)) &&
+            views[pivot + 1].pose.Center().isApprox(later.Center()) &&
+            points[1].position.isApprox(Vector3(2., 1., 3.)),
+        "Batch seed must preserve rays, lever arm and later metric geometry");
+  for (size_t i = 0; i < intervals.size(); ++i)
+    intervals[i].body_velocity = intervals[i].camera_velocity = velocity(i);
+  Check(!EstimateStartupScale(intervals, pivot, gravity),
+        "A consistent initial trajectory must keep its scale");
+  intervals[2].camera_velocity.x() += 30.;
+  intervals[2].body_velocity.x() += 30.;
+  Check(!EstimateStartupScale(intervals, pivot, gravity),
+        "An isolated visual jump must not rescale the earlier map");
+}
+
+void DelayedMonoAlignment() {
+  StereoConfig fast;
+  fast.monocular = fast.mono_fast_init = fast.async_history = true;
+  fast.multiview_odometry = true;
+  fast.rolling_shutter = true;
+  fast.estimate_time_offset = false;
+  std::vector<StereoFrame> early(21);
+  for (int i = 0; i < 21; ++i) {
+    early[i].id = i;
+    early[i].timestamp = (i / 2) * 100000000LL + (i % 2) * 33333333LL;
+  }
+  Check(ShortMonoStart(early, fast) == 2, "Wrong recent short alignment span");
+  auto ineligible = fast;
+  ineligible.rolling_shutter = false;
+  Check(!ShortMonoStart(early, ineligible), "Global shutter lost its ordinary alignment");
+  ineligible = fast;
+  ineligible.mono_scale_window_s = 6.;
+  Check(!ShortMonoStart(early, ineligible), "Short fit bypassed a long motion baseline");
+  ineligible = fast;
+  ineligible.online_calibration = true;
+  Check(!ShortMonoStart(early, ineligible), "Short fit bypassed online calibration");
+  ineligible = fast;
+  ineligible.monocular = false;
+  Check(!ShortMonoStart(early, ineligible), "Stereo must keep its original startup");
+  ineligible = fast;
+  ineligible.estimate_time_offset = true;
+  Check(!ShortMonoStart(early, ineligible), "Do not bypass camera clock calibration");
+  ineligible = fast;
+  ineligible.estimate_extrinsic_rotation = true;
+  Check(!ShortMonoStart(early, ineligible), "Do not bypass camera rotation calibration");
+  ineligible = fast;
+  ineligible.mono_fast_init = false;
+  Check(!ShortMonoStart(early, ineligible), "Disabled fast startup was used");
+  early.pop_back();
+  Check(!ShortMonoStart(early, fast), "Short fits should be two images apart");
+  early.pop_back();
+  Check(ShortMonoStart(early, fast) == 0, "First complete short interval was missed");
+  early.back().timestamp -= 100000000;
+  Check(!ShortMonoStart(early, fast), "Insufficient short span was accepted");
+  early.pop_back();
+  Check(!ShortMonoStart(early, fast) && !ShortMonoStart({}, fast),
+        "Insufficient short-window observations were accepted");
+  std::vector<StereoFrame> poses(81);
+  for (size_t i = 0; i < poses.size(); ++i)
+    poses[i].timestamp = 4000000000LL + i * 50000000LL;
+  Check(!RecentMonoStart(poses, 1) && RecentMonoStart(poses, 0) == 40,
+        "Do not change the ordinary scale fit during initial alignment");
+  poses[40].timestamp += 10000000;
+  Check(RecentMonoStart(poses, 0) == 39,
+        "Allow for nonuniform image sampling when choosing the recent span");
+  poses.erase(poses.begin(), poses.begin() + 39);
+  Check(!RecentMonoStart(poses, 0) && !RecentMonoStart({}, 0),
+        "Do not repeat the whole fit on a short history");
+  MonoAlignmentGate full, recent;
+  Calibration a;
+  a.scale = .15;
+  a.scale_observable = true;
+  a.gravity_local = {0, 0, 9.81};
+  MonoAlignmentGate quick;
+  auto noisy = a;
+  noisy.scale *= 1.06;
+  Check(!quick.Observe(a, .05) && !quick.Observe(noisy, .05) &&
+            quick.Observe(noisy, .05),
+        "A short span needs two scales within five percent");
+  Check(!full.Observe(a) && !recent.Observe(a) && recent.Observe(a),
+        "Independent windows must confirm their own previous fit");
+  Check(!recent.Observe({}) && !recent.Observe(a),
+        "A missing fit interrupts the sequence");
+  a.scale *= 1.09;
+  Check(!recent.Observe(a), "Inconsistent scale must delay initialization");
+  a.gravity_local.x() += .36;
+  Check(!recent.Observe(a), "Inconsistent gravity must delay initialization");
+  a.scale_observable = false;
+  Check(!recent.Observe(a), "No alignment at rest");
+  a.scale_observable = true;
+  Check(!recent.Observe(a) && recent.Observe(a),
+        "Require two new observable estimates after a weak interval");
+}
+
 void Cadence() {
   constexpr int64_t ms = 1000000;
   Check(ReplayHorizon(100 * ms, 150 * ms, 350 * ms) == 200 * ms &&
@@ -1301,7 +1477,16 @@ void RebuildVelocity() {
   Preintegration edge;
   edge.dt = .35;
   edge.position = {.01, .08, -.58};
+  edge.rotation = Eigen::AngleAxisd(.1, Vector3::UnitZ());
+  edge.velocity = {.3, -.4, 2.9};
+  start.BiasValues() << .01, .02, .03, .1, .2, .3;
   const auto end = Propagate(start, edge, VislamWindow::Gravity());
+  const State recovered = PropagateBackward(end, edge, VislamWindow::Gravity());
+  Check(recovered.Position().isApprox(start.Position(), 1e-12) &&
+            recovered.Rotation().isApprox(start.Rotation(), 1e-12) &&
+            recovered.Velocity().isApprox(start.Velocity(), 1e-12) &&
+            recovered.BiasValues().isApprox(start.BiasValues(), 1e-12),
+        "Backward propagation must invert the forward IMU interval");
   start.Velocity().setConstant(99.);
   Check(VislamWindow::InitialVelocity(start, end, edge).isApprox(speed, 1e-12),
         "Refit reused stale velocity or used the wrong gravity frame");
@@ -1403,6 +1588,82 @@ void TranslationRecovery() {
             !corner.SupportsUpdate(64, 94, 64, .042, .017, true) &&
             !strip.SupportsUpdate(64, 94, 64, .031, .017, true),
         "Reduced angular coverage needs a two-thirds majority with 2D support");
+
+  // The current frame can place most surviving tabletop features inside
+  // one coarse cell. Only a 2-D spread and independent mature votes justify
+  // spending the remaining budget on a second, fully gated solve.
+  ViInlierCoverage tabletop(960, 768);
+  for (int i = 0; i < 23; ++i)
+    tabletop.Add({float(250 + 22 * (i % 5)), float(290 + 15 * (i / 5))});
+  ViVisualSupport support;
+  for (int i = 0; i < 34; ++i) support.Observe(false, true, i < 23, i < 30);
+  for (int i = 0; i < 200; ++i) support.Observe(true, true, true, true);
+  const auto retry = ViRetryLimits::ForMotion(false, .067, .012, .012);
+  Check(tabletop.cells() == 1 && tabletop.SpansArea() && !cluster.SpansArea() &&
+            retry.Decide(support, tabletop.cells(), true, .002, .006, false) ==
+                ViRetry::kRefit &&
+            retry.Decide(support, cluster.cells(), false, .002, .006, false) ==
+                ViRetry::kNone &&
+            retry.Decide(support, 4, true, .05, .001, false) == ViRetry::kNone &&
+            retry.Decide(support, 4, true, .001, .05, false) == ViRetry::kNone,
+        "RS retry accepted narrow support or large innovation");
+  const auto restart = ViRetryLimits::ForMotion(false, .21, .03, .02);
+  Check(restart.Decide(support, 3, true, .021, .03, true) == ViRetry::kReanchor &&
+            !ViRetryLimits::ForMotion(true, .21, .03, .02).Eligible() &&
+            !ViRetryLimits::ForMotion(false, .25, .01, .01).Eligible() &&
+            !ViRetryLimits::ForMotion(false, .1, .051, .01).Eligible() &&
+            !ViRetryLimits::ForMotion(false, .1, .01, .036).Eligible(),
+        "Only a bounded stereo motion can try a fresh inertial prior");
+  const auto covered = ViRetryLimits::ForMotion(false, .4, .029, .021, true);
+  Check(covered.Decide(support, 3, true, .015, .021, true) == ViRetry::kReanchor &&
+            covered.Decide(support, 1, true, .015, .021, true) == ViRetry::kNone &&
+            covered.Decide(support, 3, true, .021, .021, true) == ViRetry::kNone &&
+            covered.Decide(support, 3, true, .015, .021, false) == ViRetry::kNone &&
+            !ViRetryLimits::ForMotion(true, .4, .01, .01, true).Eligible() &&
+            !ViRetryLimits::ForMotion(false, .500001, .01, .01, true).Eligible(),
+        "Extended retry lost its distributed stereo support or blind deadline");
+  ViVisualSupport sparse;
+  for (int i = 0; i < 20; ++i) sparse.Observe(false, true, i < 5, i < 5);
+  for (int i = 0; i < 80; ++i) sparse.Observe(true, true, true, true);
+  const auto mono_refit = ViRetryLimits::ForMotion(true, .4, .06, .04, false, true);
+  ViVisualSupport retry_votes;
+  for (int i = 0; i < 80; ++i)
+    retry_votes.Observe(false, true, i < 40, i < 48);
+  Check(mono_refit.Decide(retry_votes, 3, true, .02, .012, true) == ViRetry::kRefit &&
+            mono_refit.Decide(retry_votes, 2, true, .02, .012, true) == ViRetry::kNone &&
+            mono_refit.Decide(retry_votes, 3, false, .02, .012, true) == ViRetry::kNone &&
+            mono_refit.Decide(retry_votes, 3, true, .02, .022, true) == ViRetry::kNone &&
+            retry_votes.WeakRecovery(.03, .04) && !retry_votes.WeakRecovery(.08, .04) &&
+            !retry_votes.WeakRecovery(.03, .08),
+        "Retry requires mature spread and a limited correction");
+  retry_votes.Observe(false, true, false, false);
+  Check(mono_refit.Decide(retry_votes, 4, true, .01, .01, true) == ViRetry::kNone,
+        "Retry accepted less than sixty percent support");
+  Check(mono_refit.Decide(support, 2, true, .023, .027, true) == ViRetry::kRefit &&
+            mono_refit.Decide(support, 1, true, .023, .027, true) == ViRetry::kNone &&
+            mono_refit.Decide(support, 3, true, .026, .01, true) == ViRetry::kNone &&
+            !ViRetryLimits::ForMotion(true, .4, .06, .04).Eligible() &&
+            !ViRetryLimits::ForMotion(true, .500001, .06, .04, false, true).Eligible() &&
+            !ViRetryLimits::ForMotion(true, .4, .075, .04, false, true).Eligible() &&
+            !ViRetryLimits::ForMotion(true, .4, .06, .055, false, true).Eligible() &&
+            !ViRetryLimits::ForMotion(false, .4, .06, .04, false, true).Eligible(),
+        "A covered monocular retry needs distributed support and bounded IMU disagreement");
+  auto immature = support;
+  immature.mature_inliers = 14;
+  Check(mono_refit.Decide(immature, 3, true, .01, .01, true) == ViRetry::kNone &&
+            support.DecliningMonoSupport(.022, .03) &&
+            !support.DecliningMonoSupport(.025, .03) &&
+            !support.DecliningMonoSupport(.022, .035),
+        "Monocular recovery excludes fresh two-view points and large motion conflicts");
+  Check(sparse.SparseConflict(1, .02, .1, false) &&
+            !sparse.SparseConflict(1, .085, .1, true) &&
+            !sparse.SparseConflict(1, .02, .16, true) &&
+            !support.SparseConflict(1, .01, .01, false) &&
+            !ViVisualSupport{}.SparseConflict(0, 0., 0., false),
+        "Rejected measurements with ample support or extreme motion counted as sparse");
+  support.mature_inliers = 9;
+  Check(retry.Decide(support, 4, true, .002, .006, false) == ViRetry::kNone,
+        "Newly triangulated pixels counted as independent support for a retry");
 
   // The prior is still valid when joint and inertial relative motion
   // agree but the visual map shifted too far to commit the solution.
@@ -2025,6 +2286,8 @@ void TestVislamWindow() {
   DelayedKeyframe();
   DelayedKeyframe(true);
   RestartUncertainty();
+  DelayedMonoAlignment();
+  MonocularBatchStart();
   Cadence();
   StoppedBaseline();
   Jacobians();

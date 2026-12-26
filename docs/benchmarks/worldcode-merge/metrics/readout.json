@@ -1,0 +1,111 @@
+{
+  "render": {
+    "delay_us": 60.0,
+    "moving_intervals_s": [
+      [
+        12,
+        30
+      ],
+      [
+        51,
+        69
+      ],
+      [
+        92,
+        116
+      ]
+    ],
+    "cameras": [
+      {
+        "frames": 2821,
+        "max_displacement_p50_p95_max_px": [
+          4.423501491546631,
+          9.868358612060547,
+          17.901058197021484
+        ],
+        "frames_with_plane": 1200,
+        "plane_area_p05_p50_p95": [
+          0.08855476379394531,
+          0.12301063537597656,
+          0.14692649841308594
+        ],
+        "crowd_area_p05_p50_p95": [
+          0.2263082504272461,
+          0.2823219299316406,
+          0.31528511047363283
+        ],
+        "all_four_visible": 1200
+      },
+      {
+        "frames": 2821,
+        "max_displacement_p50_p95_max_px": [
+          4.328058242797852,
+          9.326911926269531,
+          17.331628799438477
+        ],
+        "frames_with_plane": 1200,
+        "plane_area_p05_p50_p95": [
+          0.08543205261230469,
+          0.12352180480957031,
+          0.1471914291381836
+        ],
+        "crowd_area_p05_p50_p95": [
+          0.22472572326660156,
+          0.28040504455566406,
+          0.3150228500366211
+        ],
+        "all_four_visible": 1200
+      }
+    ]
+  },
+  "compared": [
+    {
+      "side": 0,
+      "region": "mae",
+      "frames": 2821,
+      "covered": 2821,
+      "mean_before": 2.2890455049220813,
+      "mean_after": 0.6528689639021367,
+      "p95_before": 4.16186523438,
+      "p95_after": 0.951839447021,
+      "reduced_frames": 2673,
+      "reduction_pct": 71.478550229854
+    },
+    {
+      "side": 0,
+      "region": "inner",
+      "frames": 2821,
+      "covered": 2821,
+      "mean_before": 2.298346180182941,
+      "mean_after": 0.6736097998213446,
+      "p95_before": 4.13908539213,
+      "p95_after": 0.987876149095,
+      "reduced_frames": 2659,
+      "reduction_pct": 70.69154309174924
+    },
+    {
+      "side": 1,
+      "region": "mae",
+      "frames": 2821,
+      "covered": 2821,
+      "mean_before": 2.249416429748803,
+      "mean_after": 0.6299656973118498,
+      "p95_before": 4.07566070557,
+      "p95_after": 0.916786193848,
+      "reduced_frames": 2677,
+      "reduction_pct": 71.99426086781986
+    },
+    {
+      "side": 1,
+      "region": "inner",
+      "frames": 2821,
+      "covered": 2821,
+      "mean_before": 2.253439087624113,
+      "mean_after": 0.6481114314441558,
+      "p95_before": 4.08312535909,
+      "p95_after": 0.948263789141,
+      "reduced_frames": 2666,
+      "reduction_pct": 71.2390081895897
+    }
+  ]
+}

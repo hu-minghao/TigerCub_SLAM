@@ -149,6 +149,9 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller, const std::string& g
   images->setChildrenCollapsible(false);
   images->setHandleWidth(4);
   features_ = new FeatureView(false);
+  features_->SetPaintObserver([this](const RuntimeSnapshot& s, double ms) {
+    RecordPaint(s, ms);
+  });
   stereo_ = new FeatureView(true);
   images->addWidget(features_);
   if (controller_.monocular())
@@ -421,8 +424,16 @@ RuntimeWindow::RuntimeWindow(RuntimeController& controller, const std::string& g
             stereo_->SetAgeMaximum(value);
           });
   auto* timer = new QTimer(this);
-  connect(timer, &QTimer::timeout, this, &RuntimeWindow::Refresh);
-  timer->start(33);
+  // Check only the pointer between refreshes. Expensive status and plot
+  // updates remain rate limited when there is no new feature image.
+  timer->setTimerType(Qt::PreciseTimer);
+  connect(timer, &QTimer::timeout, this, [this, idle = QElapsedTimer{}]() mutable {
+    const auto latest = controller_.Latest();
+    if ((!latest || latest == displayed_) && idle.isValid() && idle.elapsed() < 32) return;
+    idle.start();
+    Refresh();
+  });
+  timer->start(5);
   render_clock_.start();
   Refresh();
 }

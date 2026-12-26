@@ -63,6 +63,8 @@ add_library(tiger_vslam_stereo STATIC
   include/tiger_vslam/keyframe_policy.h
   include/tiger_vslam/local_mapping_types.h
   src/frontend/frame_tracker.cpp
+  src/frontend/temporal_recovery.cpp
+  src/frontend/track_ray_outlier.cpp
   src/frontend/temporal_orb_appearance.cpp
   src/frontend/mono_initializer.cpp
   include/tiger_vslam/mono_initializer.h
@@ -84,6 +86,8 @@ add_library(tiger_vslam_stereo STATIC
   src/camera/pinhole_camera.cpp
   src/camera/fisheye/camera_model.cpp
   src/io/euroc_reader.cpp
+  src/io/gyro_rotation.cpp
+  src/io/rolling_shutter.cpp
   src/io/stereo_input.cpp
   src/io/stereo_image_prefetch.cpp
   src/io/image_input_log.cpp
@@ -174,6 +178,8 @@ add_library(tiger_vslam_stereo STATIC
   src/optimization/inertial_initializer.cpp
   src/optimization/stereo_inertial.cpp
   src/optimization/vislam_multiview.cpp
+  src/optimization/vislam_startup_scale.cpp
+  src/optimization/vislam_startup_recovery.cpp
   src/optimization/vislam_projection.cpp
   src/optimization/vislam_landmark_precision.cpp
   src/optimization/vislam_motion_scale.cpp

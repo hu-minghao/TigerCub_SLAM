@@ -30,6 +30,8 @@ struct RuntimeControlState {
   bool paused = true, finished = false;
   int generation = 0;
   std::string error;
+  // Image only. Latest() remains empty until a real frame is committed.
+  std::shared_ptr<const RuntimeSnapshot> preview = nullptr;
 };
 class RuntimeController {
  public:
@@ -48,6 +50,9 @@ class RuntimeController {
   }
   std::vector<ImuOdometrySample> TakeImu();
   bool monocular() const { return config_.monocular; }
+  std::filesystem::path DisplayTimingPath() const {
+    return config_.profile_frontend ? output_ / "display_timing.csv" : std::filesystem::path{};
+  }
   void Run();
   void Pause();
   void Step();

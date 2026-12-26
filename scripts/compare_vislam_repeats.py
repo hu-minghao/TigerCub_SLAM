@@ -228,6 +228,13 @@ def compare(dataset, tiger, orb, orb_tbc=None, vins=None, include_imu=False, tum
     if kitti and mode == "stereo" and not np.array_equal(
             camera, euroc.read_camera_times(dataset, "cam1")):
         raise ValueError("KITTI cam0 and cam1 exposure timestamps differ")
+    selected = [euroc.selected_camera_times(camera, root, manifest)
+                for root, manifest in zip(tiger, manifests)]
+    if any(not np.array_equal(stamps, selected[0]) for stamps in selected[1:]):
+        raise ValueError("Repeated runs must use the same selected camera exposures")
+    camera = selected[0]
+    if len(camera) < 3:
+        raise ValueError("Insufficient selected exposures")
     # KITTI's observed camera period is about 103.6 ms. Use the nearest
     # actual exposure within half a period, keeping 1 ms for EuRoC and TUM.
     tolerance = int(np.ceil(np.median(np.diff(camera)) / 2)) if kitti else 1_000_000

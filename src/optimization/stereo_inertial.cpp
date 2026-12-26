@@ -12,6 +12,7 @@
 #include <unordered_map>
 
 #include "tiger_vslam/camera_projection_cost.h"
+#include "tiger_vslam/ceres_manifold_compat.h"
 #include "tiger_vslam/inertial_batch.h"
 #include "tiger_vslam/inertial_residuals.h"
 #include "tiger_vslam/vislam_calibration.h"
@@ -329,6 +330,7 @@ inertial::Solution SolveInertialBatch(
   for (int round = 0; round < config.inertial_rounds; ++round) {
     if (checkpoint) checkpoint();
     ceres::Problem problem;
+    size_t visual_observations = 0;
     auto ordering = std::make_shared<ceres::ParameterBlockOrdering>();
     for (size_t i = 0; i < frames.size(); ++i) {
       auto& state = states[i];
@@ -363,6 +365,7 @@ inertial::Solution SolveInertialBatch(
                                  DepthWeightedHuber(
                                      2., points.at(feature.point).depth_information),
                                  state.pose.data(), point);
+        ++visual_observations;
         ordering->AddElementToGroup(point, 0);
       }
       if (!i) continue;
@@ -420,21 +423,19 @@ inertial::Solution SolveInertialBatch(
     ordering->AddElementToGroup(gravity.data(), 1);
     if (calibrated) {
       problem.SetParameterBlockConstant(gravity.data());
-      problem.SetParameterization(
-          states.front().pose.data(),
-          new ceres::SubsetParameterization(15, {3, 4, 5}));
+      ceres_compat::SetManifold(problem, states.front().pose.data(),
+                                ceres_compat::Subset(15, {3, 4, 5}));
       problem.AddResidualBlock(
           new ceres::AutoDiffCostFunction<NavigationAnchor, 9, 15>(
               new NavigationAnchor(anchor)),
           nullptr, states.front().pose.data());
     } else {
-      problem.SetParameterization(
-          states.front().pose.data(),
-          new ceres::SubsetParameterization(constant_bias ? 9 : 15,
-                                            {0, 1, 2, 3, 4, 5}));
+      ceres_compat::SetManifold(
+          problem, states.front().pose.data(),
+          ceres_compat::Subset(constant_bias ? 9 : 15, {0, 1, 2, 3, 4, 5}));
       if (gravity_sigma == 0)
-        problem.SetParameterization(
-            gravity.data(), new ceres::HomogeneousVectorParameterization(3));
+        ceres_compat::SetManifold(problem, gravity.data(),
+                                  ceres_compat::Sphere(3));
       else
         problem.AddResidualBlock(
             new ceres::AutoDiffCostFunction<GravityNorm, 1, 3>(
@@ -506,7 +507,11 @@ inertial::Solution SolveInertialBatch(
               << summary.BriefReport() << std::endl;
     std::ofstream report(
         output / ("inertial_solver_round_" + std::to_string(round) + ".txt"));
-    report << summary.FullReport();
+    report << summary.FullReport()
+           << "\nVI states: " << states.size()
+           << "\nVisual observations: " << visual_observations
+           << "\nLandmarks: " << positions.size()
+           << "\nIMU intervals: " << intervals.size() << "\n";
     if (!report)
       throw std::runtime_error("Cannot write inertial solver report");
     if (!summary.IsSolutionUsable())
@@ -530,7 +535,7 @@ inertial::Solution SolveInertialBatch(
     }
   }
   inertial::Solution result{std::move(states), gravity,
-                            geometry_changed || points_changed, points_changed};
+                            geometry_changed || points_changed, points_changed, {}};
   WriteInertialSolution(output / "inertial_states.csv", frames, result);
   return result;
 }

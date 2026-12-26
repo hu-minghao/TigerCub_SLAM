@@ -26,6 +26,8 @@
 #include "tiger_vslam/frontend_telemetry.h"
 #include "tiger_vslam/image_input_log.h"
 #include "tiger_vslam/imu.h"
+#include "tiger_vslam/gyro_rotation.h"
+#include "tiger_vslam/rolling_shutter.h"
 #include "tiger_vslam/online_vislam.h"
 #include "tiger_vslam/local_ba_controller.h"
 #include "tiger_vslam/local_mapping_worker.h"
@@ -83,7 +85,45 @@ static void ProcessStereo(const StereoSequence& source,
     report.close();
     if (!report) throw std::runtime_error("Cannot write stereo pitch report");
   }
-  const StereoSequence& reader = calibrated ? *calibrated : source;
+  std::filesystem::remove(output / "rs_summary.json");
+  std::optional<StereoSequence> sampled;
+  const auto& original = calibrated ? *calibrated : source;
+  if (config.image_rate_hz > 0)
+    sampled.emplace(original.WithImageRateLimit(config.image_rate_hz));
+  const auto& input = sampled ? *sampled : original;
+  int count = static_cast<int>(input.timestamps().size());
+  if (config.max_frames > 0) count = std::min(count, config.max_frames);
+  std::filesystem::remove(output / "image_selection.csv");
+  if (sampled) {
+    std::ofstream selected(output / "image_selection.csv");
+    selected << "frame,source_frame,timestamp_ns\n";
+    size_t src = 0;
+    for (int id = 0; id < count; ++id) {
+      const auto stamp = input.timestamps()[id];
+      while (original.timestamps().at(src) != stamp) ++src;
+      selected << id << ',' << src++ << ',' << stamp << '\n';
+    }
+    selected.close();
+    if (!selected) throw std::runtime_error("Cannot write image selection");
+  }
+  const bool gyro_rays = *config.track_ray_check && config.track_ray_use_imu;
+  std::shared_ptr<GyroRotation> gyro;
+  std::optional<StereoSequence> corrected;
+  if (*config.rolling_shutter || gyro_rays) {
+    const auto spec = ReadRollingShutterSpec(input, dataset, config);
+    gyro = LoadFrontendGyro(input, dataset, spec);
+    if (*config.rolling_shutter) {
+      auto rs = std::make_shared<RollingShutterModel>(
+          spec, *input.physicalModel(), *input.model(), gyro);
+      const auto& timestamps = input.timestamps();
+      if (count < static_cast<int>(timestamps.size()))
+        rs->WriteSummary(output, {timestamps.begin(), timestamps.begin() + count});
+      else
+        rs->WriteSummary(output, timestamps);
+      corrected.emplace(input.WithRollingShutter(std::move(rs)));
+    }
+  }
+  const StereoSequence& reader = corrected ? *corrected : input;
   auto geometry = std::make_shared<const StereoObservationGeometry>(
       reader.camera(), reader.physicalModel(), reader.model(),
       reader.leftGeometry(), reader.rightGeometry());
@@ -98,12 +138,14 @@ static void ProcessStereo(const StereoSequence& source,
     // A failed metric bootstrap must not leave a previous successful trajectory.
     for (const auto* file : {"trajectory.csv", "trajectory.tum", "online_odometry.csv",
                              "online_odometry.tum", "online_odometry_state.csv",
-                             "online_poses.csv", "monocular_initialization.json"})
+                             "online_poses.csv", "monocular_initialization.json",
+                             "startup_recovery.csv", "startup_recovery.log",
+                             "startup_scale.csv"})
       std::filesystem::remove(output / file);
   }
   std::filesystem::remove(output / "final_loop_refinement.json");
   for (const auto* file : {"vislam.csv", "trajectory_imu.csv", "trajectory_imu.tum",
-                            "imu_odometry.csv"})
+                            "imu_odometry.csv", "display_timing.csv"})
     std::filesystem::remove(output / file);
   for (const auto* stage : {"final_loop_graph_candidate", "post_final_loop"}) {
     const auto directory = output / "optimization_stages" / stage;
@@ -138,7 +180,16 @@ static void ProcessStereo(const StereoSequence& source,
          "observations_dropped,projection_attempts,added_observations,"
          "skipped_hosts,truncated,soft_time_exceeded,quality_ranked_frames,"
          "orb_appearance_compared,orb_appearance_rejected,orb_corners_redetected,"
-         "orb_anchor_changes,orb_geometry_retained\n";
+         "orb_anchor_changes,orb_geometry_retained,"
+         "track_ray_checked,track_ray_rejected,track_ray_right_cleared,"
+         "track_ray_bypassed,track_prefilter_checked,track_prefilter_rejected,"
+         "track_prefilter_fixed,track_prefilter_bypassed,"
+         "flow_reference,flow_tracked,rotated_flow_added,range_known,"
+         "near_reference,near_flow,near_after_prefilter,near_tracked,"
+         "temporal_corners,temporal_forward,temporal_triangulated,temporal_verified,"
+         "candidates_before,candidates_carried,candidates_after,"
+         "near_dominated,history_added,background_refit,candidates_recovered,"
+         "temporal_combined\n";
   const auto write_budget = [&](const TrackingResult& result) {
     const auto& w = result.work;
     budget_log << result.frame.id << "," << result.map_version.value_or(0)
@@ -152,7 +203,20 @@ static void ProcessStereo(const StereoSequence& source,
                << "," << w.orb_appearance_compared << "," << w.orb_appearance_rejected
                << "," << w.orb_corners_redetected
                << "," << w.orb_anchor_changes << "," << w.orb_geometry_retained
-               << "\n";
+               << "," << w.track_ray_checked << "," << w.track_ray_rejected
+               << "," << w.track_ray_right_cleared << "," << w.track_ray_bypassed
+               << "," << w.track_prefilter_checked << "," << w.track_prefilter_rejected
+               << "," << w.track_prefilter_fixed << "," << w.track_prefilter_bypassed
+               << "," << w.flow_reference << "," << w.flow_tracked
+               << "," << w.rotated_flow_added << "," << w.range_known
+               << "," << w.near_reference << "," << w.near_flow
+               << "," << w.near_after_prefilter << "," << w.near_tracked
+               << "," << w.temporal_corners << "," << w.temporal_forward
+               << "," << w.temporal_triangulated << "," << w.temporal_verified
+               << "," << w.candidates_before << "," << w.candidates_carried
+               << "," << w.candidates_after << "," << w.near_dominated
+               << "," << w.history_added << "," << w.background_refit
+               << "," << w.candidates_recovered << "," << w.temporal_combined << "\n";
     budget_log.flush();
   };
   std::unique_ptr<PipelineDiagnostics> diagnostics_log;
@@ -177,7 +241,7 @@ static void ProcessStereo(const StereoSequence& source,
                                              config, hooks.imu_odometry, &reader);
   if (config.gnss_joint_viba && gnss && vislam) gnss->EnableJoint();
   FrameTracker tracker(reader.camera(), config, &feature_pool, raw_context,
-                       factory);
+                       factory, gyro);
   auto& frontend = tracker.frontend();
   auto& optimizer = tracker.optimizer();
   auto& relocalizer = tracker.relocalizer();
@@ -286,8 +350,6 @@ static void ProcessStereo(const StereoSequence& source,
         &model_multiview_cursor, vislam.get()};
   };
   StereoImages previous;
-  int count = static_cast<int>(reader.timestamps().size());
-  if (config.max_frames > 0) count = std::min(count, config.max_frames);
   if (vislam && count)
     vislam->CheckClockOverlap(reader.timestamps().front(),
                               reader.timestamps()[count - 1]);
@@ -343,12 +405,16 @@ static void ProcessStereo(const StereoSequence& source,
     }
   }
   if (config.monocular && config.map_input.empty()) {
+    const auto seed_start = std::chrono::steady_clock::now();
     int origin = 0;
     auto first = reader.Read(origin);
     const auto calibration = reader.model()->rig().left().calibration();
     const bool wide_vi =
         vislam && config.multiview_odometry && raw &&
         calibration.projection == CameraProjection::kKannalaBrandt4;
+    MonoSeedImages seed_images(reader, count,
+        wide_vi && config.mono_fast_init && config.async_history &&
+            config.rolling_shutter.value_or(false), hooks.cancel_checkpoint);
     MonoInitializerConfig init_config;
     MonoInitialization init;
     int init_frame = -1;
@@ -358,7 +424,7 @@ static void ProcessStereo(const StereoSequence& source,
     // search. Keep both the anchor and the old fallback for weak motion.
     if (config.mono_fast_init) {
       std::vector<cv::Point2f> corners;
-      cv::goodFeaturesToTrack(first.left, corners, 400, .01, 12);
+      cv::goodFeaturesToTrack(first.left, corners, 400, .01, 12, first.left_mask);
       for (const auto& c : corners)
         anchors.push_back({static_cast<int>(anchors.size()), c});
     }
@@ -378,11 +444,12 @@ static void ProcessStereo(const StereoSequence& source,
       for (int check = k + 1; supported && check <= k + verification_span;
            ++check) {
         if (hooks.cancel_checkpoint) hooks.cancel_checkpoint();
-        auto next = reader.Read(check);
+        auto next = seed_images.Read(check);
         verified.id = check;
         verified.timestamp = reader.timestamps()[check];
         verified.observations = frontend.Track(
-            last_image.left, next.left, verified.observations);
+            last_image.left, next.left, verified.observations, 1., {}, nullptr,
+            nullptr, next.left_mask);
         publisher.Stamp(verified, next.left_exposure_seconds);
         supported = verified.observations.size() >= minimum_support &&
                     optimizer.Track(verified, seed_map) &&
@@ -394,16 +461,23 @@ static void ProcessStereo(const StereoSequence& source,
       return true;
     };
     const auto find_initial_pair = [&](int verification_span,
-                                       size_t minimum_verified, bool flow = false) {
+                                       size_t minimum_verified, bool flow = false,
+                                       bool early = false) {
       // A long stationary startup may offer no parallax in the first 200 frames.
       // Extend the fallback search at a reduced cadence for VI only.
+      init_config.min_landmark_range = reader.model()->minLandmarkRange();
       const bool extended = vislam && init_config.calibrated_essential;
       int limit = extended ? count : std::min(count, 200);
       if (flow) {
         limit = std::min(count, 41);
+        if (early) {
+          const auto& ts = reader.timestamps();
+          limit = static_cast<int>(std::upper_bound(ts.begin(), ts.begin() + limit,
+                                                    ts.front() + 1000000000LL) - ts.begin());
+        }
         // At a slow start a wide lens often retains the same tracks well
         // beyond two seconds. Wait for real parallax while overlap lasts.
-        if (wide_vi) {
+        if (wide_vi && !early) {
           const auto& ts = reader.timestamps();
           while (limit < std::min(count, 200) &&
                  ts[limit] - ts.front() <= 8000000000LL)
@@ -412,9 +486,12 @@ static void ProcessStereo(const StereoSequence& source,
       }
       for (int k = flow ? 5 : 1; k < limit; k += k < 200 ? 1 : 5) {
         if (hooks.cancel_checkpoint) hooks.cancel_checkpoint();
-        auto candidate = reader.Read(k);
+        auto candidate = seed_images.Read(k);
+        if (hooks.initialization_image) hooks.initialization_image(k, candidate);
         if (flow) {
-          const auto matches = frontend.Track(first.left, candidate.left, anchors);
+          const auto matches = frontend.Track(
+              first.left, candidate.left, anchors, 1., {}, nullptr, nullptr,
+              candidate.left_mask);
           if (k > 40 && static_cast<int>(matches.size()) <
                             init_config.min_triangulated)
             break;
@@ -428,7 +505,8 @@ static void ProcessStereo(const StereoSequence& source,
           init = InitializeFromCorrespondences(a, b, calibration, init_config);
         } else {
           init = InitializeMonocular(first.left, candidate.left, calibration,
-                                     init_config);
+                                     init_config, first.left_mask,
+                                     candidate.left_mask);
         }
         // A high median parallax among a small cheirality subset is
         // insufficient: a rotation-only pair can pass that test.
@@ -442,30 +520,44 @@ static void ProcessStereo(const StereoSequence& source,
         }
       }
     };
+    // A well-observed original anchor preserves the first motion and
+    // gives alignment a longer baseline than an arbitrary later restart.
+    // Only prefer it over the gyro hypothesis if the tracks survive the
+    // next six frames and cover at least half the initial feature budget.
+    const auto optical_seed = [&](bool early) {
+      init_config.ransac_threshold_px = .5;
+      init_config.min_parallax_deg = 1.25;
+      init_config.calibrated_essential = true;
+      init_config.min_triangulated = 65;
+      find_initial_pair(6, early ? 200 : 30, true, early);
+    };
+    if (wide_vi && config.async_history && config.rolling_shutter.value_or(false) &&
+        anchors.size() >= 200)
+      optical_seed(true);
     std::optional<Vector3> startup_bias;
-    if (vislam) {
+    if (vislam && init_frame < 0) {
       auto gyro = FindGyroSeed(
-          reader, vislam->Measurements(), config, count, frontend,
+          seed_images, vislam->Measurements(), config, count, frontend,
           hooks.cancel_checkpoint,
           [&](const auto& seed, const auto& image, int i) {
+            if (seed.model == "gyro_short" || seed.model == "gyro_short_refined")
+              return verify(seed, image, i, 5,
+                            std::max<size_t>(120, 2 * seed.points3d.size() / 5));
+            if (seed.model == "gyro_flow")
+              return verify(seed, image, i, 5,
+                            std::max<size_t>(38, 2 * seed.points3d.size() / 5));
             return verify(seed, image, i, 11, std::max<size_t>(60, seed.points3d.size() / 2));
-          });
+          }, hooks.initialization_image);
       if (gyro) {
         origin = gyro->anchor;
         init_frame = gyro->second;
         startup_bias = gyro->gyro_bias;
         init = std::move(gyro->initialization);
-        first = reader.Read(origin);
-        previous = reader.Read(init_frame);
+        first = seed_images.Read(origin);
+        previous = seed_images.Read(init_frame);
       }
     }
-    if (init_frame < 0 && !anchors.empty()) {
-      init_config.ransac_threshold_px = .5;
-      init_config.min_parallax_deg = 1.25;
-      init_config.calibrated_essential = true;
-      init_config.min_triangulated = 65;
-      find_initial_pair(6, 30, true);
-    }
+    if (init_frame < 0 && !anchors.empty()) optical_seed(false);
     const bool flow_seed = init_frame >= 0 && !startup_bias;
     const bool verified_seed = flow_seed || startup_bias.has_value();
     if (!verified_seed) {
@@ -518,11 +610,12 @@ static void ProcessStereo(const StereoSequence& source,
       StereoImages last = previous;
       for (int i = init_frame - 1; i > origin && init_frame - i <= history; --i) {
         if (hooks.cancel_checkpoint) hooks.cancel_checkpoint();
-        auto earlier = reader.Read(i);
+        auto earlier = seed_images.Read(i);
         auto pose = frames[i];
         pose.pose = frames[i + 1].pose;
-        pose.observations = frontend.Track(last.left, earlier.left,
-                                            frames[i + 1].observations);
+        pose.observations = frontend.Track(
+            last.left, earlier.left, frames[i + 1].observations, 1., {},
+            nullptr, nullptr, earlier.left_mask);
         publisher.Stamp(pose, earlier.left_exposure_seconds);
         if (!optimizer.Track(pose, points) || pose.observations.size() < 30) break;
         pose.status = "mono_verified";
@@ -553,7 +646,15 @@ static void ProcessStereo(const StereoSequence& source,
                    << ",\"triangulated\":" << init.triangulated
                    << ",\"verified_tracks\":" << verified_tracks
                    << ",\"flow_seed\":" << (flow_seed ? "true" : "false")
-                   << ",\"verified_history\":" << verified_history;
+                   << ",\"verified_history\":" << verified_history
+                   << ",\"cached_reads\":" << seed_images.hits()
+                   << ",\"last_requested_frame\":" << seed_images.last_requested()
+                   << ",\"seed_start_steady_ns\":"
+                   << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          seed_start.time_since_epoch()).count()
+                   << ",\"visual_wall_ms\":"
+                   << std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - seed_start).count();
     if (startup_bias)
       initialization << ",\"gyro_bias\":[" << startup_bias->x() << ','
                      << startup_bias->y() << ',' << startup_bias->z() << ']';
@@ -804,8 +905,12 @@ static void ProcessStereo(const StereoSequence& source,
     BundleSubmitMetrics commit_feedback;
     CommitFrameMessage message;
     message.keyframe = std::move(decision.keyframe);
-    if (message.keyframe && vislam && config.mono_scale_window_s > 0.)
-      message.keyframe->meters_per_unit = vislam->Scale();
+    if (message.keyframe && config.monocular && vislam) {
+      if (*config.rolling_shutter)
+        message.keyframe->meters_per_unit = vislam->GravityFromMap() ? vislam->Scale() : 0.;
+      else if (config.mono_scale_window_s > 0.)
+        message.keyframe->meters_per_unit = vislam->Scale();
+    }
     message.ordinary = std::move(decision.ordinary);
     message.source = decision.source;
     message.fallback_eligible = decision.fallback_eligible;
@@ -874,7 +979,9 @@ static void ProcessStereo(const StereoSequence& source,
         ahead_image = image_input.Next(id + 1);
         auto& flow = *ahead_flow;
         flow.matches = frontend.Track(images.left, ahead_image->images.left,
-                                       flow.source, 1., flow.predictions);
+                                       flow.source, 1., flow.predictions,
+                                       nullptr, nullptr,
+                                       ahead_image->images.left_mask);
         if (!config.monocular)
           frontend.MatchStereo(ahead_image->images, flow.matches, !config.anchor_tracking);
         const auto end = FrameClock::now();

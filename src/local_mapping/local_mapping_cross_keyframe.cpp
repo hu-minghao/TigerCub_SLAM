@@ -17,8 +17,9 @@ bool RecentHost(const std::vector<StereoFrame>& frames,
          current.timestamp - frames[host].timestamp <=
              kCrossKeyframeMaxHostAgeNs;
 }
-bool Visible(const StereoCameraRig& rig, const CameraPose& pose,
+bool Visible(const StereoModelContext& model, const CameraPose& pose,
              const Landmark& point, cv::Point2f pixel) {
+  const auto& rig = model.rig();
   const Eigen::Vector2d measured(pixel.x, pixel.y);
   const auto& calibration = rig.left().calibration();
   if (!measured.allFinite() || measured.x() < 0 || measured.y() < 0 ||
@@ -26,7 +27,8 @@ bool Visible(const StereoCameraRig& rig, const CameraPose& pose,
     return false;
   const auto local = pose.Transform(point.position);
   const double range = local.norm();
-  if (!(range >= .3 && range <= 65)) return false;
+  if (!(range >= model.minLandmarkRange() && range <= model.maxLandmarkRange()))
+    return false;
   Vector3 ray;
   Eigen::Vector2d projected;
   return rig.UnprojectLeft(measured, ray) && ray.dot(local) > 0 &&
@@ -224,7 +226,7 @@ size_t LocalMappingBackend::CommitCrossKeyframeLinks(
     return local_landmark_aliases_ ? local_landmark_aliases_->Canonical(id)
                                    : id;
   };
-  const auto& rig = factory_->geometry()->workingModel()->rig();
+  const auto& model = *factory_->geometry()->workingModel();
   for (size_t i = 0; i < std::min(links.size(), kMaxBatch); ++i) {
     if (current.observations.size() >= max_observations_) break;
     const auto& link = links[i];
@@ -239,12 +241,12 @@ size_t LocalMappingBackend::CommitCrossKeyframeLinks(
       continue;
     const auto& host = frames_[link.host];
     const auto& point = points_[id];
-    if (!Visible(rig, current.pose, point, link.current_pixel)) continue;
+    if (!Visible(model, current.pose, point, link.current_pixel)) continue;
     const auto match =
         std::find_if(host.observations.begin(), host.observations.end(),
                      [&](const Observation& o) {
                        return canonical(o.point) == id &&
-                              Visible(rig, host.pose, point, o.pixel) &&
+                              Visible(model, host.pose, point, o.pixel) &&
                               factory_->Inlier(host.pose, o, point, 3.5);
                      });
     if (match == host.observations.end()) continue;

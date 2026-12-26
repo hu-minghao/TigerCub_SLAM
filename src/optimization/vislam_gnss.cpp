@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include "gnss_observations.h"
+#include "tiger_vslam/ceres_manifold_compat.h"
 
 namespace keyframe::inertial {
 namespace {
@@ -594,8 +595,7 @@ bool GnssWindow::AddFactors(ceres::Problem& problem,
     for (int j = 0; j < 4; ++j)
       if (!visible[j]) absent.push_back(j);
     if (!absent.empty())
-      problem.SetParameterization(obs.clock.data(),
-                                  new ceres::SubsetParameterization(5, absent));
+      ceres_compat::SetManifold(problem, obs.clock.data(), ceres_compat::Subset(5, absent));
     if (previous && !obs.epoch->clock_reset && span <= 5.) {
       for (int k = 0; k < 5; ++k) {
         if (k < 4 && (!visible[k] || !previous_visible[k])) continue;

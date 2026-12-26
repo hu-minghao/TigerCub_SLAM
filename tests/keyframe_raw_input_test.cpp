@@ -58,6 +58,50 @@ void WriteCamera(const std::filesystem::path& root, int index,
       stream << (row || col ? "," : "") << body(row, col);
   stream << "]\n";
 }
+void RateLimit() {
+  using namespace keyframe;
+  StereoRigCalibration rig;
+  rig.left = rig.right = {CameraProjection::kKannalaBrandt4, 64, 48,
+                          {40, 40, 32, 24}, {0., 0., 0., 0.}};
+  rig.body_from_right(0, 3) = .08;
+  rig.image_mode = StereoImageMode::kRawModel;
+  std::vector<int> reads;
+  const auto loader = [&](int id) {
+    reads.push_back(id);
+    return StereoImages{cv::Mat(48, 64, CV_8U, cv::Scalar(id)),
+                        cv::Mat(48, 64, CV_8U, cv::Scalar(id + 1)),
+                        .001 * id, .002 * id};
+  };
+  std::vector<int64_t> times;
+  for (int i = 0; i <= 90; ++i)
+    times.push_back(1793172194940080000LL + i * 1000000000LL / 30);
+  const StereoSequence source(rig, times, loader);
+  const auto limited = source.WithImageRateLimit(20);
+  Check(reads.empty() && limited.timestamps().size() == 61 &&
+            limited.timestamps().front() == times.front() &&
+            limited.timestamps().back() == times.back(),
+        "30 Hz to 20 Hz must select exposures without decoding");
+  for (int i : {60, 1, 2, 1, 0}) {
+    const int original = (3 * i + 1) / 2;
+    const auto image = limited.Read(i);
+    Check(reads.back() == original && limited.timestamps()[i] == times[original] &&
+              image.left.at<uchar>(0, 0) == original &&
+              image.right.at<uchar>(0, 0) == original + 1 &&
+              image.left_exposure_seconds == .001 * original &&
+              image.right_exposure_seconds == .002 * original,
+          "rate limit must preserve stereo pairing and random access");
+  }
+  Check(reads.size() == 5 && source.WithImageRateLimit(0).timestamps() == times &&
+            source.WithImageRateLimit(60).timestamps() == times,
+        "disabled or faster limit changed input");
+  rig.monocular = true;
+  const std::vector<int64_t> sparse{0, 49990000, 100010000, 500000000, 510000000,
+                                    550000000, 650000000};
+  const auto mono = StereoSequence(rig, sparse, loader).WithImageRateLimit(20);
+  Check(mono.monocular() && mono.timestamps() ==
+            std::vector<int64_t>({0, 49990000, 100010000, 500000000, 550000000, 650000000}),
+        "do not catch up across gaps or reject nominal-rate jitter");
+}
 void RawInput(const std::filesystem::path& root) {
   using namespace keyframe;
   for (int side = 0; side < 2; ++side) WriteCamera(root, side, "equidistant");
@@ -146,6 +190,7 @@ void MixedPhysicalModels(const std::filesystem::path& root) {
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("fixture path required");
+    RateLimit();
     RawInput(argv[1]);
     MixedPhysicalModels(std::filesystem::path(argv[1]) / "mixed");
     return 0;

@@ -90,9 +90,13 @@ class OnlineVislam {
                                     const CameraPose& constant_motion);
   // Only valid between Predict and Prepare on the same tracking snapshot.
   bool CanBridge() const;
+  // A previous visual update failed and has not yet been replaced by
+  // an accepted state. Does not by itself authorize IMU propagation.
+  bool WeakVisualRejectionPending() const;
   // Recover pixels from recently fitted VI views before the visual pose
   // solver runs. All IDs must still belong to this map snapshot.
-  size_t RecoverHistoryTracks(StereoFrame& frame, const LocalMapSnapshot& map);
+  size_t RecoverHistoryTracks(StereoFrame& frame, const LocalMapSnapshot& map,
+                              const cv::Mat& allowed_mask = {});
   void RefineTracking(StereoFrame& frame, const LocalMapSnapshot& map);
   bool RecoverTranslation(StereoFrame& frame, const LocalMapSnapshot& map);
   void Prepare(LocalMappingBackend& backend);

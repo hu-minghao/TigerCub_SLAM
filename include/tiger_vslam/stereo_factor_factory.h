@@ -4,6 +4,7 @@
 #include "tiger_vslam/observation_contract.h"
 namespace keyframe {
 struct TrackingResult;
+struct CrossKeyframeMatch;
 struct Variables;
 
 class StereoFactorFactory {
@@ -47,13 +48,14 @@ class StereoFactorFactory {
   friend TrackingResult DescribeTrackingWithPointLookup(
       const StereoFrame&, const std::vector<ObservationGroupId>&,
       const std::function<Vector3(int)>&, const StereoFactorFactory&, bool,
-      bool, const std::string&);
+      bool, const std::string&, const std::vector<CrossKeyframeMatch>&);
   bool ValidateMeasurement(const Observation& observation,
                            Vector3* left_bearing) const;
   bool InlierForValidatedMeasurement(const CameraPose& pose,
                                      const Observation& observation,
                                      const Landmark& point,
-                                     double threshold) const;
+                                     double threshold,
+                                     double squared_scale = 1.) const;
   // Requires a bound factory and an observation checked by ValidMeasurement.
   bool TrackingResidualSquared(const CameraPose& pose,
                                const Variables& variables,

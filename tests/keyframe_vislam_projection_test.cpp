@@ -20,6 +20,56 @@ void Check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
 
+void GyroSeedSupport() {
+  Check(StrongerFlowSeedSupport(200000000, 8., 130) == 195 &&
+            StrongerFlowSeedSupport(180000000, 6., 70) == 120,
+        "A replacement after a fast turn needs substantially more support");
+  Check(!StrongerFlowSeedSupport(179999999, 8., 130) &&
+            !StrongerFlowSeedSupport(200000000, 5., 130) &&
+            !StrongerFlowSeedSupport(200000000, 8., 180),
+        "A short, low-parallax or well populated seed should start immediately");
+}
+
+void ShortGyroSeed(const ViewProjection& camera) {
+  const Matrix3 rotation = Eigen::AngleAxisd(.18, Vector3::UnitX()).toRotationMatrix();
+  const Vector3 translation(.024, -.006, .004);
+  std::vector<Pixel> corners;
+  std::vector<Observation> tracked, stationary;
+  for (int y = -9; y <= 9; ++y) {
+    for (int x = -11; x <= 11; ++x) {
+      const double z = 1.2 + .17 * ((x * x + 7 * y * y) % 13);
+      const Vector3 ray(x * .09, y * .09, 1.);
+      Pixel a, b, c;
+      Check(camera.Left(ray, a) && camera.Left(rotation * ray, b) &&
+                camera.Left(rotation * (z * ray) + translation, c),
+            "Invalid gyro motion fixture");
+      const int id = corners.size();
+      corners.push_back(a);
+      stationary.push_back({id, b});
+      tracked.push_back({id, c});
+    }
+  }
+  Check(!FitShortGyroSeed(corners, stationary, rotation, camera, .5).success,
+        "A pure rotation has no observable translation");
+  Check(!FitShortGyroSeed(corners, tracked, rotation, camera, .18).success,
+        "Do not infer a weak baseline over a short interval");
+  auto seed = FitShortGyroSeed(corners, tracked, rotation, camera, .5);
+  Check(seed.success && seed.model == "gyro_short" && seed.points3d.size() > 350 &&
+            seed.translation.dot(translation.normalized()) > .999,
+        "Short well-supported gyro seed did not preserve translation");
+  const Matrix3 biased = Eigen::AngleAxisd(.007, Vector3::UnitZ()) * rotation;
+  Check(!FitShortGyroSeed(corners, stationary, biased, camera, .5).success,
+        "A small gyro error alone must not create depth");
+  seed = FitShortGyroSeed(corners, tracked, biased, camera, .5);
+  Check(seed.success && seed.model == "gyro_short_refined" &&
+            Eigen::AngleAxisd(seed.rotation * rotation.transpose()).angle() < .002 &&
+            seed.translation.dot(translation.normalized()) > .99,
+        "Failed to refine the relative rotation in a narrow baseline");
+  tracked.resize(200);
+  Check(!FitShortGyroSeed(corners, tracked, rotation, camera, .5).success,
+        "Narrow baseline requires enough independent tracks");
+}
+
 void SeedNormalization() {
   MonoInitialization seed;
   seed.translation = Vector3(1., 0., 0.);
@@ -484,6 +534,8 @@ int main() {
   RightDifferential(rectified, {.5, -.2, 2.});
   ArchivedLandmarks(rectified);
   ArchivedLandmarks(model);
+  GyroSeedSupport();
+  ShortGyroSeed(model);
   SeedNormalization();
   SharedStereoTracks();
   Bearings(model, rig);

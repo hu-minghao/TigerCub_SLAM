@@ -41,8 +41,10 @@ KeyframePolicy::KeyframePolicy(
       monocular_(monocular),
       realtime_stereo_vi_(!monocular && realtime_stereo_vi),
       near_depth_(35 * (context ? context->rig().baseline() : camera.baseline)),
+      // Start triangulating before a long RS frame interval leaves
+      // fewer than 15 common landmarks for the next keyframe.
       minimum_tracked_(monocular
-                           ? 40
+                           ? (context && context->rollingShutter() ? 75 : 40)
                            : std::clamp<int64_t>(2LL * feature_target / 3, 50,
                                                  250)) {
   if (!monocular_) near_counter_.emplace(camera, context);
@@ -104,6 +106,11 @@ KeyframeDemand KeyframePolicy::Evaluate(
     if (!result.pose_valid) return demand;
     const int64_t distance = static_cast<int64_t>(result.frame.id) - last->id;
     if (distance <= 0) return demand;
+    if (result.temporal_matches.size() >= kMinTemporalRecovery) {
+      demand.requested = demand.urgent = true;
+      demand.reasons |= static_cast<uint32_t>(KeyframeReason::kLowSupport);
+      return demand;
+    }
     demand.translation =
         (result.frame.pose.Center() - last->pose.Center()).norm();
     demand.rotation = Eigen::AngleAxisd(result.frame.pose.rotation *

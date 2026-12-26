@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <locale>
@@ -54,6 +55,16 @@ int main(int argc, char** argv) {
                   std::chrono::steady_clock::time_point::max(),
           "disabled/normal/saturated deadline calculation");
     const std::filesystem::path output = argv[1];
+    const auto profile = output.string() + ".rate.yaml";
+    std::ofstream(profile) << "use_imu: true\nimage_rate_hz: 20\ntrack_outliers: true\n";
+    const auto limited = ValidateStereoPipelineConfig(LoadBackendConfig(profile, {}));
+    Check(limited.image_rate_hz == 20 && limited.track_outliers &&
+              *limited.track_ray_check, "image rate and track screening");
+    for (const auto* invalid : {"-1", ".nan", ".inf", "fast", "10\nimage_rate_hz: 20"}) {
+      std::ofstream(profile) << "use_imu: true\nimage_rate_hz: " << invalid << "\n";
+      Reject([&] { LoadBackendConfig(profile, {}); }, "image_rate_hz");
+    }
+    std::filesystem::remove(profile);
     Check(!std::filesystem::exists(output), "rejection output must not exist");
     Cli({"tiger_vslam", "--lk-orb-threshold", "257"},
         "--lk-orb-threshold must be between 0 and 256");

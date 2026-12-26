@@ -5,6 +5,7 @@
 #include <thread>
 
 #include "keyframe_frontend_fixture.h"
+#include "../src/pipeline/mono_vi_seed.h"
 #include "tiger_vslam/runtime_data.h"
 #include "tiger_vslam/stereo_image_prefetch.h"
 
@@ -94,6 +95,24 @@ void Pipeline(const Path& root, StereoImageMode mode) {
       Check(cv::imwrite(path.string(), image), "distinct input write failed");
     }
   EurocReader reader(input, mode);
+  if (mode == StereoImageMode::kRawModel) {
+    const StereoSequence mono(input, mode, true);
+    for (bool enabled : {false, true}) {
+      MonoSeedImages images(mono, 6, enabled, {});
+      int last_requested = -1;
+      for (const int id : {2, 3, 4, 1, 3, 2, 5}) {
+        const auto image = images.Read(id);
+        last_requested = std::max(last_requested, id);
+        Check(images.last_requested() == last_requested,
+              "Seed lookahead counted a speculative read or forgot a later observation");
+        Check(image.right.empty() &&
+                  cv::norm(image.left, mono.Read(id).left, cv::NORM_INF) == 0,
+              "Seed cache changed the mono image or read the right camera");
+      }
+      Check(images.hits() == (enabled ? 2u : 0u),
+            "Seed lookback lost a cached image or consumed the next one");
+    }
+  }
   std::vector<StereoImages> expected;
   for (int id = 0; id < 6; ++id) expected.push_back(reader.Read(id));
   for (bool profile : {true, false}) {

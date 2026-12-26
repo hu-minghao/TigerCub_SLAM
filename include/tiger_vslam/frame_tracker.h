@@ -2,6 +2,7 @@
 #define TIGER_VSLAM_FRAME_TRACKER_H_
 
 #include <chrono>
+#include <deque>
 #include <unordered_map>
 
 #include "tiger_vslam/frontend_telemetry.h"
@@ -12,6 +13,7 @@
 #include "tiger_vslam/stereo_temporal_cycle.h"
 #include "tiger_vslam/exposure_temporal_flow.h"
 #include "tiger_vslam/tracking_result.h"
+#include "tiger_vslam/track_ray_outlier.h"
 
 namespace keyframe {
 struct TrackingFrameInput {
@@ -52,7 +54,8 @@ class FrameTracker {
   FrameTracker(Camera camera, const StereoConfig& config,
                FeatureParallelExecutor* parallel,
                std::shared_ptr<const StereoModelContext> raw_context,
-               std::shared_ptr<const StereoFactorFactory> factory);
+               std::shared_ptr<const StereoFactorFactory> factory,
+               std::shared_ptr<const GyroRotation> gyro = {});
   FrameTrackingOutput Process(const TrackingFrameInput& input,
                               std::shared_ptr<const LocalMapSnapshot> snapshot,
                               const FrameTrackingCallbacks& callbacks,
@@ -66,7 +69,8 @@ class FrameTracker {
   void RememberMapPatches(const cv::Mat& image, const StereoFrame& frame);
   void RecoverMapObservations(StereoFrame& frame, const LocalMapSnapshot& snapshot,
                               const cv::Mat& image, int history_added = 0,
-                              double meters_per_unit = 1.) const;
+                              double meters_per_unit = 1.,
+                              const cv::Mat& mask = {}) const;
   int RefineReplayMap(const StereoImages& images, StereoFrame& frame,
                       const std::vector<StereoFrame>& history,
                       const std::vector<Landmark>& points);
@@ -85,12 +89,33 @@ class FrameTracker {
   RecentMapTracker local_map_;
   Relocalizer relocalizer_;
   TemporalOrbAppearance temporal_appearance_;
+  TrackRayOutlierFilter track_ray_filter_;
+  // The images, recovery seeds and ray checks share a calibrated exposure
+  // time. Online camera/IMU calibration belongs to the VI estimator.
+  std::shared_ptr<const GyroRotation> gyro_;
   // An unobserved frame is never a new optical-flow source.
   struct VisualReference {
     StereoImages images;
     std::vector<Observation> observations;
   };
   std::optional<VisualReference> bridge_reference_;
+  struct TemporalView {
+    int id;
+    int64_t timestamp;
+    cv::Mat image, mask, normalized;
+    const cv::Mat& Image(bool normalize);
+  };
+  std::deque<TemporalView> temporal_views_;
+  bool RetryTranslation(
+      StereoFrame& frame, bool tracked, const CameraPose& prediction,
+      double scale, std::vector<Observation> flow, const LocalMapSnapshot& snapshot,
+      StereoLkPyramids& images,
+      const std::function<void(StereoFrame&)>& stamp);
+  std::vector<CrossKeyframeMatch> RecoverTemporal(
+      StereoFrame& frame, const StereoImages& images, const CameraPose& seed,
+      double search_scale, double meters_per_unit, bool tracked,
+      const LocalMapSnapshot& snapshot,
+      const std::function<void(StereoFrame&)>& stamp, TrackingWorkStatistics& work);
   struct MapPatch {
     cv::Point2f pixel;
     cv::Mat patch;

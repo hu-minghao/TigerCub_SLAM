@@ -26,6 +26,7 @@ namespace {
 constexpr int64_t kMaxSpacing = 599999000;
 constexpr double kRotationStep = .08;
 constexpr double kScaleAgreement = .035;
+constexpr double kSignificantLogScale = .07;
 using Positions = std::unordered_map<int, Vector3>;
 
 CameraPose Body(const State& s) { return {s.Rotation(), s.Position()}; }
@@ -183,6 +184,23 @@ std::optional<ScaleFeedback::Correction> ScaleFeedback::Advance(
   return ready;
 }
 
+std::optional<double> StableDepthRatio(std::array<double, 3> ratios, size_t views,
+                                       size_t supported, bool async_rs) {
+  if (views < 12 || supported < 40) return {};
+  for (double v : ratios)
+    if (!(v > .7 && v < 1.3)) return {};
+  std::sort(ratios.begin(), ratios.end());
+  const double spread = ratios.back() - ratios.front();
+  if (spread >= kScaleAgreement) return {};
+  // A turn can take almost the entire startup scene out of view before
+  // the next fit. Require four times the usual support and half the
+  // spread before acting on a significant change one solve earlier.
+  if (views < 14 && (!async_rs || supported < 160 || spread >= kScaleAgreement / 2 ||
+                     std::abs(std::log(ratios[1])) < kSignificantLogScale))
+    return {};
+  return ratios[1];
+}
+
 bool SignificantDepthChange(double ratio, bool refitted, double accel_step) {
   // The matched-depth votes already tolerate a 3.5% spread. After a
   // successful refit, leave that margin for noise unless the accelerometer
@@ -190,7 +208,7 @@ bool SignificantDepthChange(double ratio, bool refitted, double accel_step) {
   // enter the per-exposure transfer. Reciprocal votes get the same test.
   const double margin = refitted && accel_step < 2. * kMonoAccelSigma
                             ? kScaleAgreement : 0.;
-  return std::abs(std::log(ratio)) >= .07 + margin;
+  return std::abs(std::log(ratio)) >= kSignificantLogScale + margin;
 }
 
 bool RejectAccelSeed(const Bias& bias) {
@@ -379,7 +397,8 @@ struct MetricHistory::Impl {
             : integrate(samples, imu.noise(), joint->BiasValues());
     const auto prior = Propagate(*joint, delta, VislamWindow::Gravity());
     return TrackMetric(ViewProjection(reader), prior, delta, bc, tracking,
-                       frame, transfer, report, &pairs);
+                       frame, transfer, report, &pairs,
+                       config.rolling_shutter.value_or(false) ? .5 : 1.5);
   }
 
   void Append(const StereoFrame& frame, const State& local, const State& metric,
@@ -633,13 +652,12 @@ struct MetricHistory::Impl {
         ratios.emplace_back(stamp, *ratio);
         while (ratios.size() > 3 || stamp - ratios.front().first > 3500000000LL)
           ratios.pop_front();
-        if (ratios.size() == 3 && history.size() >= 14 && fit.supported >= 40 &&
-            shift < .12 && turn < .04) {
-          std::array<double, 3> r{ratios[0].second, ratios[1].second,
-                                  ratios[2].second};
-          std::sort(r.begin(), r.end());
-          if (r.back() - r.front() < kScaleAgreement)
-            propose(r[1], false);
+        if (ratios.size() == 3 && shift < .12 && turn < .04) {
+          if (const auto stable = StableDepthRatio(
+                  {ratios[0].second, ratios[1].second, ratios[2].second},
+                  history.size(), fit.supported,
+                  config.async_history && config.rolling_shutter.value_or(false)))
+            propose(*stable, false);
         }
       }
       if (!config.online_calibration) {

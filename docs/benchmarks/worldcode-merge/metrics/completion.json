@@ -1,0 +1,537 @@
+{
+  "Room1-published": {
+    "input": {
+      "velocity_sources": {
+        "terminal": 0,
+        "odometry": 2667,
+        "finite_difference": 0
+      },
+      "gyro_response": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "mode": "mono",
+      "timeline": "camera",
+      "offset_ns": 0,
+      "gravity_m_s2": [
+        0.0,
+        0.0,
+        9.81
+      ],
+      "edge_hold_ms": 0.0,
+      "held_ns_by_frame": {},
+      "measured_imu_ns": [
+        1520530308181901469,
+        1520530449232329469
+      ],
+      "camera_frames": 2821,
+      "selected_frames": 2821,
+      "input_poses": 2667,
+      "invalid": 0,
+      "excluded": 0,
+      "calibration_source": "vislam.csv",
+      "input_file": "online_poses.csv",
+      "world_frame": "first_pass"
+    },
+    "source": "online",
+    "gaps": [
+      {
+        "first": 0,
+        "last": 153,
+        "frames": 154,
+        "filled": 154,
+        "left": null,
+        "right": 154
+      }
+    ],
+    "max_extrapolation_s": 8.0,
+    "max_imu_ms": 20.0,
+    "repair_status": [],
+    "runtime_s": {
+      "fill": 0.7573203319916502,
+      "viba": 25.179967641015537
+    },
+    "coverage": {
+      "original": {
+        "frames": 2667,
+        "selected": 2821,
+        "coverage_pct": 94.5409429280397,
+        "first_s": 7.700195439000001,
+        "added": 0,
+        "added_visual": 0,
+        "added_without_visual": 0,
+        "added_at_selected": 0,
+        "added_outside_selection": 0,
+        "continuous_s": 133.304268035,
+        "segments": 1
+      },
+      "filled": {
+        "frames": 2821,
+        "selected": 2821,
+        "coverage_pct": 100.0,
+        "first_s": 0.0,
+        "added": 154,
+        "added_visual": 0,
+        "added_without_visual": 154,
+        "added_at_selected": 154,
+        "added_outside_selection": 0,
+        "continuous_s": 141.004463474,
+        "segments": 1
+      },
+      "viba": {
+        "frames": 2821,
+        "selected": 2821,
+        "coverage_pct": 100.0,
+        "first_s": 0.0,
+        "added": 154,
+        "added_visual": 154,
+        "added_without_visual": 0,
+        "added_at_selected": 154,
+        "added_outside_selection": 0,
+        "continuous_s": 141.004463474,
+        "segments": 1
+      }
+    },
+    "viba": {
+      "scope": "gaps",
+      "accepted": 1,
+      "refit_tail_s": 0.0,
+      "revisit_inliers": 0,
+      "optimized_frames": 182,
+      "revisit_requested": false,
+      "full_online": false,
+      "reinitialize": false,
+      "requested": 1,
+      "cameras": 1,
+      "features": 200,
+      "row_delay_s": [
+        0.0
+      ],
+      "status": "accepted",
+      "windows": [
+        {
+          "begin": 0,
+          "end": 182,
+          "accepted": true,
+          "accepted_pass": 27,
+          "accepted_phase": "joint"
+        }
+      ]
+    },
+    "accuracy": {
+      "original": {
+        "all": {
+          "frames": 2602,
+          "ate_cm": 1.6396857421674917,
+          "max_cm": 5.4848433551986835,
+          "pairs_2s": 2111,
+          "rpe_2s_cm": 2.2714891113319995
+        },
+        "shared": {
+          "frames": 2602,
+          "ate_cm": 1.6396857421674917,
+          "max_cm": 5.4848433551986835,
+          "pairs_2s": 2111,
+          "rpe_2s_cm": 2.2714891113319995
+        },
+        "added": {
+          "frames": 0,
+          "pairs_2s": 0
+        }
+      },
+      "filled": {
+        "all": {
+          "frames": 2756,
+          "ate_cm": 26.695070038118995,
+          "max_cm": 285.634194054577,
+          "pairs_2s": 2265,
+          "rpe_2s_cm": 18.93933309556073
+        },
+        "shared": {
+          "frames": 2602,
+          "ate_cm": 1.6396857421674917,
+          "max_cm": 5.4848433551986835,
+          "pairs_2s": 2111,
+          "rpe_2s_cm": 2.2714891113319995
+        },
+        "added": {
+          "frames": 154,
+          "ate_cm": 114.6716785823158,
+          "max_cm": 291.2452230358043,
+          "pairs_2s": 114,
+          "rpe_2s_cm": 83.80784263169654
+        }
+      },
+      "viba": {
+        "all": {
+          "frames": 2756,
+          "ate_cm": 1.6035914533656819,
+          "max_cm": 5.496613503466398,
+          "pairs_2s": 2265,
+          "rpe_2s_cm": 2.1996684909890214
+        },
+        "shared": {
+          "frames": 2602,
+          "ate_cm": 1.6396023877283012,
+          "max_cm": 5.484855303799488,
+          "pairs_2s": 2111,
+          "rpe_2s_cm": 2.270278623104876
+        },
+        "added": {
+          "frames": 154,
+          "ate_cm": 0.7961520471303839,
+          "max_cm": 1.276375517477495,
+          "pairs_2s": 114,
+          "rpe_2s_cm": 0.3025986472794512
+        }
+      }
+    }
+  },
+  "Room1-published-2": {
+    "input": {
+      "velocity_sources": {
+        "terminal": 0,
+        "odometry": 2667,
+        "finite_difference": 0
+      },
+      "gyro_response": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "mode": "mono",
+      "timeline": "camera",
+      "offset_ns": 0,
+      "gravity_m_s2": [
+        0.0,
+        0.0,
+        9.81
+      ],
+      "edge_hold_ms": 0.0,
+      "held_ns_by_frame": {},
+      "measured_imu_ns": [
+        1520530308181901469,
+        1520530449232329469
+      ],
+      "camera_frames": 2821,
+      "selected_frames": 2821,
+      "input_poses": 2667,
+      "invalid": 0,
+      "excluded": 0,
+      "calibration_source": "vislam.csv",
+      "input_file": "online_poses.csv",
+      "world_frame": "first_pass"
+    },
+    "source": "online",
+    "gaps": [
+      {
+        "first": 0,
+        "last": 153,
+        "frames": 154,
+        "filled": 154,
+        "left": null,
+        "right": 154
+      }
+    ],
+    "max_extrapolation_s": 8.0,
+    "max_imu_ms": 20.0,
+    "repair_status": [],
+    "runtime_s": {
+      "fill": 0.7704445379786193,
+      "viba": 21.95311808004044
+    },
+    "coverage": {
+      "original": {
+        "frames": 2667,
+        "selected": 2821,
+        "coverage_pct": 94.5409429280397,
+        "first_s": 7.700195439000001,
+        "added": 0,
+        "added_visual": 0,
+        "added_without_visual": 0,
+        "added_at_selected": 0,
+        "added_outside_selection": 0,
+        "continuous_s": 133.304268035,
+        "segments": 1
+      },
+      "filled": {
+        "frames": 2821,
+        "selected": 2821,
+        "coverage_pct": 100.0,
+        "first_s": 0.0,
+        "added": 154,
+        "added_visual": 0,
+        "added_without_visual": 154,
+        "added_at_selected": 154,
+        "added_outside_selection": 0,
+        "continuous_s": 141.004463474,
+        "segments": 1
+      },
+      "viba": {
+        "frames": 2821,
+        "selected": 2821,
+        "coverage_pct": 100.0,
+        "first_s": 0.0,
+        "added": 154,
+        "added_visual": 154,
+        "added_without_visual": 0,
+        "added_at_selected": 154,
+        "added_outside_selection": 0,
+        "continuous_s": 141.004463474,
+        "segments": 1
+      }
+    },
+    "viba": {
+      "scope": "gaps",
+      "accepted": 1,
+      "refit_tail_s": 0.0,
+      "revisit_inliers": 0,
+      "optimized_frames": 182,
+      "revisit_requested": false,
+      "full_online": false,
+      "reinitialize": false,
+      "requested": 1,
+      "cameras": 1,
+      "features": 200,
+      "row_delay_s": [
+        0.0
+      ],
+      "status": "accepted",
+      "windows": [
+        {
+          "begin": 0,
+          "end": 182,
+          "accepted": true,
+          "accepted_pass": 27,
+          "accepted_phase": "joint"
+        }
+      ]
+    },
+    "accuracy": {
+      "original": {
+        "all": {
+          "frames": 2602,
+          "ate_cm": 1.544243600005387,
+          "max_cm": 5.527693610615851,
+          "pairs_2s": 2111,
+          "rpe_2s_cm": 2.183426337712265
+        },
+        "shared": {
+          "frames": 2602,
+          "ate_cm": 1.544243600005387,
+          "max_cm": 5.527693610615851,
+          "pairs_2s": 2111,
+          "rpe_2s_cm": 2.183426337712265
+        },
+        "added": {
+          "frames": 0,
+          "pairs_2s": 0
+        }
+      },
+      "filled": {
+        "all": {
+          "frames": 2756,
+          "ate_cm": 26.70514323645708,
+          "max_cm": 285.73833912008416,
+          "pairs_2s": 2265,
+          "rpe_2s_cm": 18.92974967185652
+        },
+        "shared": {
+          "frames": 2602,
+          "ate_cm": 1.544243600005387,
+          "max_cm": 5.527693610615851,
+          "pairs_2s": 2111,
+          "rpe_2s_cm": 2.183426337712265
+        },
+        "added": {
+          "frames": 154,
+          "ate_cm": 114.74052868663763,
+          "max_cm": 291.35657537673603,
+          "pairs_2s": 114,
+          "rpe_2s_cm": 83.80784263169654
+        }
+      },
+      "viba": {
+        "all": {
+          "frames": 2756,
+          "ate_cm": 1.510269431451777,
+          "max_cm": 5.557114071393949,
+          "pairs_2s": 2265,
+          "rpe_2s_cm": 2.114685174937997
+        },
+        "shared": {
+          "frames": 2602,
+          "ate_cm": 1.5440775284799566,
+          "max_cm": 5.527626560523269,
+          "pairs_2s": 2111,
+          "rpe_2s_cm": 2.1813969626228986
+        },
+        "added": {
+          "frames": 154,
+          "ate_cm": 0.753884968232419,
+          "max_cm": 1.2338356681963933,
+          "pairs_2s": 114,
+          "rpe_2s_cm": 0.2738917399313828
+        }
+      }
+    }
+  },
+  "ISuit-online-only": {
+    "input": {
+      "velocity_sources": {
+        "terminal": 0,
+        "odometry": 482,
+        "finite_difference": 0
+      },
+      "gyro_response": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "mode": "mono",
+      "timeline": "selected",
+      "offset_ns": -17100000,
+      "gravity_m_s2": [
+        0.0,
+        0.0,
+        9.81
+      ],
+      "edge_hold_ms": 0.0,
+      "held_ns_by_frame": {},
+      "measured_imu_ns": [
+        1780914111582418918,
+        1780914141587421178
+      ],
+      "camera_frames": 886,
+      "selected_frames": 591,
+      "input_poses": 482,
+      "invalid": 0,
+      "excluded": 0,
+      "calibration_source": "vislam.csv",
+      "input_file": "online_poses.csv",
+      "world_frame": "first_pass"
+    },
+    "source": "online",
+    "gaps": [
+      {
+        "first": 0,
+        "last": 108,
+        "frames": 109,
+        "filled": 109,
+        "left": null,
+        "right": 109
+      }
+    ],
+    "max_extrapolation_s": 6.0,
+    "max_imu_ms": 20.0,
+    "repair_status": [],
+    "runtime_s": {
+      "fill": 0.15410994295962155,
+      "viba": 9.848744223942049
+    },
+    "coverage": {
+      "original": {
+        "frames": 482,
+        "selected": 591,
+        "coverage_pct": 81.55668358714044,
+        "first_s": 5.466639042000001,
+        "added": 0,
+        "added_visual": 0,
+        "added_without_visual": 0,
+        "added_at_selected": 0,
+        "added_outside_selection": 0,
+        "continuous_s": 24.033341885000002,
+        "segments": 1
+      },
+      "filled": {
+        "frames": 591,
+        "selected": 591,
+        "coverage_pct": 100.0,
+        "first_s": 0.0,
+        "added": 109,
+        "added_visual": 0,
+        "added_without_visual": 109,
+        "added_at_selected": 109,
+        "added_outside_selection": 0,
+        "continuous_s": 29.499980927000003,
+        "segments": 1
+      },
+      "viba": {
+        "frames": 591,
+        "selected": 591,
+        "coverage_pct": 100.0,
+        "first_s": 0.0,
+        "added": 109,
+        "added_visual": 109,
+        "added_without_visual": 0,
+        "added_at_selected": 109,
+        "added_outside_selection": 0,
+        "continuous_s": 29.499980927000003,
+        "segments": 1
+      }
+    },
+    "viba": {
+      "scope": "gaps",
+      "accepted": 1,
+      "refit_tail_s": 0.0,
+      "revisit_inliers": 0,
+      "optimized_frames": 137,
+      "revisit_requested": false,
+      "full_online": false,
+      "reinitialize": false,
+      "requested": 1,
+      "cameras": 1,
+      "features": 200,
+      "row_delay_s": [
+        3.804e-05
+      ],
+      "status": "accepted",
+      "windows": [
+        {
+          "begin": 0,
+          "end": 137,
+          "accepted": true,
+          "accepted_pass": 20,
+          "accepted_phase": "joint"
+        }
+      ]
+    }
+  }
+}

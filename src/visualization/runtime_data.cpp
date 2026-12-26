@@ -332,6 +332,8 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(DisplayFrame packet) {
                    packet.diagnostics, packet.map->landmarks, refresh_metrics)
       : BuildFrame(packet.images, frames, {}, {}, packet.diagnostics, {},
                    refresh_metrics);
+  if (refresh_metrics && packet.map)
+    snapshot->display_sample_ms = packet.map->capture_ms;
   evaluated_map_ = std::move(packet.map);
   snapshot->keyframes = static_cast<int>(packet.keyframe_count);
   snapshot->landmarks = static_cast<int>(packet.landmark_count);

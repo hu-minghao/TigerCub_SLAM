@@ -41,6 +41,60 @@ std::vector<keyframe::Observation> Features(const cv::Mat& image) {
           {static_cast<int>(i), corners[i], corners[i].x, corners[i].y});
   return result;
 }
+void LargeMotionUsesRoundTripVerification(keyframe::FlowPass pass) {
+  const auto a = Texture();
+  cv::Mat b;
+  const cv::Matx23d shift(1, 0, 54, 0, 1, 12);
+  cv::warpAffine(a, b, shift, a.size());
+  std::vector<cv::Point2f> before, seeds;
+  for (const auto& obs : Features(a)) {
+    const auto p = obs.pixel;
+    if (p.x < 30 || p.x > 230 || p.y < 30 || p.y > 195) continue;
+    before.push_back(p);
+    seeds.push_back(p + cv::Point2f(53, 13));
+  }
+  const auto tracked = keyframe::MotionSeededFlow(
+      a, b, before, seeds, .6, nullptr, nullptr, pass);
+  size_t accurate = 0;
+  for (size_t i = 0; i < before.size(); ++i) {
+    if (tracked.valid[i] &&
+        cv::norm(tracked.forward[i] - before[i] - cv::Point2f(54, 12)) < .6)
+      ++accurate;
+  }
+  Check(accurate >= 30, "large motion must retain verified tracks");
+  keyframe::TemporalPyramids pair;
+  pair.Prepare(a, b);
+  keyframe::TemporalFlowResult missed;
+  missed.forward = before;
+  missed.valid.resize(before.size());
+  missed.valid[0] = 1;
+  auto masked_seeds = seeds;
+  masked_seeds[1] = {-1, -1};
+  cv::Mat mask(b.size(), CV_8UC1, cv::Scalar(255));
+  cv::circle(mask, seeds[2], 4, cv::Scalar(0), -1);
+  keyframe::RetryProjectedFlow(pair, before, masked_seeds, mask, missed);
+  Check(missed.valid[0] && missed.forward[0] == before[0] &&
+            !missed.valid[1] && !missed.valid[2],
+        "Local retry preserves accepted tracks and skips invalid or masked seeds");
+  size_t restored = 0;
+  for (size_t i = 3; i < before.size(); ++i)
+    if (missed.valid[i] &&
+        cv::norm(missed.forward[i] - before[i] - cv::Point2f(54, 12)) < .5)
+      ++restored;
+  Check(restored >= 20, "Local retry must measure the image residual at the seed");
+  b.setTo(cv::Scalar(0));
+  const auto occluded = keyframe::MotionSeededFlow(
+      a, b, before, seeds, .6, nullptr, nullptr, pass);
+  Check(std::count(occluded.valid.begin(), occluded.valid.end(), 1) == 0,
+        "a motion prediction alone must never create a correspondence");
+  keyframe::TemporalPyramids blank;
+  blank.Prepare(a, b);
+  auto failed = occluded;
+  keyframe::RetryProjectedFlow(blank, before, seeds, mask, failed);
+  Check(std::count(failed.valid.begin(), failed.valid.end(), 1) == 0,
+        "Local retry cannot create a correspondence through occlusion");
+}
+
 void ReusePyramidsAcrossFrames() {
   using namespace keyframe;
   const auto a = Texture();
@@ -52,6 +106,10 @@ void ReusePyramidsAcrossFrames() {
   pyramids.Prepare(b, c);
   Check(pyramids.previous.front().data == retained.data,
         "repeatedly rebuilding the same source image");
+  const auto source = pyramids.previous.front();
+  pyramids.Prepare(b, a);
+  Check(pyramids.previous.front().data == source.data && pyramids.Matches(a),
+        "recovery should reuse the middle image when trying another host");
   cv::Mat alternate = a.clone();
   alternate.setTo(cv::Scalar(12));
   pyramids.Prepare(alternate, c);
@@ -86,8 +144,8 @@ void DeferredCornerMask() {
       cv::Mat mask(image.size(), CV_8U, cv::Scalar(255));
       if (x) mask.colRange(0, x).setTo(0);
       cv::circle(mask, {173, 120}, 17, 0, -1);
-      for (const double quality : {.01, .0025}) {
-        for (int limit : {7, 320}) {
+      for (const double quality : {.01, .0025, .0008}) {
+        for (int limit : {7, 320, 2304}) {
           std::vector<cv::Point2f> reference;
           cv::goodFeaturesToTrack(image, reference, limit, quality, 8, mask);
           Check(reference == response.Select(mask, limit, quality),
@@ -330,6 +388,8 @@ void RecoveredRightTrackFailureIsMonocular() {
 int main() {
   try {
     SeededFlowKeepsPointOrder();
+    LargeMotionUsesRoundTripVerification(keyframe::FlowPass::kTracking);
+    LargeMotionUsesRoundTripVerification(keyframe::FlowPass::kRecovery);
     ReusePyramidsAcrossFrames();
     DeferredCornerMask();
     SharedCandidatePyramids(1);

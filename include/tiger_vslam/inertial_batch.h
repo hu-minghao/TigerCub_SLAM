@@ -40,9 +40,14 @@ struct Solution {
   std::vector<State> states;
   Vector3 gravity = Vector3::Zero();
   bool geometry_changed = false, points_changed = false;
+  // Terminal estimates only. A replay must never put these retrospective
+  // observations into the live map, initialization or first-publication log.
+  std::vector<StereoFrame> startup_frames;
 };
 State Propagate(const State& initial, const Preintegration& delta,
                 const Vector3& gravity);
+State PropagateBackward(const State& end, const Preintegration& delta,
+                        const Vector3& gravity);
 State Condition(const State& predicted, const State& predicted_end,
                 const State& start, const State& end, double alpha,
                 double duration);

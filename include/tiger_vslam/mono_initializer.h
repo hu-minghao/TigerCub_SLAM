@@ -27,6 +27,7 @@ struct MonoInitializerConfig {
   double max_homography_parallax_deg = 1.0;
   double ransac_probability = 0.99;
   bool calibrated_essential = false;
+  double min_landmark_range = .3;
 };
 
 struct MonoInitialization {
@@ -49,7 +50,9 @@ struct MonoInitialization {
 MonoInitialization InitializeMonocular(const cv::Mat& image0,
                                        const cv::Mat& image1,
                                        const CameraCalibration& calibration,
-                                       const MonoInitializerConfig& config = {});
+                                       const MonoInitializerConfig& config = {},
+                                       const cv::Mat& mask0 = {},
+                                       const cv::Mat& mask1 = {});
 
 // Core estimator for pre-matched correspondences (also used by tests).
 MonoInitialization InitializeFromCorrespondences(

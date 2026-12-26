@@ -2,6 +2,7 @@
 #define TIGER_VSLAM_RUNTIME_WINDOW_H_
 #include <QElapsedTimer>
 #include <QWidget>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,6 +30,7 @@ class RuntimeWindow : public QWidget {
   void Refresh();
 
  private:
+  void RecordPaint(const RuntimeSnapshot& snapshot, double paint_ms);
   RuntimeController& controller_;
   FeatureView *features_, *stereo_;
   TrajectoryView* trajectory_;
@@ -55,9 +57,11 @@ class RuntimeWindow : public QWidget {
   void SavePosesCloud();
   void SaveDescriptorMap();
   std::shared_ptr<const RuntimeSnapshot> displayed_;
-  QElapsedTimer render_clock_;
-  int renders_ = 0;
-  double render_fps_ = 0;
+  QElapsedTimer render_clock_, preview_clock_;
+  int renders_ = 0, painted_generation_ = -1, painted_frame_ = -1;
+  double render_fps_ = 0, display_age_ms_ = 0;
+  std::chrono::steady_clock::time_point last_paint_{};
+  std::ofstream display_timing_;
 };
 int RunStereoWindow(int argc, char** argv, const std::filesystem::path& dataset,
                     const std::filesystem::path& output,

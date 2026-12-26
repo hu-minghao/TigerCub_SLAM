@@ -308,6 +308,12 @@ int main(int argc, char** argv) {
     Check(
         budget_csv.find("projection_attempts,added_observations,skipped_hosts,"
                         "truncated,soft_time_exceeded") != std::string::npos &&
+            budget_csv.find("near_reference,near_flow,near_after_prefilter,near_tracked,"
+                            "temporal_corners,temporal_forward,temporal_triangulated,"
+                            "temporal_verified,candidates_before,candidates_carried,"
+                            "candidates_after,near_dominated,history_added,background_refit,"
+                            "candidates_recovered") !=
+                std::string::npos &&
             std::count(budget_csv.begin(), budget_csv.end(), '\n') == 7,
         "budget telemetry missing rows/schema");
     Check(maps == 2 && paused_map && paused_map->poses.size() == 2,

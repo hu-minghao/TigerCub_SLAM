@@ -32,7 +32,8 @@ constexpr int64_t kRestartVelocityNs = 250001000;
 // Keep a single pixel per current landmark after a map merge. The limit
 // includes the temporal observations already present in the frame.
 size_t AppendHistoryTracks(StereoFrame& frame, const LocalMapSnapshot& map,
-                           const std::vector<Observation>& matches, size_t limit);
+                           const std::vector<Observation>& matches, size_t limit,
+                           const cv::Mat& allowed_mask = {});
 bool CoversMetricRestart(int64_t accepted, int64_t local, int64_t now,
                          bool restarting, std::string_view gate);
 bool WeakVisualRejection(size_t observations, std::string_view gate,

@@ -238,7 +238,7 @@ void AnchorPatchTracker::RefineWithLookup(
       const auto* point = point_lookup(feature.point);
       if (!host || !point) continue;
       const Vector3 host_point = host->Transform(*point);
-      if (raw_context_ ? (host_point.allFinite() && host_point.norm() > .3)
+      if (raw_context_ ? (host_point.allFinite() && host_point.norm() > raw_context_->minLandmarkRange())
                        : host_point.z() > .3)
         Align(image, it->second, Compose(frame.pose, Inverse(*host)),
               host_point, feature);

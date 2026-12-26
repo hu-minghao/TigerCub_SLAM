@@ -26,12 +26,13 @@ bool Relocalizer::Recover(const cv::Mat& image, StereoFrame& frame,
                           const LocalMapSnapshot& snapshot,
                           const StereoOptimizer& optimizer,
                           const std::function<void(StereoFrame&)>& prepare,
-                          size_t max_entries, FeatureParallelExecutor* parallel) const {
+                          size_t max_entries, FeatureParallelExecutor* parallel,
+                          const cv::Mat& mask) const {
   if (!max_entries || entries_.empty()) return false;
   std::vector<cv::KeyPoint> features;
   cv::Mat descriptors;
-  orb_->detectAndCompute(image, cv::noArray(), features, descriptors);
-  if (descriptors.rows < 30) return false;
+  orb_->detectAndCompute(image, mask, features, descriptors);
+  if (descriptors.rows < minimum_matches_) return false;
   struct Candidate {
     size_t entry;
     std::vector<cv::DMatch> matches;
@@ -49,7 +50,7 @@ bool Relocalizer::Recover(const cv::Mat& image, StereoFrame& frame,
       if (entry.descriptors.empty()) continue;
       const size_t cap = std::min(snapshot.FrameObservationCount(entry.frame_id),
                                   entry.point_ids.size());
-      if (cap < 30) continue;
+      if (cap < static_cast<size_t>(minimum_matches_)) continue;
       std::vector<std::vector<cv::DMatch>> pairs;
       matcher.knnMatch(entry.descriptors.rowRange(0, static_cast<int>(cap)),
                        descriptors, pairs, 2);
@@ -82,7 +83,7 @@ bool Relocalizer::Recover(const cv::Mat& image, StereoFrame& frame,
   for (size_t rank = 0; rank < std::min<size_t>(10, candidates.size());
        ++rank) {
     const auto& candidate = candidates[rank];
-    if (candidate.matches.size() < 30) break;
+    if (candidate.matches.size() < static_cast<size_t>(minimum_matches_)) break;
     const auto& entry = entries_[candidate.entry];
     StereoFrame proposal = frame;
     proposal.pose = snapshot.FindFrame(entry.frame_id)->pose;
@@ -93,7 +94,7 @@ bool Relocalizer::Recover(const cv::Mat& image, StereoFrame& frame,
            features[match.trainIdx].pt, -1});
     if (prepare) prepare(proposal);
     if (optimizer.TrackWithSnapshot(proposal, snapshot) &&
-        proposal.observations.size() >= 30 &&
+        proposal.observations.size() >= static_cast<size_t>(minimum_matches_) &&
         proposal.observations.size() >= .35 * candidate.matches.size()) {
       frame = std::move(proposal);
       frame.status = "relocalized";

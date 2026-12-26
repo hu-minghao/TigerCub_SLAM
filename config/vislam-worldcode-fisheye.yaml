@@ -1,0 +1,35 @@
+# Native KB4 stereo + IMU for TARS worldcode (FPV / wrist pairs).
+# Select --stereo-cycle. The calibrated baseline fixes metric scale, so the
+# monocular excitation gates are not used.
+use_imu: true
+# Select whole camera pairs by timestamp before reading images. IMU stays at full rate.
+image_rate_hz: 20
+track_outliers: false
+# Row timing comes from the prepared camera calibration.
+rolling_shutter: true
+cross_keyframe_landmarks: true
+stereo_depth_filter: true
+preintegration: tangent
+vislam_window_hz: 10
+recent_full_states: 6
+historical_ba: false
+multiview_odometry: true
+# Only the residual gyro rotation is probed. Camera and accel axes stay fixed.
+multiview_gyro_rotation_sigma_rad: 0.002
+# Give gyro rotation more weight in the short wrist-motion window.
+# Compensate these scales in the history and final solve so their
+# effective measurement noise stays unchanged.
+multiview_history_noise: {accel: 1.0, gyro: 1.42857143}
+multiview_refinement_noise: {gyro: 1.42857143, accel: 0.5, gyro_walk: 0.75, accel_walk: 0.5}
+multiview_gyro_response_sigma: 0.0
+
+gyro_noise_scale: 0.7
+accel_noise_scale: 3.0
+gyro_walk_scale: 1.0
+accel_walk_scale: 1.0
+
+online_calibration: false
+estimate_time_offset: false
+estimate_extrinsic_rotation: false
+estimate_extrinsic_translation: false
+time_offset: 0.0

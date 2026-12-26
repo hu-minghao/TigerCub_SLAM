@@ -92,7 +92,8 @@ State TrackMetric(const ViewProjection& camera, const State& prediction,
                   const Preintegration& delta, const CameraPose& bc,
                   const std::unordered_map<int, Vector3>& points,
                   const StereoFrame& frame, const State& fallback,
-                  HistoryTracking* tracking, const TrackingPairs* pairs) {
+                  HistoryTracking* tracking, const TrackingPairs* pairs,
+                  double max_inertial_s) {
   if (tracking) *tracking = {"transport", 0};
   if (!(delta.dt > 0.) || delta.dt > 1.5) return fallback;
   if (pairs && !pairs->empty()) {
@@ -164,7 +165,12 @@ State TrackMetric(const ViewProjection& camera, const State& prediction,
   }
   if (inliers - provisional + provisional / 4 < 10 || !x.allFinite() || x.head<3>().norm() > .025 ||
       x.tail<3>().norm() > .3) {
-    if ((prediction.Position() - fallback.Position()).norm() < .3) return fallback;
+    // A stale inertial extrapolation can be far from both the current
+    // local VI state and the last publication. It must not seed the next
+    // history anchor after visual verification failed.
+    if (delta.dt > max_inertial_s ||
+        (prediction.Position() - fallback.Position()).norm() < .3)
+      return fallback;
     if (tracking) tracking->mode = "inertial";
     return prediction;
   }

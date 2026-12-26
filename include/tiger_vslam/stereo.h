@@ -42,6 +42,7 @@ struct DisplayMapSample {
   std::vector<StereoFrame> frames;
   std::vector<int> keyframe_slots;
   std::vector<LandmarkDisplaySample> landmarks;
+  double capture_ms = 0.;
 };
 struct DisplayFrame {
   StereoImages images;
@@ -106,6 +107,8 @@ struct PipelineHooks {
   std::function<void(const std::vector<StereoFrame>&, const FinalMapTransform&)>
       before_refinement;
   GnssInputCallback gnss_input;
+  // Image only. A monocular seed search must not publish an unverified pose.
+  std::function<void(int, const StereoImages&)> initialization_image;
 };
 // For online VI, imu_root contains imu0/{sensor.yaml,data.csv}. Image
 // timestamps must share the IMU clock up to the configured time offset.

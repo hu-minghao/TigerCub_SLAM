@@ -6,13 +6,28 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from vislam_runtime_report import report
+from vislam_runtime_report import display_report, report
 
 
 def save(root, name, rows):
     with (root / (name + ".csv")).open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerows(rows)
+
+
+display = [dict(frame=i, posted_ns=t, painted_ns=t + 15000000, queue_ms=1,
+                prepare_ms=2, gui_ms=12, paint_ms=3)
+           for i, t in [(4, 0), (6, 100000000)]]
+timeline = [dict(frame=i) for i in (4, 5, 6)]
+paints = display_report(display, timeline)
+assert paints["painted"] == 2 and paints["skipped"] == 1
+assert paints["painted_hz"] == 10 and paints["delivery_to_paint_ms"]["p95"] == 15
+try:
+    display_report([display[0], display[0]], timeline)
+except ValueError:
+    pass
+else:
+    raise AssertionError("Repainting one image must not inflate the refresh rate")
 
 
 with TemporaryDirectory() as tmp:

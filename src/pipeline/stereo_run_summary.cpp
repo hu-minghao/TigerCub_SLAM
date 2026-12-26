@@ -168,6 +168,13 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"keyframe_gap\":" << config.keyframe_gap
       << ",\"ba_window\":" << config.ba_window
       << ",\"ba_iterations\":" << EffectiveLocalBaIterations(config)
+      << ",\"rolling_shutter\":" << (config.rolling_shutter.value_or(false) ? "true" : "false")
+      << ",\"track_ray_check\":" << (config.track_ray_check.value_or(false) ? "true" : "false")
+      << ",\"track_ray_use_imu\":" << (config.track_ray_use_imu ? "true" : "false")
+      << ",\"image_rate_hz\":" << config.image_rate_hz
+      << ",\"track_outliers\":" << (config.track_outliers ? "true" : "false")
+      << ",\"track_ray_window_s\":" << config.track_ray_window_s
+      << ",\"track_ray_threshold_deg\":" << config.track_ray_threshold_deg
       << ",\"temporal_orb_check\":" << (config.temporal_orb_check ? "true" : "false")
       << ",\"temporal_orb_max_hamming\":" << config.temporal_orb_max_hamming
       << ",\"global_iterations\":" << config.global_iterations

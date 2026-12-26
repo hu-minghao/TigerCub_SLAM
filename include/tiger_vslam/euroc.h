@@ -23,6 +23,8 @@
 namespace keyframe {
 class FeatureParallelExecutor;
 class StereoModelContext;
+class RollingShutterModel;
+struct RollingShutterSpec;
 class ImageGeometry;
 class ObservationBinding;
 class StereoFactorFactory;
@@ -144,6 +146,7 @@ struct StereoConfig {
                             gravity_aligned_odometry || gnss_mode != GnssMode::kOff));
   }
   double vislam_solve_budget_ms = 0;
+  double image_rate_hz = 0;  // Average input rate cap on camera timestamps. 0 keeps all frames.
   int vislam_window_hz = 0;  // Full joint updates per sensor second, 0 = every frame.
   bool historical_ba = false;
   int recent_full_states = 0;  // Zero disables partial VI marginalization.
@@ -188,6 +191,12 @@ struct StereoConfig {
   size_t long_term_keyframes = 20;
   std::filesystem::path loop_vocabulary;
   StereoImageMode image_mode = StereoImageMode::kRectified;
+  // Unset switches can be supplied by the dataset profile.
+  std::optional<bool> rolling_shutter, track_ray_check;
+  std::optional<double> rolling_shutter_row_delay_s, rolling_shutter_time_offset_s;
+  bool track_ray_use_imu = true;
+  bool track_outliers = false;  // Gyro-based track screening before pose estimation.
+  double track_ray_threshold_deg = 1., track_ray_window_s = .25;
   bool monocular = false;
   bool mono_fast_init = false;
   // Nonzero requests a longer interval of inertial excitation for moving
@@ -209,6 +218,12 @@ struct StereoConfig {
   double multiview_gyro_rotation_sigma_rad = 0.;
   double multiview_gyro_response_sigma = 0.;  // Zero disables batch calibration.
   double multiview_right_yaw_sigma_rad = 0.;  // Rectified right camera only.
+  // Monocular VI scale/gravity acceptance: the projected acceleration
+  // sensitivity (metres) must exceed both the floor and this multiple of the
+  // acceleration residual. Relax for low-excitation sequences (e.g. TARS
+  // worldcode) via the backend YAML.
+  double mono_scale_excitation_floor = .04;
+  double mono_scale_residual_factor = 3.;
 };
 struct BundleTiming {
   double build_ms = 0;
@@ -219,6 +234,11 @@ struct BundleTiming {
 struct StereoImages {
   cv::Mat left, right;
   double left_exposure_seconds = 0, right_exposure_seconds = 0;
+  // Optional CV_8UC1 camera valid-area masks (255 = usable pixel), same size
+  // as the images. Loaded from `mask0.png`/`mask1.png` (mav0) or the
+  // `mask0`/`mask1` entries of stereo.yaml. Empty means the whole image is
+  // usable.
+  cv::Mat left_mask{}, right_mask{};
 };
 // Lazily builds stereo LK pyramids for one immutable pair of frame images.
 class StereoLkPyramids {
@@ -248,6 +268,8 @@ struct StereoRigCalibration {
   Eigen::Matrix4d body_from_right = Eigen::Matrix4d::Identity();
   StereoImageMode image_mode = StereoImageMode::kRectified;
   bool monocular = false;
+  std::filesystem::path mask_left{}, mask_right{};
+  std::shared_ptr<const RollingShutterSpec> rolling_shutter = {};
 };
 
 // An indexed, read-only source. Loader calls can overlap between tracking and
@@ -279,6 +301,10 @@ class StereoSequence {
   // Correct the right camera about the rectified baseline and regenerate
   // both image geometries before any observation is published.
   StereoSequence WithRightPitch(double radians) const;
+  StereoSequence WithImageRateLimit(double hz) const;
+  const auto& rollingShutterSpec() const { return rs_spec_; }
+  StereoSequence WithRollingShutter(
+      std::shared_ptr<const RollingShutterModel> correction) const;
 
  private:
   void Configure(const StereoRigCalibration& calibration);
@@ -292,6 +318,10 @@ class StereoSequence {
   cv::Mat left_x_, left_y_, right_x_, right_y_;
   std::shared_ptr<const StereoModelContext> physical_model_, rectified_model_;
   std::shared_ptr<const ImageGeometry> left_geometry_, right_geometry_;
+  std::filesystem::path mask_left_path_, mask_right_path_;
+  cv::Mat left_mask_, right_mask_;
+  std::shared_ptr<const RollingShutterSpec> rs_spec_;
+  std::shared_ptr<const RollingShutterModel> rs_correction_;
 };
 using EurocReader = StereoSequence;
 
@@ -314,7 +344,8 @@ class StereoFrontend {
                                  double exposure_gain = 1,
                                  const std::vector<cv::Point2f>& predictions = {},
                                  TemporalFlowResult* candidate_flow = nullptr,
-                                 TemporalPyramids* pyramids = nullptr) const;
+                                 TemporalPyramids* pyramids = nullptr,
+                                 const cv::Mat& allowed_mask = {}) const;
   void MatchStereo(const StereoImages& images,
                    std::vector<Observation>& features,
                    bool refine = true) const;
@@ -343,14 +374,18 @@ class StereoFrontend {
   size_t RedetectDriftedCorners(const cv::Mat& image,
                                const std::vector<Observation>& mapped,
                                const std::vector<cv::Point2f>& drifted,
-                               size_t candidate_limit);
+                               size_t candidate_limit,
+                               const cv::Mat& allowed_mask = {});
   void RefillMonoCandidates(const cv::Mat& image,
                             const std::vector<Observation>& mapped,
-                            int target);
+                            int target,
+                            const cv::Mat& allowed_mask = {});
   void RefillTemporalCandidates(const cv::Mat& image,
                                 const std::vector<Observation>& mapped,
                                 int capacity,
-                                const TemporalCorners* prepared = nullptr);
+                                const TemporalCorners* prepared = nullptr,
+                                const cv::Mat& allowed_mask = {},
+                                bool spread_weak_corners = false);
   const std::vector<MonoCandidate>& monoCandidates() const {
     return mono_candidates_;
   }
@@ -425,7 +460,7 @@ struct RelocalizerExportEntry {
 
 class Relocalizer {
  public:
-  Relocalizer();
+  explicit Relocalizer(bool rolling_shutter = false);
   void Remember(const cv::Mat& image, const StereoFrame& frame,
                 bool append_observations = false);
   void RefreshPoses(const std::vector<StereoFrame>& frames);
@@ -449,8 +484,8 @@ class Relocalizer {
                const LocalMapSnapshot& snapshot,
                const StereoOptimizer& optimizer,
                const std::function<void(StereoFrame&)>& prepare,
-               size_t max_entries,
-               FeatureParallelExecutor* parallel = nullptr) const;
+               size_t max_entries, FeatureParallelExecutor* parallel = nullptr,
+               const cv::Mat& mask = {}) const;
   void ImportEntry(int frame_id, const CameraPose& pose,
                    const cv::Mat& descriptors,
                    const std::vector<int>& point_ids);
@@ -459,6 +494,7 @@ class Relocalizer {
 
  private:
   friend struct RelocalizerTestPeer;
+  const int minimum_matches_;
   bool RecoverWithTracker(
       const cv::Mat& image, StereoFrame& frame,
       const std::function<bool(StereoFrame&)>& track,

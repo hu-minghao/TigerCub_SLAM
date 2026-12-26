@@ -98,6 +98,8 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
       const auto key = item.first.as<std::string>();
       if (key == "gnss_mode" || key == "loop_model" ||
           key == "cross_keyframe_landmarks" || key == "stereo_depth_filter" ||
+          key == "rolling_shutter" || key == "track_ray_check" ||
+          key == "track_outliers" || key == "image_rate_hz" ||
           key == "weak_depth_rescue") {
         if (!mapping_keys.insert(key).second)
           throw std::invalid_argument("Duplicate mapping key " + key);
@@ -117,7 +119,9 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
           key == "multiview_right_yaw_sigma_rad" ||
           key == "estimate_extrinsic_rotation" ||
           key == "estimate_extrinsic_translation" || key == "time_offset" ||
-          key == "time_offset_prior_sigma" || key == "calibration_update_hz") {
+          key == "time_offset_prior_sigma" || key == "calibration_update_hz" ||
+          key == "mono_scale_excitation_floor" ||
+          key == "mono_scale_residual_factor") {
         if (!calibration_keys.insert(key).second)
           throw std::invalid_argument("Duplicate calibration key " + key);
         continue;
@@ -155,6 +159,14 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
     if (mapping_keys.count("loop_model")) {
       const auto model = ParseLoopModel(yaml["loop_model"].Scalar());
       if (!requested.loop_model) requested.loop_model = model;
+    }
+    mapping("rolling_shutter", requested.rolling_shutter);
+    mapping("track_ray_check", requested.track_ray_check);
+    requested.track_outliers = boolean("track_outliers", requested.track_outliers);
+    if (mapping_keys.count("image_rate_hz")) {
+      requested.image_rate_hz = yaml["image_rate_hz"].as<double>(-1.);
+      if (!std::isfinite(requested.image_rate_hz) || requested.image_rate_hz < 0)
+        throw std::invalid_argument("image_rate_hz must be finite and nonnegative");
     }
     mapping("cross_keyframe_landmarks", requested.cross_keyframe_landmarks);
     mapping("stereo_depth_filter", requested.stereo_depth_filter);
@@ -280,6 +292,12 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
         number("time_offset_prior_sigma", requested.time_offset_prior_sigma);
     requested.calibration_update_hz =
         number("calibration_update_hz", requested.calibration_update_hz);
+    requested.mono_scale_excitation_floor =
+        number("mono_scale_excitation_floor",
+               requested.mono_scale_excitation_floor);
+    requested.mono_scale_residual_factor =
+        number("mono_scale_residual_factor",
+               requested.mono_scale_residual_factor);
     const auto selected = method == "tangent" ? PreintegrationMethod::kTangent
                                               : PreintegrationMethod::kMidpoint;
     if (has_method && requested.online_vislam &&
@@ -304,6 +322,20 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
     throw std::invalid_argument("GNSS extrinsic options require --gvins or --gnss fix|raw");
   if (config.gnss_mode == GnssMode::kOff && config.gnss_joint_viba)
     throw std::invalid_argument("--gnss-joint requires --gvins or --gnss fix|raw");
+  config.rolling_shutter = config.rolling_shutter.value_or(false);
+  config.track_ray_check = config.track_ray_check.value_or(
+      *config.rolling_shutter || config.track_outliers);
+  if (config.track_outliers && (!*config.track_ray_check || !config.track_ray_use_imu))
+    throw std::invalid_argument("track_outliers requires gyro-based track_ray_check");
+  if (!std::isfinite(config.image_rate_hz) || config.image_rate_hz < 0)
+    throw std::invalid_argument("image_rate_hz must be finite and nonnegative");
+  const double delay = config.rolling_shutter_row_delay_s.value_or(1e-6);
+  const double offset = config.rolling_shutter_time_offset_s.value_or(0.);
+  if (!(delay > 0 && delay <= .01) || !(std::abs(offset) <= 1.))
+    throw std::invalid_argument("Invalid rolling shutter row delay or time offset");
+  if (!(config.track_ray_threshold_deg > 0 && config.track_ray_threshold_deg <= 180) ||
+      !(config.track_ray_window_s > 0 && config.track_ray_window_s <= 10))
+    throw std::invalid_argument("Invalid track ray threshold or time window");
   config.loop_model = ResolveLoopModel(config);
   if (config.compare_loop_models) {
     if (!config.online_vislam || config.loop_model == LoopModel::kOff)
@@ -331,6 +363,13 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   if (!std::isfinite(config.calibration_update_hz) ||
       config.calibration_update_hz <= 0)
     throw std::invalid_argument("calibration_update_hz must be positive");
+  if (!std::isfinite(config.mono_scale_excitation_floor) ||
+      config.mono_scale_excitation_floor < 0. ||
+      config.mono_scale_excitation_floor > .2 ||
+      !std::isfinite(config.mono_scale_residual_factor) ||
+      config.mono_scale_residual_factor < 0. ||
+      config.mono_scale_residual_factor > 10.)
+    throw std::invalid_argument("Invalid monocular scale acceptance thresholds");
   if (config.online_calibration && !config.EstimateRotation() &&
       !config.EstimateTranslation() && !config.estimate_time_offset)
     throw std::invalid_argument("online_calibration requires a free parameter");

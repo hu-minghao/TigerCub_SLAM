@@ -82,7 +82,7 @@ void FitStationary(const std::vector<StereoFrame>& poses,
 
 void FitGyroBias(const std::vector<StereoFrame>& poses,
                  const ImuData& imu, const StereoConfig& config,
-                 Calibration& cal) {
+                 Calibration& cal, bool short_window) {
   const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
                              ? TangentPreintegrate
                              : Preintegrate;
@@ -104,8 +104,19 @@ void FitGyroBias(const std::vector<StereoFrame>& poses,
     e.segment<3>(3 * (i - 1)) =
         LogRotation(delta.rotation.toRotationMatrix().transpose() * bc *
                     visual * bc.transpose());
+    if (short_window) {
+      // Limit the leverage of a single visual rotation in a rapid turn.
+      // The displacement fit below uses the corrected IMU attitude.
+      auto error = e.segment<3>(3 * (i - 1));
+      const double weight = std::sqrt(.003 / std::max(.003, error.norm()));
+      j.middleRows<3>(3 * (i - 1)) *= weight;
+      error *= weight;
+    }
   }
-  const Matrix3 system = j.transpose() * j + .01 * Matrix3::Identity();
+  // A sub-second window cannot separate all rotation noise from gyro bias.
+  // Use 3 mrad rotation noise and a 0.01 rad/s bias prior for that window.
+  const double regularization = short_window ? .09 : .01;
+  const Matrix3 system = j.transpose() * j + regularization * Matrix3::Identity();
   const Vector3 bias = system.ldlt().solve(-j.transpose() * e);
   if (bias.allFinite() && bias.norm() < .3) cal.bias.head<3>() += bias;
 }
@@ -254,7 +265,8 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
                                        bool refinement = false,
                                        ScaleDiagnostics* diagnostics = nullptr,
                                        const Matrix3& gyro_response =
-                                           Matrix3::Identity()) {
+                                           Matrix3::Identity(),
+                                       bool gyro_rotations = false) {
   const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
                              ? TangentPreintegrate
                              : Preintegrate;
@@ -270,8 +282,10 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
   double time = 0;
   Vector3 dp = Vector3::Zero(), dv = Vector3::Zero();
   Matrix3 jp = Matrix3::Zero(), jv = Matrix3::Zero();
+  Matrix3 attitude = first.rotation;
+  bool small_turn = gyro_rotations;
   for (size_t i = 1; i < poses.size(); ++i) {
-    const auto prev = body(poses[i - 1]), next = body(poses[i]);
+    auto prev = body(poses[i - 1]), next = body(poses[i]);
     const auto samples = imu.Between(poses[i - 1].timestamp + cal.offset_ns,
                                      poses[i].timestamp + cal.offset_ns);
     // Specific force rotates during the exposure interval. Keep its
@@ -281,6 +295,18 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
                        : PreintegrateWithGyroResponse(
                              samples, imu.noise(), cal.bias,
                              *config.online_vislam, gyro_response);
+    if (gyro_rotations) {
+      // Keep the visual camera centres. Rotate the physical lever arm with
+      // the same preintegrated attitudes used for the specific force.
+      prev.rotation = attitude;
+      attitude = attitude * d.rotation.toRotationMatrix();
+      // The mean specific force is a useful vertical reference only
+      // while orientation stays close to its initial value (20 degrees).
+      if ((attitude - first.rotation).squaredNorm() > .24) small_turn = false;
+      next.rotation = attitude;
+      next.translation =
+          poses[i].pose.Center() - attitude * cal.body_from_camera.translation;
+    }
     dp += dv * d.dt + prev.rotation * d.position;
     dv += prev.rotation * d.velocity;
     jp += jv * d.dt + prev.rotation * d.bias_jacobian.bottomRightCorner<3, 3>();
@@ -349,10 +375,21 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
   const Eigen::MatrixXd projected =
       accel - nuisance * nuisance.colPivHouseholderQr().solve(accel);
   const auto svd = projected.jacobiSvd(Eigen::ComputeFullV);
-  const int rank = (svd.singularValues().array() > .035).count();
+  int rank = (svd.singularValues().array() > .035).count();
   if (refinement && svd.singularValues().minCoeff() < .15) return std::nullopt;
-  const Matrix3 active =
+  Matrix3 active =
       svd.matrixV().leftCols(rank) * svd.matrixV().leftCols(rank).transpose();
+  // During a quiet start a constant accelerometer bias is nearly collinear
+  // with gravity. Its component along gravity can be separated using the
+  // known gravity magnitude. Fit that component alone and keep the other
+  // two frozen. Scale must still be observable without the bias prior.
+  const bool vertical_only = small_turn && !rank && time > 0. &&
+                             std::abs(dv.norm() / time - 9.81) < .4;
+  if (vertical_only) {
+    const Vector3 up = first.rotation.transpose() * dv.normalized();
+    active = up * up.transpose();
+    rank = 1;
+  }
   cal.acceleration_observable = rank > 0;
   a.block(0, 6, n, 3) = (accel * active).eval();
   cal.translation_observable =
@@ -473,8 +510,14 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
     const double scale = 1. + x[12];
     const double root_count = std::sqrt(n / 3.);
     const double rms = (a.topRows(n) * x - y.head(n)).norm() / root_count;
-    const double minimum = config.mono_scale_window_s > 0. ? .12 : .04;
-    const double required = std::max(minimum, 3 * rms);
+    // After removing initial velocity, displacement from acceleration
+    // scales quadratically with duration. A quiet half-length fit may use
+    // a quarter of the nominal floor if the residual is small enough.
+    const double floor = config.mono_scale_window_s > 0. ? .12 : config.mono_scale_excitation_floor;
+    const double short_floor = vertical_only ? .25 * floor : .5 * floor;
+    const double required = std::max(
+        config.mono_scale_residual_factor * rms,
+        gyro_rotations ? std::clamp(2.85 * rms, short_floor, floor) : floor);
     const double sensitivity = cal.scale_observable && x.allFinite()
         ? Sensitivity(a.topLeftCorner(n, 12), scale * a.topRightCorner(n, 1))
         : 0.;
@@ -527,11 +570,13 @@ std::optional<Calibration> Calibrate(const std::vector<StereoFrame>& poses,
   }
   // Stereo baseline fixes the metric scale. Start from a linear gyro bias
   // solve, then refine it together with mounting and clock only if observable.
-  FitGyroBias(poses, imu, config, cal);
-  FitRotation(poses, imu, config, cal);
+  const bool short_window = mode == CalibrationMode::kMonocularShort;
+  FitGyroBias(poses, imu, config, cal, short_window);
+  if (!short_window) FitRotation(poses, imu, config, cal);
   if (!cal.bias.allFinite() || cal.bias.head<3>().norm() > .3)
     return std::nullopt;
-  FitAcceleration(poses, imu, config, cal, stereo, false, diagnostics);
+  FitAcceleration(poses, imu, config, cal, stereo, false, diagnostics,
+                  Matrix3::Identity(), short_window);
   return cal;
 }
 }  // namespace keyframe::inertial
