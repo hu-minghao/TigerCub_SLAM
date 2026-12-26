@@ -17,7 +17,10 @@ endif()
 set_target_properties(tiger_vslam PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/extras")
 
+# Both the standalone GNSS node and the SLAM core compose poses. Keep the
+# transform implementation independent of the EuRoC reader and image I/O.
 add_library(tiger_gnss_objects OBJECT
+  src/camera/camera_pose.cpp
   src/optimization/gnss_graph.cpp
   src/optimization/gnss_navigation.cpp
   src/optimization/gnss_observations.cpp)

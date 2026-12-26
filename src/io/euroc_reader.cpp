@@ -130,12 +130,7 @@ StereoImageMode DetectEurocImageMode(const std::filesystem::path& directory,
 cv::Mat Camera::Matrix() const {
   return (cv::Mat_<double>(3, 3) << fx, 0, cx, 0, fy, cy, 0, 0, 1);
 }
-CameraPose Compose(const CameraPose& a, const CameraPose& b) {
-  return {a.rotation * b.rotation, a.rotation * b.translation + a.translation};
-}
-CameraPose Inverse(const CameraPose& pose) {
-  return {pose.rotation.transpose(), pose.Center()};
-}
+
 StereoSequence::StereoSequence(const std::filesystem::path& directory,
                                StereoImageMode mode, bool monocular)
     : image_mode_(mode) {
