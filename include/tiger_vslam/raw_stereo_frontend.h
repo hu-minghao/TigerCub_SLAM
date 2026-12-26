@@ -10,7 +10,8 @@ void AppendContrastCorners(const cv::Mat& image, const StereoFrame& reserved,
 std::vector<cv::Point2f> DetectStereoSeedCorners(
     const cv::Mat& image, const StereoFrame& frame, int needed,
     const std::vector<MonoCandidate>& priority,
-    const cv::Mat* allowed_mask = nullptr, bool fast = false);
+    const cv::Mat* allowed_mask = nullptr, bool fast = false,
+    bool balance_candidates = false);
 // Geometry authority for explicitly selected raw sensor pixels.
 class RawStereoFrontend {
  public:

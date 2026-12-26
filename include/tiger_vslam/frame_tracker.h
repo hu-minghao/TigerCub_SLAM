@@ -70,7 +70,9 @@ class FrameTracker {
   void RecoverMapObservations(StereoFrame& frame, const LocalMapSnapshot& snapshot,
                               const cv::Mat& image, int history_added = 0,
                               double meters_per_unit = 1.,
-                              const cv::Mat& mask = {}) const;
+                              const cv::Mat& mask = {},
+                              bool independent_motion = false,
+                              TrackingWorkStatistics* work = nullptr) const;
   int RefineReplayMap(const StereoImages& images, StereoFrame& frame,
                       const std::vector<StereoFrame>& history,
                       const std::vector<Landmark>& points);
@@ -113,12 +115,13 @@ class FrameTracker {
       const std::function<void(StereoFrame&)>& stamp);
   std::vector<CrossKeyframeMatch> RecoverTemporal(
       StereoFrame& frame, const StereoImages& images, const CameraPose& seed,
-      double search_scale, double meters_per_unit, bool tracked,
+      double search_scale, double meters_per_unit, bool tracked, bool independent,
       const LocalMapSnapshot& snapshot,
       const std::function<void(StereoFrame&)>& stamp, TrackingWorkStatistics& work);
   struct MapPatch {
     cv::Point2f pixel;
     cv::Mat patch;
+    int last_seen = -1;
   };
   std::unordered_map<int, MapPatch> map_patches_;
 };

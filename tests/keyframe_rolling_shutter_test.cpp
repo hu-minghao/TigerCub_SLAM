@@ -9,6 +9,7 @@
 #include "tiger_vslam/gyro_rotation.h"
 #include "tiger_vslam/imu.h"
 #include "tiger_vslam/local_mapping_backend.h"
+#include "tiger_vslam/raw_stereo_frontend.h"
 #include "tiger_vslam/rolling_shutter.h"
 #include "tiger_vslam/stereo_factor_factory.h"
 #include "tiger_vslam/stereo_input.h"
@@ -125,6 +126,43 @@ void CheckWeakCorners(const StereoSequence& source) {
     for (size_t j = 0; j < i; ++j)
       Check(cv::norm(p - spread[j].pixel) >= 8, "duplicate weak candidate");
   }
+  // A textured foreground may supply plenty of features while every
+  // background track is starved. Test before the count falls into recovery.
+  std::vector<Observation> clustered;
+  for (int y = 20; y < 420; y += 20)
+    for (int x = 20; x < 100; x += 20)
+      clustered.push_back({static_cast<int>(clustered.size()), {float(x), float(y)}});
+  StereoFrontend dynamic(source.camera(), false, nullptr, source.model());
+  dynamic.RefillTemporalCandidates(image, clustered, target, nullptr, mask, true, true);
+  const auto& balanced = dynamic.monoCandidates();
+  Check(balanced.size() == target &&
+            std::count_if(balanced.begin(), balanced.end(), surface) >= target / 3,
+        "strong foreground starved the rest of the image during dynamic tracking");
+  for (const auto& c : balanced) {
+    Check(c.pixel.x < 560, "dynamic refill ignored the camera mask");
+    for (const auto& m : clustered)
+      Check(cv::norm(c.pixel - m.pixel) > 8, "dynamic refill duplicated a mapped point");
+  }
+
+  StereoFrame active;
+  active.id = 1;
+  active.observations = clustered;
+  const auto stereo = DetectStereoSeedCorners(image, active, target, {}, &mask, true, true);
+  Check(stereo.size() == target &&
+            std::count_if(stereo.begin(), stereo.end(), [](cv::Point2f p) {
+              return p.x > 320;
+            }) >= target / 3,
+        "dynamic stereo seeds lost low-contrast background coverage");
+  for (const auto& p : stereo)
+    Check(p.x < 560, "stereo refill ignored the mask");
+
+  // Some priority tracks will fail stereo verification. Do not spend
+  // their backup slots while balancing the first set.
+  const std::vector<MonoCandidate> pending{{1, {371.f, 200.f}}, {2, {431.f, 200.f}}};
+  const auto reserve = DetectStereoSeedCorners(image, active, target, pending, &mask, true, true);
+  Check(reserve.size() == target + pending.size(),
+        "lost backup stereo slots when priority tracks have no depth");
+
   StereoFrontend flat(source.camera(), false, nullptr, source.model());
   image.setTo(60);
   flat.RefillTemporalCandidates(image, {}, target, nullptr, mask, true);

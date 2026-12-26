@@ -2,6 +2,8 @@
 
 [实测与取舍](report.md) · [逐文件去向](files.csv) · [评审](../../design/worldcode-integration.md) · [合入前单目基准](../mono-vio-7ed5b27/report.md)
 
+本页的 `main` 指首次合并提交 `a217b27`。后续开启 `--track-outliers` 的单目和双目复测见[移动前景专项](foreground.md)，两批记录分开统计。
+
 ## 三份实现
 
 | 代号 | 来源 | 用途 |

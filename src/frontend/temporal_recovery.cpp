@@ -12,6 +12,7 @@
 #include "tiger_vslam/gyro_rotation.h"
 #include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/temporal_recovery.h"
+#include "vi_motion_support.h"
 #include "vi_stereo_tracks.h"
 
 namespace keyframe {
@@ -451,7 +452,7 @@ const cv::Mat& FrameTracker::TemporalView::Image(bool normalize) {
 
 std::vector<CrossKeyframeMatch> FrameTracker::RecoverTemporal(
     StereoFrame& frame, const StereoImages& images, const CameraPose& seed,
-    double scale, double meters_per_unit, bool tracked,
+    double scale, double meters_per_unit, bool tracked, bool independent,
     const LocalMapSnapshot& snapshot,
     const std::function<void(StereoFrame&)>& stamp, TrackingWorkStatistics& work) {
   const auto& model = *factory_->geometry()->workingModel();
@@ -625,7 +626,7 @@ std::vector<CrossKeyframeMatch> FrameTracker::RecoverTemporal(
                                                 p, pixels[j], meters_per_unit);
         Eigen::Vector2d projected;
         if (!g || !rig.ProjectLeft(seed.Transform(g->world), projected) ||
-            (projected - Eigen::Vector2d(q.x, q.y)).norm() > 40.)
+            !ConsistentRecoveryPixel(independent, projected, q))
           continue;
         const TemporalPoint candidate{
             {past->id, p, q, recent.id, pixels[j]}, g->world, g->relative_sigma};

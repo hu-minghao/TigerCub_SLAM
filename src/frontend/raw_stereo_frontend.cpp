@@ -1,5 +1,4 @@
 #include "tiger_vslam/raw_stereo_frontend.h"
-#include "vi_stereo_tracks.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +10,8 @@
 #include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/stereo_photometric.h"
+#include "vi_motion_support.h"
+#include "vi_stereo_tracks.h"
 
 namespace keyframe {
 namespace {
@@ -30,6 +31,54 @@ const cv::TermCriteria kCriteria(cv::TermCriteria::COUNT |
                                      cv::TermCriteria::EPS,
                                  40, .001);
 }  // namespace
+
+size_t VerifyStereoMotion(const StereoCameraRig& rig,
+                          const CameraPose& previous_from_current,
+                          const cv::Mat& previous, const cv::Mat& current,
+                          const cv::Mat& previous_mask, size_t tracked,
+                          std::vector<StereoSeed>& seeds) {
+  // Left/right agreement only proves depth at one exposure. Follow the
+  // measured left patch back to the previous image, seeded at the location
+  // predicted from the new depth, host pose and current IMU increment.
+  if (previous.empty() || previous.size() != current.size() || seeds.empty()) return 0;
+  std::vector<cv::Point2f> from, predicted;
+  std::vector<size_t> indices;
+  for (size_t i = 0; i < seeds.size(); ++i) {
+    Eigen::Vector2d p;
+    if (!rig.ProjectLeft(previous_from_current.Transform(seeds[i].position), p))
+      continue;
+    const cv::Point2f q(p.x(), p.y());
+    if (!Inside(q, previous) || !MaskAllows(previous_mask, q)) continue;
+    indices.push_back(i);
+    from.push_back(seeds[i].measurement.pixel);
+    predicted.push_back(q);
+  }
+  if (indices.size() < 6) return 0;
+  auto measured = predicted;
+  std::vector<uchar> status;
+  std::vector<float> error;
+  cv::calcOpticalFlowPyrLK(current, previous, from, measured, status, error,
+                           {11, 11}, 0, kCriteria, cv::OPTFLOW_USE_INITIAL_FLOW);
+  std::vector<bool> reject(seeds.size());
+  size_t bad = 0;
+  for (size_t i = 0; i < indices.size(); ++i) {
+    if (status[i] && Inside(measured[i], previous) &&
+        MaskAllows(previous_mask, measured[i]) && error[i] <= 20.f &&
+        cv::norm(measured[i] - predicted[i]) <= 2.5) continue;
+    reject[indices[i]] = true;
+    ++bad;
+  }
+  if (bad < 6 || tracked + seeds.size() - bad < 24) return 0;
+  size_t n = 0;
+  for (size_t i = 0; i < seeds.size(); ++i) {
+    if (reject[i]) continue;
+    if (n != i) seeds[n] = std::move(seeds[i]);
+    ++n;
+  }
+  seeds.resize(n);
+  return bad;
+}
+
 std::vector<Observation> RawStereoFrontend::Track(
     const cv::Mat& previous, const cv::Mat& current,
     const std::vector<Observation>& features,
@@ -190,7 +239,8 @@ std::vector<StereoSeed> RawStereoFrontend::PrepareSeeds(
       images.left_mask.empty() ? nullptr : &images.left_mask;
   auto corners =
       DetectStereoSeedCorners(images.left, frame, needed, priority, allowed,
-                              context_->rollingShutter() && frame.id > 0);
+                              context_->rollingShutter() && frame.id > 0,
+                              stereo_flow.seed_reference_.has_value());
   std::vector<StereoSeed> seeds;
   const auto append_verified = [&](size_t first) {
     if (first == corners.size()) return;
@@ -216,6 +266,15 @@ std::vector<StereoSeed> RawStereoFrontend::PrepareSeeds(
     const size_t first = corners.size();
     AppendContrastCorners(images.left, frame, 2 * needed, corners, allowed);
     append_verified(first);
+  }
+  if (stereo_flow.seed_reference_) {
+    const auto& reference = *stereo_flow.seed_reference_;
+    VerifyStereoMotion(context_->rig(), reference.previous_from_current,
+                       reference.previous, images.left, reference.mask,
+                       frame.observations.size(), seeds);
+    LimitNewTracks(images.left.size(), frame.observations, {}, seeds,
+                   [](const StereoSeed& seed) { return seed.measurement.pixel; },
+                   images.left_mask);
   }
   return seeds;
 }

@@ -261,6 +261,14 @@ class StereoLkPyramids {
   static constexpr int kMaxLevel = 4;
   const StereoImages& images_;
   std::vector<cv::Mat> left_, right_;
+  // Engaged for spatially balanced raw VI seeding. Use a temporal
+  // check only when this exposure also has a measured reference image.
+  // The immutable Mat headers share the existing image storage.
+  struct SeedReference {
+    CameraPose previous_from_current;
+    cv::Mat previous, mask;
+  };
+  std::optional<SeedReference> seed_reference_;
 };
 struct StereoRigCalibration {
   CameraCalibration left, right;
@@ -385,7 +393,8 @@ class StereoFrontend {
                                 int capacity,
                                 const TemporalCorners* prepared = nullptr,
                                 const cv::Mat& allowed_mask = {},
-                                bool spread_weak_corners = false);
+                                bool spread_weak_corners = false,
+                                bool balance_candidates = false);
   const std::vector<MonoCandidate>& monoCandidates() const {
     return mono_candidates_;
   }

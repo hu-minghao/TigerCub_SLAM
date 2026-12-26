@@ -1,3 +1,4 @@
+#include "vi_motion_support.h"
 #include "vi_stereo_tracks.h"
 #include "temporal_corners.h"
 
@@ -394,13 +395,43 @@ void StereoFrontend::RefillMonoCandidates(
 }
 
 namespace {
+// Count accepted and pending observations before assigning new ones. A
+// moving object may have more strong corners than the entire image budget.
+// Give the next slot to the least represented cell, breaking ties by
+// detector rank, then restore rank order for the selected measurements.
+void BalanceCorners(cv::Size size, const std::vector<Observation>& mapped,
+                    const std::vector<MonoCandidate>& pending,
+                    std::vector<cv::Point2f>& ranked, int needed, size_t reserve = 0) {
+  if (needed <= 0 || ranked.size() <= static_cast<size_t>(needed)) return;
+  std::array<int, 64> counts = {};
+  const auto bin = [&](cv::Point2f p) { return MotionCell(p, size, 8); };
+  for (const auto& o : mapped) ++counts[bin(o.pixel)];
+  for (const auto& c : pending) ++counts[bin(c.pixel)];
+  std::vector<std::pair<int, size_t>> slots;
+  slots.reserve(ranked.size());
+  for (size_t i = 0; i < ranked.size(); ++i)
+    slots.emplace_back(counts[bin(ranked[i])]++, i);
+  std::nth_element(slots.begin(), slots.begin() + needed, slots.end());
+  std::vector<bool> keep(ranked.size());
+  for (int i = 0; i < needed; ++i) keep[slots[i].second] = true;
+  size_t pos = 0;
+  std::vector<cv::Point2f> backup;
+  backup.reserve(reserve);
+  for (size_t i = 0; i < ranked.size(); ++i) {
+    if (keep[i]) ranked[pos++] = ranked[i];
+    else if (backup.size() < reserve) backup.push_back(ranked[i]);
+  }
+  ranked.resize(pos);
+  ranked.insert(ranked.end(), backup.begin(), backup.end());
+}
+
 // A lower global quality cutoff alone cannot help when the best corners
 // already fill the budget on one object. Preserve the best three quarters,
 // then look first in cells with no mapped or pending measurements.
 std::vector<cv::Point2f> SpreadWeakCorners(
     const cv::Mat& image, const cv::Mat& mask, int needed,
     const std::vector<Observation>& mapped, const std::vector<MonoCandidate>& pending,
-    const TemporalCorners* prepared) {
+    const TemporalCorners* prepared, bool balance) {
   std::vector<cv::Point2f> ranked;
   // A nearly full frame might only request a few new corners. A pool
   // proportional to that shortfall can miss the entire weak surface.
@@ -409,6 +440,10 @@ std::vector<cv::Point2f> SpreadWeakCorners(
     ranked = prepared->Select(mask, pool, .0008);
   else
     cv::goodFeaturesToTrack(image, ranked, pool, .0008, 8, mask);
+  if (balance) {
+    BalanceCorners(image.size(), mapped, pending, ranked, needed);
+    return ranked;
+  }
   if (ranked.size() <= static_cast<size_t>(needed)) return ranked;
   constexpr int cell = 64;
   const int cols = (image.cols + cell - 1) / cell;
@@ -478,7 +513,7 @@ std::vector<cv::Point2f> SpreadWeakCorners(
 void StereoFrontend::RefillTemporalCandidates(
     const cv::Mat& image, const std::vector<Observation>& mapped, int capacity,
     const TemporalCorners* prepared, const cv::Mat& allowed_mask,
-    bool spread_weak_corners) {
+    bool spread_weak_corners, bool balance_candidates) {
   if (capacity <= 0 || image.rows <= 32 || image.cols <= 32) return;
   const auto limit = static_cast<size_t>(capacity);
   if (mono_candidates_.size() >= limit) return;
@@ -499,8 +534,10 @@ void StereoFrontend::RefillTemporalCandidates(
     else
       cv::goodFeaturesToTrack(image, corners, needed, quality, 8, mask);
   };
-  if (spread_weak_corners && needed >= 24 && mapped.size() < kWeakTrackingObservations) {
-    corners = SpreadWeakCorners(image, mask, needed, mapped, mono_candidates_, prepared);
+  if (spread_weak_corners && needed >= 24 &&
+      (balance_candidates || mapped.size() < kWeakTrackingObservations)) {
+    corners = SpreadWeakCorners(image, mask, needed, mapped, mono_candidates_, prepared,
+                                balance_candidates);
   } else {
     detect(.01);
     if (corners.size() < static_cast<size_t>(std::min(needed / 2, 100)))
@@ -523,6 +560,9 @@ void StereoFrontend::RefillTemporalCandidates(
       corners.erase(corners.begin() + original - excess,
                     corners.begin() + original);
   }
+  if (balance_candidates)
+    LimitNewTracks(image.size(), mapped, mono_candidates_, corners,
+                   [](cv::Point2f p) { return p; });
   for (const auto& corner : corners)
     mono_candidates_.push_back(MonoCandidate{next_mono_candidate_++, corner});
 }
@@ -571,7 +611,7 @@ std::vector<StereoSeed> StereoFrontend::PrepareSeeds(
 std::vector<cv::Point2f> DetectStereoSeedCorners(
     const cv::Mat& image, const StereoFrame& frame, int needed,
     const std::vector<MonoCandidate>& priority,
-    const cv::Mat* allowed_mask, bool fast) {
+    const cv::Mat* allowed_mask, bool fast, bool balance_candidates) {
   if (needed <= 0 || image.cols <= 30 || image.rows <= 30) return {};
   cv::Mat mask(image.size(), CV_8UC1, cv::Scalar(0));
   mask(cv::Rect(15, 15, mask.cols - 30, mask.rows - 30)).setTo(255);
@@ -590,6 +630,7 @@ std::vector<cv::Point2f> DetectStereoSeedCorners(
     cv::circle(mask, candidate.pixel, 9, 0, cv::FILLED);
   }
   // Try the usual supply as well, in case a replacement has no valid depth.
+  const size_t reserve = corners.size();
   if (fast) {
     // Avoid a full-image float response and dilation for every wrist
     // keyframe. Preserve priority tracks, the mask and spatial spacing.
@@ -600,17 +641,26 @@ std::vector<cv::Point2f> DetectStereoSeedCorners(
                        return a.response > b.response;
                      });
     const auto target = corners.size() + needed;
+    const auto pool = balance_candidates ? std::max<size_t>(target, 2304) : target;
     for (const auto& point : points) {
       if (!mask.at<uchar>(cvRound(point.pt.y), cvRound(point.pt.x))) continue;
       corners.push_back(point.pt);
-      if (corners.size() >= target) return corners;
+      if (corners.size() >= pool) break;
       cv::circle(mask, point.pt, 10, 0, cv::FILLED);
     }
-    if (corners.size() >= static_cast<size_t>(needed / 2)) return corners;
+    if (corners.size() >= static_cast<size_t>(needed / 2)) {
+      if (balance_candidates)
+        BalanceCorners(image.size(), frame.observations, {}, corners, needed, reserve);
+      return corners;
+    }
   }
   std::vector<cv::Point2f> fresh;
-  cv::goodFeaturesToTrack(image, fresh, needed, .008, 10, mask, 5);
+  const bool spread = fast && balance_candidates;
+  cv::goodFeaturesToTrack(image, fresh, spread ? std::max(needed, 2304) : needed,
+                          spread ? .0008 : .008, 10, mask, 5);
   corners.insert(corners.end(), fresh.begin(), fresh.end());
+  if (spread)
+    BalanceCorners(image.size(), frame.observations, {}, corners, needed, reserve);
   return corners;
 }
 

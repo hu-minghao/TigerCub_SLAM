@@ -268,9 +268,23 @@ RIGHT=(--imu-offset-s -0.01325 --rs-time-offset-ms -13.25)
 
 前端额外过滤默认关闭（`track_outliers: false`）。示例显式开启，便于复现实测。
 在时序光流后、位姿求解前，利用历史射线和旋转检测异常轨迹与相对相机固定的点。
-新特征保留，剩余支持不足或剔除过多时放弃本次过滤。它无法识别所有动态物体。
+这一步只处理已有射线历史的点。剩余支持不足或剔除过多时放弃本次射线预筛选。
 用 `--no-track-outliers` 做对照，检查 `tracking_budget.csv` 中的 `track_prefilter_*`。
 预过滤复用下节的历史射线缓存，需要同时开启 `track_ray_check` 和陀螺仪旋转。
+
+在滚动快门 VI 的 `raw` 模式中，显式开启 `--track-outliers` 还会在重力对齐后分区补充角点。
+该条件按图像模式判断，自动选择 `raw` 的鱼眼和强制指定 `raw` 的针孔相机都会命中。实测范围限于 KB4 鱼眼。
+在 IMU 预测可用时，前端检验已有地图点的像素运动，单目检查候选点的极线方向，
+双目用当前深度在较早的左目图像中复核。首帧的双目深度仍由实际左右图建立。
+`tracking_budget.csv` 在该模式下增记以下统计，定义和实测见[移动前景专项](../benchmarks/worldcode-merge/foreground.md)。
+
+| 字段 | 含义 |
+| --- | --- |
+| `predicted_flow_rejected` | 有分散地图点支持预测时，排除的明显冲突光流数 |
+| `candidate_motion_rejected` | 单目待三角化轨迹中未通过运动方向检查的数量 |
+| `map_patch_motion_rejected` | 单目弱跟踪时，最佳相关峰偏离预测中心超过 4 px、未占用局部地图补点名额的次数 |
+| `stereo_reference_age_ns` | 双目用来复核新深度的候选左图与当前图的时间差，零表示没有可用参考 |
+| `stereo_flow_supported`、`stereo_pose_supported` | 双目在求解前后是否有足够分散且与预测一致的实测点，可跳过部分重复搜索 |
 
 单目 GUI 启动时先显示首帧。搜索初始化图像对期间会预览已经解码的候选图像，
 首次提交跟踪结果后切换到带特征的画面。预览不写入轨迹或地图。

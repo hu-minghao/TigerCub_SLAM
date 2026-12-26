@@ -14,6 +14,7 @@
 #include "tiger_vslam/pose_refinement_internal.h"
 #include "tiger_vslam/stereo_pipeline_config.h"
 #include "tiger_vslam/temporal_recovery.h"
+#include "vi_motion_support.h"
 #include "vi_stereo_tracks.h"
 #include "vi_translation_recovery.h"
 #include "temporal_corners.h"
@@ -162,7 +163,16 @@ FrameTrackingOutput FrameTracker::Process(
     limit(target);
     if (callbacks.prepare) callbacks.prepare(target);
   };
-  std::optional<CameraPose> vi_seed;
+  std::optional<CameraPose> vi_seed, candidate_motion;
+  stereo_flow.seed_reference_.reset();
+  const auto verified_stereo = [&] {
+    return vi_seed && stereo_flow.seed_reference_ &&
+        !stereo_flow.seed_reference_->previous.empty() &&
+        StableStereoSupport(frame.observations, images.left.size(), [&](const auto& o) {
+          const auto* p = snapshot->FindPoint(o.point);
+          return p && factory_->Inlier(*vi_seed, o, {p->position}, 2.5);
+        });
+  };
   const auto retain_left = [&](const std::vector<Observation>& before) {
     if (!vi_seed || frame.observations.size() >= 40 ||
         frame.observations.size() >= before.size() || !callbacks.vislam->CanBridge())
@@ -190,7 +200,11 @@ FrameTrackingOutput FrameTracker::Process(
     const auto& last = *previous_frame;
     const bool temporal_recovery = raw && mono && *config_.rolling_shutter &&
                                    callbacks.vislam && gyro_;
-    if (temporal_recovery) {
+    const bool check_motion = raw && *config_.rolling_shutter &&
+        config_.track_outliers && callbacks.vislam && gyro_ &&
+        callbacks.vislam->GravityFromMap().has_value();
+    const bool check_seeds = !mono && check_motion;
+    if (temporal_recovery || check_seeds) {
       if ((!temporal_views_.empty() && temporal_views_.back().id + 1 != last.id) ||
           last.status == "relocalized")
         temporal_views_.clear();
@@ -439,6 +453,8 @@ FrameTrackingOutput FrameTracker::Process(
     work.flow_tracked = frame.observations.size();
     work.near_reference = near_points.size();
     work.near_flow = count_near();
+    if (check_seeds)
+      stereo_flow.seed_reference_.emplace();
     if (config_.track_outliers && gyro_ && !expired()) {
       const auto stats = measure(Stage::kOpticalFlow, [&] {
         return track_ray_filter_.Prefilter(
@@ -448,6 +464,43 @@ FrameTrackingOutput FrameTracker::Process(
       work.track_prefilter_rejected = stats.observations_rejected;
       work.track_prefilter_fixed = stats.camera_fixed;
       work.track_prefilter_bypassed = stats.frames_bypassed;
+      if (check_motion && prediction && !bridge_reference_ &&
+          callbacks.vislam->CanBridge()) {
+        const auto& rig = factory_->geometry()->workingModel()->rig();
+        work.predicted_flow_rejected = measure(Stage::kOpticalFlow, [&] {
+          return ScreenPredictedFlow(frame.observations, images.left.size(),
+              [&](int id) -> std::optional<cv::Point2f> {
+                const auto* p = snapshot->FindPoint(id);
+                Eigen::Vector2d pixel;
+                if (!p || !rig.ProjectLeft(prediction->Transform(p->position), pixel))
+                  return {};
+                return cv::Point2f(pixel.x(), pixel.y());
+              });
+        });
+        if (mono) {
+          candidate_motion = Compose(*prediction, Inverse(last.pose));
+        } else {
+          // A moving surface can agree with the camera for one exposure.
+          // Prefer the oldest nearby view with a usable pose from this
+          // exact snapshot. A bridge never serves as visual evidence.
+          auto& ref = *stereo_flow.seed_reference_;
+          for (const auto& view : temporal_views_) {
+            if (view.id >= last.id || view.image.empty()) continue;
+            const auto relative = OlderSeedMotion(
+                frame, snapshot->FindFrame(view.id), view.timestamp, *prediction);
+            if (!relative) continue;
+            ref = {*relative, view.image, view.mask};
+            work.stereo_reference_age_ns = frame.timestamp - view.timestamp;
+            break;
+          }
+          if (ref.previous.empty() && !previous.left.empty() &&
+              last.status != "imu_bridge" && last.status != "imu_supported" &&
+              !last.observations.empty() && ValidTemporalHost(frame, last.id, last.timestamp)) {
+            ref = {Compose(last.pose, Inverse(*prediction)), previous.left, previous.left_mask};
+            work.stereo_reference_age_ns = frame.timestamp - last.timestamp;
+          }
+        }
+      }
     }
     work.near_after_prefilter = count_near();
     const auto flow_observations = frame.observations.size();
@@ -479,12 +532,19 @@ FrameTrackingOutput FrameTracker::Process(
               [&] { temporal_cycle->Filter(frame.observations); });
     retain_left(before_right_check);
     const auto temporal_observations = frame.observations.size();
+    // Only skip optional searches when the measured stereo pixels are
+    // distributed and both cameras verify the inertial prediction.
+    const bool verify_early = vi_seed && work.stereo_reference_age_ns > 0 &&
+        temporal_observations >= kStableStereoTracks && temporal_observations < 40;
+    if (verify_early) stamp(frame);
+    const bool stable_flow = verify_early && verified_stereo();
+    work.stereo_flow_supported = stable_flow;
     // A failed right match can still leave a usable *left* ray. Request
     // independently verified pixels before the stereo PnP loses support.
     const bool weak_tracks = mono
         ? (temporal_observations < 30 &&
            (bridge_reference_ || *config_.rolling_shutter || temporal_observations < 8))
-        : temporal_observations < 40;
+        : temporal_observations < 40 && !stable_flow;
     work.near_dominated = mono && raw && *config_.rolling_shutter &&
         config_.async_history && prediction && work.flow_reference &&
         work.flow_reference == work.range_known &&
@@ -498,15 +558,16 @@ FrameTrackingOutput FrameTracker::Process(
       work.added_observations += work.history_added;
     }
     const auto verified = frame.observations.size();
-    if ((mono || temporal_observations < 40) && !expired())
+    if (!stable_flow && (mono || temporal_observations < 40) && !expired())
       measure(Stage::kLocalMap, [&] {
         const double scale = callbacks.vislam && config_.mono_scale_window_s > 0.
             ? callbacks.vislam->Scale() : 1.;
         RecoverMapObservations(frame, *snapshot, images.left,
                                static_cast<int>(verified - temporal_observations),
-                               scale, images.left_mask);
+                               scale, images.left_mask, candidate_motion && verified < 40,
+                               &work);
       });
-    stamp(frame);
+    if (!stable_flow) stamp(frame);
     if (callbacks.capture_candidates)
       diagnostics.candidates = frame.observations;
     // Use only temporal matches and verified VI tracks from earlier
@@ -727,8 +788,10 @@ FrameTrackingOutput FrameTracker::Process(
                 search_scale = .5 / *mid;
               }
             }
+            const bool independent = config_.track_outliers && prediction &&
+                                     !unaligned && callbacks.vislam->CanBridge();
             return RecoverTemporal(frame, images, seed, search_scale, meters_per_unit,
-                                   tracked, projection_map(), stamp, work);
+                                   tracked, independent, projection_map(), stamp, work);
           });
           if (!temporal_matches.empty()) tracked = true;
         }
@@ -889,8 +952,12 @@ FrameTrackingOutput FrameTracker::Process(
   const bool supported_pose = config_.async_history && callbacks.vislam &&
       !bridge_reference_ && frame.status != "relocalized" &&
       frame.observations.size() >= 15 && callbacks.vislam->CanBridge();
+  const bool stable_stereo = supported_pose &&
+      frame.observations.size() < kWeakTrackingObservations && verified_stereo();
+  work.stereo_pose_supported = stable_stereo;
   if (id > 0 && temporal_matches.empty() && frame.observations.size() < 50 &&
-      !(config_.async_history && frame.status == "relocalized") && !expired()) {
+      !stable_stereo && !(config_.async_history && frame.status == "relocalized") &&
+      !expired()) {
     StereoFrame recovered = frame;
     bool stronger = measure(Stage::kRelocalization, [&] {
           return relocalizer_.Recover(images.left, recovered, *snapshot,
@@ -967,7 +1034,8 @@ FrameTrackingOutput FrameTracker::Process(
       cohort = original_cohort;
     }
   }
-  const bool weak_stereo = (raw || callbacks.vislam) && frame.observations.size() < 40;
+  const bool weak_stereo = (raw || callbacks.vislam) && !stable_stereo &&
+                           frame.observations.size() < 40;
   if ((config_.local_map_tracking || weak_stereo) && !mono && id > 0 &&
       output.local_map_observations == 0 && !expired())
     output.local_map_observations += measure(Stage::kLocalMap, [&] {
@@ -1020,6 +1088,23 @@ FrameTrackingOutput FrameTracker::Process(
             Compose(frame.pose, Inverse(last->pose)), callbacks.vislam->Scale(),
             images.left_mask, frame.observations, frontend_.monoCandidates(), *pending);
       }
+      if (candidate_motion && pending && !pending->valid.empty() &&
+          pending->valid.size() == frontend_.monoCandidates().size() &&
+          pending->valid.size() == pending->forward.size()) {
+        const auto& rig = factory_->geometry()->workingModel()->rig();
+        for (size_t i = 0; i < pending->valid.size(); ++i) {
+          if (!pending->valid[i]) continue;
+          const auto a = frontend_.monoCandidates()[i].pixel;
+          const auto b = pending->forward[i];
+          Vector3 from, to;
+          if (rig.UnprojectLeft({a.x, a.y}, from) &&
+              rig.UnprojectLeft({b.x, b.y}, to) &&
+              !ViCandidateConsistent(*candidate_motion, from.normalized(), to.normalized())) {
+            pending->valid[i] = 0;
+            ++work.candidate_motion_rejected;
+          }
+        }
+      }
       frontend_.TrackMonoCandidates(previous, images, frame.observations,
                                     config_.temporal_orb_check ? &appearance : nullptr,
                                     &drifted, config_.temporal_orb_max_hamming, pending);
@@ -1038,7 +1123,11 @@ FrameTrackingOutput FrameTracker::Process(
             frontend_.monoCandidates().size() < static_cast<size_t>(capacity / 2)));
       const bool replenish_mono = !mono_vi || frame.observations.size() < 50 ||
           frontend_.monoCandidates().size() < static_cast<size_t>(capacity * 2 / 3);
-      if (track_candidates && refill && replenish_mono &&
+      // Current stereo seeds have their own detector. Avoid a second
+      // left-image detection pass for just a few pending LK slots.
+      const bool replenish_stereo = !stable_stereo ||
+          frontend_.monoCandidates().size() < static_cast<size_t>(capacity / 3);
+      if (track_candidates && refill && replenish_mono && replenish_stereo &&
           (mono || frame.observations.size() < kWeakTrackingObservations)) {
         std::optional<TemporalCorners> prepared;
         if (corners.valid()) prepared.emplace(corners.get());
@@ -1048,7 +1137,8 @@ FrameTrackingOutput FrameTracker::Process(
                             callbacks.vislam->GravityFromMap().has_value();
         frontend_.RefillTemporalCandidates(
             images.left, frame.observations, capacity,
-            prepared ? &*prepared : nullptr, images.left_mask, spread);
+            prepared ? &*prepared : nullptr, images.left_mask, spread,
+            config_.track_outliers && spread);
       }
       work.candidates_after = frontend_.monoCandidates().size();
     });
@@ -1153,16 +1243,35 @@ void FrameTracker::RememberMapPatches(const cv::Mat& image,
     cv::getRectSubPix(image, patch_size, observation.pixel, patch8);
     auto& cached = map_patches_[observation.point];
     cached.pixel = observation.pixel;
+    cached.last_seen = frame.id;
     patch8.convertTo(cached.patch, CV_32F);
   }
-  while (map_patches_.size() > 4000) map_patches_.erase(map_patches_.begin());
+  constexpr size_t limit = 4000;
+  if (map_patches_.size() <= limit) return;
+  if (config_.image_mode == StereoImageMode::kRawModel && *config_.rolling_shutter &&
+      config_.track_outliers && config_.online_vislam) {
+    // The iteration order of an unordered map says nothing about age.
+    // Keep recent BA patches across occlusion. Retire a batch to amortize
+    // the scan. The point id resolves ties deterministically.
+    std::vector<std::pair<int, int>> ages;
+    ages.reserve(map_patches_.size());
+    for (const auto& [id, entry] : map_patches_)
+      ages.emplace_back(entry.last_seen, id);
+    const size_t retire = ages.size() - 7 * limit / 8;
+    std::nth_element(ages.begin(), ages.begin() + retire, ages.end());
+    for (size_t i = 0; i < retire; ++i) map_patches_.erase(ages[i].second);
+  } else {
+    while (map_patches_.size() > limit) map_patches_.erase(map_patches_.begin());
+  }
 }
 
 void FrameTracker::RecoverMapObservations(StereoFrame& frame,
                                           const LocalMapSnapshot& snapshot,
                                           const cv::Mat& image,
                                           int history_added, double meters_per_unit,
-                                          const cv::Mat& mask) const {
+                                          const cv::Mat& mask,
+                                          bool independent_motion,
+                                          TrackingWorkStatistics* work) const {
   if (map_patches_.empty()) return;
   if (!mask.empty() && (mask.type() != CV_8UC1 || mask.size() != image.size()))
     throw std::invalid_argument("Invalid patch recovery mask");
@@ -1249,6 +1358,17 @@ void FrameTracker::RecoverMapObservations(StereoFrame& frame,
       if (!can_add()) break;
       if (!job.match || present.count(current_id(job.point))) continue;
       const auto pixel = *job.match;
+      // Check the strongest match in the original search area. Cropping
+      // first could promote an unrelated secondary peak. Resolve the
+      // budget and diagnostic count serially after parallel correlation.
+      if (independent_motion) {
+        const cv::Point2f predicted(job.roi.x + search + patch_w / 2,
+                                    job.roi.y + search + patch_h / 2);
+        if (cv::norm(pixel - predicted) > 4.) {
+          if (work) ++work->map_patch_motion_rejected;
+          continue;
+        }
+      }
       // Check the measured centre. The projected centre can lie on the
       // opposite side of a moving mask boundary after row correction.
       if (!mask.empty() && !mask.at<uchar>(cvRound(pixel.y), cvRound(pixel.x)))

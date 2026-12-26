@@ -2,6 +2,8 @@
 
 本次比较的主线实现为 `7ed5b27`，`0342136` 在它的基础上增加了[七条完整序列的经验报告](../benchmarks/mono-vio-7ed5b27/report.md)。远端为 `feature/worldcode-mono-vio-startup-20261225` 的 `b9663ea`，共同祖先是 `e364907`。下文区分**源分支提供的能力**和**合并后实际启用的行为**。
 
+下表的逐文件取舍对应本地合并提交 `a217b27`。[合并后的动态前景专项](../benchmarks/worldcode-merge/foreground.md)另列后续改动。该轮只扩展显式开启 `--track-outliers` 的原始相机模型（`raw`）滚动快门 VI 跟踪，保留主线局部 BA、IMU 预测和视觉验收，复用远端的行时序校正、相机掩码及历史曝光缓存。默认配置继续关闭这项预筛选。
+
 ## 三次提交分别改变了什么
 
 | 提交 | 作用 | 会影响的时段 |
@@ -59,6 +61,10 @@
 ### 为什么离线补轨需要检查首轮运行模式
 
 主线的 `--online-only` 也能导出 `trajectory_imu.csv`，它使用局部地图结束时的尺度。若把该文件当成已做联合 BA 的整段轨迹，自动恢复会高估可用锚点的覆盖时间。ISuit-V3 的在线对照中，该文件有 533 行有效位姿，实际首发只有 482 帧。合并后 `inertial_ba=false` 时，单条和批量自动模式统一读取首发，保留原始日志，缺口独立计分。
+
+### 单独处理的 ROS 链接问题
+
+`7f14b1c` 修复主线 `7ed5b27` 已有的独立 GNSS 节点链接错误。`GnssNavigator::PublishAlignment` 需要 `Compose`，而独立节点没有编入定义它的 EuRoC 输入模块。将 `Compose` 和 `Inverse` 的原函数体移到 `src/camera/camera_pose.cpp`，由 GNSS 节点和视觉库共同使用。两份函数体逐字核对一致。ROS Noetic 的临时本机 Master 收发测试通过，覆盖短时信号中断与恢复。该改动与鱼眼跟踪单独提交。
 
 ## Standards
 

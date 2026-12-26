@@ -43,6 +43,11 @@ struct TrackingWorkStatistics {
   bool near_dominated = false, background_refit = false;
   bool temporal_combined = false;
   bool truncated = false, soft_time_exceeded = false;
+  // Additional checks for explicit raw RS + track_outliers only.
+  size_t predicted_flow_rejected = 0, candidate_motion_rejected = 0;
+  size_t map_patch_motion_rejected = 0;
+  int64_t stereo_reference_age_ns = 0;
+  bool stereo_flow_supported = false, stereo_pose_supported = false;
 };
 struct TrackingResult {
   StereoFrame frame;

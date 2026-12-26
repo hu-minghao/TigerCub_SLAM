@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build three paired, controlled KB4 stress inputs from TUM VI Room1 512_16.
+"""Build three paired, controlled KB4 stress inputs from TUM VI Room1 or Room3 512_16.
 
 The reference pose and IMU are unchanged. The simulation imposes rotational
 readout skew only, then adds either one or four moving, textured planes.
@@ -113,7 +113,7 @@ def generate(source, output, delay_us=60.):
     frames = [records(p/'data.csv') for p in cameras]
     if (len(frames[0]) != 2821 or
             [r[0] for r in frames[0]] != [r[0] for r in frames[1]]):
-        raise ValueError('Expected the complete paired Room1 sequence')
+        raise ValueError('Expected the complete paired Room1 or Room3 sequence')
     epoch = int(frames[0][0][0])
     imu = records(source / 'imu0/data.csv')
     imu_t = np.array([int(r[0]) - epoch for r in imu]) * 1.e-9

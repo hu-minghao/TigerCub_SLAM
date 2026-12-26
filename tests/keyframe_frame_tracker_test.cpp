@@ -3,6 +3,7 @@
 #include <opencv2/imgproc.hpp>
 #include <type_traits>
 
+#include "../src/frontend/vi_motion_support.h"
 #include "../src/frontend/vi_stereo_tracks.h"
 #include "keyframe_frontend_fixture.h"
 #include "keyframe_seed_fixture.h"
@@ -24,6 +25,181 @@ static_assert(std::is_constructible_v<
                   std::shared_ptr<const StereoFactorFactory>,
                   std::shared_ptr<const GyroRotation>>,
               "Tracking must accept the same read-only exposure clock as image correction");
+void StereoSeedHost() {
+  StereoFrame frame, host;
+  frame.id = 10;
+  frame.timestamp = 1000000000;
+  host.id = 7;
+  host.timestamp = 850000000;
+  host.observations.push_back({2, {80, 80}});
+  CameraPose prediction;
+  prediction.translation.x() = .1;
+  const auto valid = OlderSeedMotion(frame, &host, host.timestamp, prediction);
+  Check(valid && std::abs(valid->translation.x() + .1) < 1e-9,
+        "Seed projection must map the current camera into the host");
+  Check(!OlderSeedMotion(frame, &host, host.timestamp - 1, prediction) &&
+            !OlderSeedMotion(frame, nullptr, host.timestamp, prediction),
+        "A missing or stale host cannot corroborate a measurement");
+  for (auto status : {"imu_bridge", "imu_supported"}) {
+    host.status = status;
+    Check(!OlderSeedMotion(frame, &host, host.timestamp, prediction),
+          "Inertial propagation is not a measured visual baseline");
+  }
+  host.status = "tracking";
+  host.pose.rotation = Eigen::AngleAxisd(.4, Vector3::UnitX()).toRotationMatrix();
+  Check(!OlderSeedMotion(frame, &host, host.timestamp, prediction),
+        "Unwarped patches need a small view change");
+  host.pose = {};
+  host.pose.translation.x() = .5;
+  Check(!OlderSeedMotion(frame, &host, host.timestamp, prediction),
+        "Long translation selected for single-level verification");
+  host.pose = {};
+  host.observations.clear();
+  Check(!OlderSeedMotion(frame, &host, host.timestamp, prediction),
+        "An empty reference cannot validate a new depth");
+  host.observations.push_back({2, {80, 80}});
+  host.timestamp -= 50000000;
+  Check(!OlderSeedMotion(frame, &host, host.timestamp, prediction),
+        "Distant exposure selected for seed verification");
+}
+
+void LocalReseedBudget() {
+  const cv::Size size(512, 512);
+  std::vector<Observation> mapped{{11, {60, 35}}};
+  std::vector<MonoCandidate> pending{{20, {20, 30}}};
+  std::vector<cv::Point2f> points;
+  for (int x = 10; x < 60; x += 5)
+    for (int y = 10; y < 60; y += 5)
+      points.emplace_back(x, y);
+  const auto pixel = [](auto p) { return p; };
+  LimitNewTracks(size, mapped, pending, points, pixel);
+  Check(points.size() == 100, "Only textured area must survive when coverage is poor");
+  for (int y = 1; y < 8; ++y)
+    for (int x = 0; x < 8; ++x) points.emplace_back(64 * x + 22, 64 * y + 22);
+  auto cropped = points;
+  cv::Mat mask(size, CV_8UC1, cv::Scalar(0));
+  mask.rowRange(0, size.height / 2).setTo(255);
+  cropped.resize(100 + 24);
+  for (int i = 1; i < 3; ++i)
+    for (int y = 1; y < 4; ++y)
+      for (int x = 0; x < 8; ++x)
+        cropped.emplace_back(64 * x + 20 + 10 * i, 64 * y + 20);
+  LimitNewTracks(size, mapped, pending, cropped, pixel, mask);
+  Check(cropped.size() == 78,
+        "Camera mask reduced both usable area and allowed feature density");
+  LimitNewTracks(size, mapped, pending, points, pixel);
+  Check(points.size() == 58 && points[0] == cv::Point2f(10, 10) &&
+            points[2] == cv::Point2f(22, 86),
+        "Concentrated new tracks displaced the distributed background");
+}
+
+void StereoMotionEvidence() {
+  const Camera camera{200, 200, 160, 120, .1};
+  StereoModelContext model(camera, 320, 240);
+  cv::Mat image(240, 320, CV_8UC1), previous(image.size(), image.type());
+  cv::RNG rng(130);
+  rng.fill(image, cv::RNG::UNIFORM, 0, 255);
+  rng.fill(previous, cv::RNG::UNIFORM, 0, 255);
+  // The left half moves four pixels with the camera. The right half is
+  // an unrelated surface whose stereo disparity alone still looks valid.
+  image.colRange(0, 150).copyTo(previous.colRange(4, 154));
+  const CameraPose previous_from_current{Matrix3::Identity(), {.05, 0., 0.}};
+  std::vector<StereoSeed> seeds;
+  for (int y = 20; y <= 220; y += 20)
+    for (int x = 20; x <= 300; x += 20) {
+      if (x == 160) continue;
+      Observation obs{-1, {float(x), float(y)}, float(x - 8), float(y)};
+      seeds.push_back({obs, {(x - 160) / 80., (y - 120) / 80., 2.5}});
+    }
+  auto copy = seeds;
+  Check(VerifyStereoMotion(model.rig(), previous_from_current, previous, image, {},
+                            40, copy) == 77 && copy.size() == 77 &&
+            std::all_of(copy.begin(), copy.end(), [](const auto& s) {
+              return s.measurement.pixel.x < 160;
+            }), "Stereo disparity alone admitted a moving surface");
+  copy = seeds;
+  Check(!VerifyStereoMotion(model.rig(), previous_from_current, {}, image, {},
+                             40, copy) && copy.size() == seeds.size(),
+        "Missing temporal reference changed the original seed path");
+  cv::Mat blocked(image.size(), CV_8UC1, cv::Scalar(0));
+  Check(!VerifyStereoMotion(model.rig(), previous_from_current, previous, image,
+                             blocked, 40, copy) && copy.size() == seeds.size(),
+        "Masked pixels must not supply temporal evidence");
+  copy.resize(28);
+  Check(!VerifyStereoMotion(model.rig(), previous_from_current, previous, image,
+                             {}, 0, copy) && copy.size() == 28,
+        "Motion checks must not consume the last usable stereo support");
+  copy.resize(14);
+  Check(VerifyStereoMotion(model.rig(), previous_from_current, previous, image,
+                            {}, 17, copy) == 7 && copy.size() == 7,
+        "Surviving mapped tracks must count toward minimum stereo support");
+}
+void StableStereoEvidence() {
+  const cv::Size size{640, 480};
+  std::vector<Observation> obs;
+  for (int i = 0; i < 40; ++i) {
+    const auto x = 100.f + 130.f * (i % 4), y = 80.f + 100.f * (i / 4 % 4);
+    obs.push_back({i, {x, y}, x - 10, y});
+  }
+  const auto good = [](const auto& o) { return o.point < 34; };
+  Check(StableStereoSupport(obs, size, good),
+        "A distributed inertially verified track set needs no descriptor retry");
+  Check(StableStereoSupport({obs.begin(), obs.begin() + 30}, size, good) &&
+            !StableStereoSupport({obs.begin(), obs.begin() + 29}, size, good) &&
+            !StableStereoSupport(obs, size, [](const auto& o) { return o.point < 30; }),
+        "A spatially verified sparse stereo set must still agree with motion");
+  for (auto& o : obs) o.right = -1;
+  Check(!StableStereoSupport(obs, size, good), "Left rays cannot prove stereo support");
+  for (auto& o : obs) { o.pixel = {20.f + o.point, 24.f}; o.right = 10; }
+  Check(!StableStereoSupport(obs, size, good),
+        "A single region cannot skip recovery");
+  obs.resize(22);
+  Check(!StableStereoSupport(obs, size, good), "Sparse stereo lost its retry");
+}
+
+void IndependentMotionSupport() {
+  // A spatially coherent object supplies two thirds of the features.
+  std::vector<Observation> all;
+  std::vector<cv::Point2f> predicted;
+  for (int i = 0; i < 96; ++i) {
+    cv::Point2f p(50.f + 75.f * (i % 8), 60.f + 110.f * ((i / 8) % 4));
+    predicted.push_back(p);
+    if (i >= 32) p.x += 15.f;
+    all.push_back({i, p});
+  }
+  const auto project = [&](int i) { return std::optional<cv::Point2f>(predicted[i]); };
+  auto tracked = all;
+  Check(ScreenPredictedFlow(tracked, {640, 480}, project) == 64 &&
+            tracked.size() == 32 && tracked.front().point == 0 &&
+            tracked.back().point == 31, "Moving majority hid distributed map support");
+  tracked = all;
+  for (auto& o : tracked) o.pixel.y += 18;
+  Check(!ScreenPredictedFlow(tracked, {640, 480}, project) && tracked.size() == 96,
+        "A wrong inertial prediction must not erase optical flow");
+  tracked = all;
+  for (int i = 0; i < 32; ++i) tracked[i].pixel = predicted[i] = {40.f + i, 42.f};
+  Check(!ScreenPredictedFlow(tracked, {640, 480}, project) && tracked.size() == 96,
+        "One image cell cannot verify a motion prediction");
+
+  CameraPose relative{Matrix3::Identity(), {-.1, 0., 0.}};
+  const Vector3 ray = Vector3::UnitZ();
+  Check(ViCandidateConsistent(relative, ray, Vector3(-.1, 0., 1.).normalized()) &&
+            !ViCandidateConsistent(relative, ray, Vector3(-.1, .1, 1.).normalized()) &&
+            !ViCandidateConsistent(relative, ray, Vector3(.1, 0., 1.).normalized()),
+        "A depth-free candidate must be compatible with a positive depth ray");
+  Check(!ConsistentRecoveryPixel(true, {15., 30.}, {26.f, 30.f}) &&
+            ConsistentRecoveryPixel(true, {15., 30.}, {17.f, 31.f}) &&
+            ConsistentRecoveryPixel(false, {15., 30.}, {26.f, 30.f}) &&
+            !ConsistentRecoveryPixel(false, {15., 30.}, {56.f, 30.f}),
+        "Metric motion failed to distinguish incompatible third-view measurements");
+  relative.translation.setZero();
+  Check(ViCandidateConsistent(relative, ray, Vector3(.1, 0., 1.).normalized()),
+        "Pure rotation has no epipolar baseline");
+  relative.translation = Vector3::UnitZ();
+  Check(ViCandidateConsistent(relative, ray, Vector3(.1, 0., 1.).normalized()),
+        "Translation along the observation ray leaves the epipole ambiguous");
+}
+
 void RejectWeakForegroundRotation() {
   StereoFrame frame;
   frame.observations.resize(20);
@@ -498,6 +674,49 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
                                           images.left, 0, 1., blocked);
   Check(masked_recovery.observations.empty(),
         "Patch recovery reintroduced measurements inside the camera mask");
+  if (mode == StereoImageMode::kRawModel) {
+    // The best correlation can be a real corner on a moving object.
+    // A narrow IMU-verified search must reject a distant maximum rather
+    // than find an arbitrary second peak inside the smaller radius.
+    cv::Mat displaced = cv::Mat::zeros(images.left.size(), images.left.type());
+    images.left.colRange(0, images.left.cols - 6).copyTo(
+        displaced.colRange(6, images.left.cols));
+    StereoFrame ordinary, checked, aligned, serial;
+    TrackingWorkStatistics counts, serial_counts;
+    parallel_tracker.RecoverMapObservations(ordinary, *recovery_map, displaced);
+    parallel_tracker.RecoverMapObservations(checked, *recovery_map, displaced,
+                                            0, 1., {}, true, &counts);
+    tracker.RecoverMapObservations(serial, *recovery_map, displaced,
+                                   0, 1., {}, true, &serial_counts);
+    Check(counts.map_patch_motion_rejected >= 16 &&
+              counts.map_patch_motion_rejected == serial_counts.map_patch_motion_rejected &&
+              serial.observations.size() == checked.observations.size(),
+          "Parallel correlation changed the motion check or its counters");
+    parallel_tracker.RecoverMapObservations(aligned, *recovery_map, images.left,
+                                            0, 1., {}, true);
+    Check(ordinary.observations.size() >= 16 &&
+              checked.observations.size() * 2 < ordinary.observations.size() &&
+              aligned.observations.size() >= 16,
+          "Incompatible map patches consumed the VI recovery budget");
+
+    StereoConfig dynamic = config;
+    dynamic.rolling_shutter = true;
+    dynamic.track_outliers = true;
+    dynamic.online_vislam = PreintegrationMethod::kTangent;
+    FrameTracker recent(reader.camera(), dynamic, nullptr, reader.model(), factory);
+    StereoFrame stale;
+    for (int i = 0; i < 4000; ++i)
+      stale.observations.push_back(
+          {1000 + i, initial.observations[i % initial.observations.size()].pixel});
+    recent.RememberMapPatches(images.left, stale);
+    auto fresh = initial;
+    fresh.id = 1;
+    recent.RememberMapPatches(images.left, fresh);
+    StereoFrame recovered;
+    recent.RecoverMapObservations(recovered, *recovery_map, images.left);
+    Check(recovered.observations.size() >= 16,
+          "Full patch bank evicted current landmarks before stale ones");
+  }
   auto snapshot = history;
   auto point_snapshot = points;
   FrameTrackingCallbacks callbacks;
@@ -727,6 +946,11 @@ int main(int argc, char** argv) {
     Check(argc == 2, "root required");
     keyframe_test::Fixture(argv[1]);
     cv::setNumThreads(1);
+    StereoSeedHost();
+    LocalReseedBudget();
+    StereoMotionEvidence();
+    StableStereoEvidence();
+    IndependentMotionSupport();
     RejectWeakForegroundRotation();
     RetainOnlyVerifiedLeftRays();
     InertialSeedsForFastMotion();

@@ -189,7 +189,13 @@ static void ProcessStereo(const StereoSequence& source,
          "temporal_corners,temporal_forward,temporal_triangulated,temporal_verified,"
          "candidates_before,candidates_carried,candidates_after,"
          "near_dominated,history_added,background_refit,candidates_recovered,"
-         "temporal_combined\n";
+         "temporal_combined";
+  const bool log_motion_checks = config.image_mode == StereoImageMode::kRawModel &&
+      *config.rolling_shutter && config.track_outliers && config.online_vislam;
+  if (log_motion_checks)
+    budget_log << ",predicted_flow_rejected,candidate_motion_rejected,map_patch_motion_rejected,"
+                  "stereo_reference_age_ns,stereo_flow_supported,stereo_pose_supported";
+  budget_log << "\n";
   const auto write_budget = [&](const TrackingResult& result) {
     const auto& w = result.work;
     budget_log << result.frame.id << "," << result.map_version.value_or(0)
@@ -216,7 +222,13 @@ static void ProcessStereo(const StereoSequence& source,
                << "," << w.candidates_before << "," << w.candidates_carried
                << "," << w.candidates_after << "," << w.near_dominated
                << "," << w.history_added << "," << w.background_refit
-               << "," << w.candidates_recovered << "," << w.temporal_combined << "\n";
+               << "," << w.candidates_recovered << "," << w.temporal_combined;
+    if (log_motion_checks)
+      budget_log << "," << w.predicted_flow_rejected << "," << w.candidate_motion_rejected
+                 << "," << w.map_patch_motion_rejected << "," << w.stereo_reference_age_ns
+                 << "," << w.stereo_flow_supported
+                 << "," << w.stereo_pose_supported;
+    budget_log << "\n";
     budget_log.flush();
   };
   std::unique_ptr<PipelineDiagnostics> diagnostics_log;
