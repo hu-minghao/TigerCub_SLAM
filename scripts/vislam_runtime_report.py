@@ -202,6 +202,25 @@ def display_report(rows, timeline):
     return stats
 
 
+def frame_timing(stage, paints):
+    """Keep compute, GUI delivery and the gap between distinct paints separate."""
+    frame = int(stage["frame"])
+    sample = dict(frame=frame)
+    for key, value in stage.items():
+        if key.endswith("_ms") and value:
+            sample[key] = float(value)
+    # A skipped display sample must not inherit the next image's paint time.
+    for i, row in enumerate(paints):
+        if int(row["frame"]) != frame:
+            continue
+        painted = int(row["painted_ns"])
+        sample["delivery_to_paint_ms"] = (painted - int(row["posted_ns"])) * 1.e-6
+        if i:
+            sample["paint_interval_ms"] = (painted - int(paints[i - 1]["painted_ns"])) * 1.e-6
+        break
+    return sample
+
+
 def report(root):
     timeline = read_rows(root / "frontend_timeline.csv")
     stages = read_rows(root / "frontend_stages.csv")
@@ -262,9 +281,15 @@ def report(root):
                     for key in ("anchor_current_pixels", "mature_current_pixels"):
                         matching[key] = sum(int(s[key]) for s in fused)
             result["mono_map_matching"] = matching
+    paints = []
     if (root / "display_timing.csv").is_file():
-        result["display"] = display_report(read_rows(root / "display_timing.csv"), timeline)
+        paints = read_rows(root / "display_timing.csv")
+        result["display"] = display_report(paints, timeline)
     durations = np.array([float(row["frontend_total_ms"]) for row in stages])
+    result["slowest_frontend_frame"] = frame_timing(stages[int(durations.argmax())], paints)
+    first = next((r for r in stages if float(r.get("relocalization_ms") or 0) > 0), None)
+    if first is not None:
+        result["first_relocalization"] = frame_timing(first, paints)
     intervals = np.diff([float(row["published_ms"]) for row in timeline])
     within = result["frames"] - result["over_50_ms"]
     result.update(name=root.name, frontend_ms=distribution(durations),

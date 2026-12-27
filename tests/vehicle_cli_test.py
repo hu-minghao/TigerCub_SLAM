@@ -11,6 +11,38 @@ BINARY = Path(sys.argv.pop(1)).resolve()
 
 
 class VehicleConfig(unittest.TestCase):
+    def test_direct_mono_vi_runtime(self):
+        # The viewer can open an indexed bag directly, bypassing the shell driver.
+        env = os.environ.copy()
+        env.pop("OPENCV_OPENCL_RUNTIME", None)
+        env.pop("OPENCV_OPENCL_DEVICE", None)
+
+        def runtime(*flags, history="async", camera="mono"):
+            mode = ["--monocular"] if camera == "mono" else ["--stereo-cycle"]
+            if history:
+                mode += ["--config", ROOT / f"config/vislam-vehicle-{camera}.yaml",
+                         "--history-mode", history]
+            output = subprocess.check_output(
+                [BINARY, "--euroc-dir", ROOT / "data/adapters/kitti00/mav0",
+                 *mode, "--no-gui", "--check-config", *flags],
+                env=env, text=True, timeout=10)
+            config = dict(token.split("=", 1) for token in output.split() if "=" in token)
+            return config["opencv_opencl_runtime"]
+
+        self.assertEqual(runtime(), "disabled")
+        self.assertEqual(runtime("--offline-imu"), "default")
+        self.assertEqual(runtime("--no-realtime-priority"), "default")
+        self.assertEqual(runtime(history="sync"), "default")
+        self.assertEqual(runtime(history=None), "default")  # Pure visual.
+        self.assertEqual(runtime(camera="stereo"), "default")
+        env["OPENCV_OPENCL_DEVICE"] = "custom-device"
+        self.assertEqual(runtime(), "configured")
+        del env["OPENCV_OPENCL_DEVICE"]
+        env["OPENCV_OPENCL_RUNTIME"] = "custom-runtime"
+        self.assertEqual(runtime(), "configured")
+        env["OPENCV_OPENCL_RUNTIME"] = "disabled"
+        self.assertEqual(runtime(history="sync"), "disabled")
+
     def launch(self, *opts, valid=True):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "run"

@@ -135,6 +135,36 @@ projection_parameters: {fx: 3.1, fy: 3.2, cx: 2, cy: 1.5}
         self.assertFalse(cfg['online_calibration'])
 
     @unittest.skipUnless(rosbag, 'ROS 1 unavailable')
+    def test_live_bag_avoids_first_orb_driver_probe(self):
+        self.record()
+        probe = self.root / 'runtime probe'
+        probe.write_text('#!/bin/bash\necho "${OPENCV_OPENCL_RUNTIME-unset}"\n')
+        probe.chmod(0o755)
+        env = dict(os.environ, TIGER_VSLAM_BIN=str(probe),
+                   TIGER_VINS_CACHE_DIR=str(self.root / 'cache'))
+        env.pop('OPENCV_OPENCL_RUNTIME', None)
+        env.pop('OPENCV_OPENCL_DEVICE', None)
+
+        def runtime(*flags):
+            return subprocess.check_output(
+                [SCRIPTS / 'run_vislam_accuracy.sh', '--vins-mono', self.cfg, *flags,
+                 '--check-config', self.bag, self.root / 'unused'],
+                env=env, text=True, timeout=20, stderr=subprocess.PIPE).strip()
+
+        gui = ('--vehicle-ground', '--gui', '--online-only', '--loop-model', 'off',
+               '--no-revisits')
+        self.assertEqual(runtime(*gui), 'disabled')
+        self.assertEqual(runtime('--vehicle-ground'), 'disabled')
+        self.assertEqual(runtime('--offline-imu', '--history-mode', 'async'), 'unset')
+        self.assertEqual(runtime('--no-realtime-priority'), 'unset')
+        self.assertEqual(runtime('--history-mode', 'sync'), 'unset')
+        env['OPENCV_OPENCL_DEVICE'] = 'custom-device'
+        self.assertEqual(runtime(*gui), 'unset')
+        del env['OPENCV_OPENCL_DEVICE']
+        env['OPENCV_OPENCL_RUNTIME'] = 'explicit-runtime'
+        self.assertEqual(runtime(*gui), 'explicit-runtime')
+
+    @unittest.skipUnless(rosbag, 'ROS 1 unavailable')
     @unittest.skipUnless(os.environ.get('TIGER_VSLAM_BIN'), 'CLI target unavailable')
     def test_driver_selects_vi_and_honors_sensor_overrides(self):
         self.record()

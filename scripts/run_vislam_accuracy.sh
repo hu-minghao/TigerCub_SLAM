@@ -221,11 +221,6 @@ fi
 if [[ $camera == mono ]]; then
   mode[0]=--monocular
   features=320
-  # The live mono tracker uses CPU Mats. Avoid probing GPU drivers on
-  # the first ORB recovery, while respecting an explicit user runtime.
-  if $worldcode_live && [[ ! -v OPENCV_OPENCL_RUNTIME ]]; then
-    export OPENCV_OPENCL_RUNTIME=disabled
-  fi
 fi
 if $realtime; then
   mode+=(--features "$features")
@@ -332,6 +327,7 @@ if [[ $profile == --vins-mono ]] && $ground; then
   fi
 fi
 if [[ $profile == --kitti00-* || $profile == --vehicle-vi ]]; then
+  realtime=false
   stage_threads=2
   # Keep the solver's accumulation order identical in GUI and offline VIO.
   backend_threads=1
@@ -351,6 +347,12 @@ if [[ $profile == --kitti00-* || $profile == --vehicle-vi ]]; then
     settings="$root/config/vislam-vehicle-$camera.yaml"
     if [[ $camera == mono ]]; then visual_sigma=1.0; fi
   fi
+fi
+# Even with CPU Mat inputs, the first ORB detection can enumerate GPU devices.
+# Set the default after all profile overrides, including for older binaries.
+if [[ $camera == mono && $history == async && ! -v OPENCV_OPENCL_RUNTIME &&
+      ! -v OPENCV_OPENCL_DEVICE ]] && $realtime && ! $offline; then
+  export OPENCV_OPENCL_RUNTIME=disabled
 fi
 args=(--euroc-dir "$1" --image-mode auto "${mode[@]}" --cv-threads "$stage_threads"
       --backend-threads "$backend_threads" "${window[@]}" --visual-sigma "$visual_sigma"

@@ -1,0 +1,402 @@
+{
+  "date": "2026-12-27",
+  "bag": "suzhou_vins2_image.bag",
+  "rtk": {
+    "reference_rows": 2157,
+    "reference_gaps": 80,
+    "max_gap_ms": 150.0,
+    "reference_offset_s": 0.0,
+    "lever_imu_m": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "alignment": "SE3",
+    "shared_samples": 1545
+  },
+  "full": {
+    "suzhou2-mono-vio-20261227-171533": {
+      "input_frames": 2087,
+      "frames": 2044,
+      "within_50_ms": 2035,
+      "within_50_pct": 99.55968688845401,
+      "within_50_pct_lower_bound": 97.50838524197412,
+      "over_50_ms": 9,
+      "over_500_ms": 1,
+      "within_camera_period_pct": 99.90210474791972,
+      "frontend_ms": {
+        "mean": 29.138709656555772,
+        "p50": 27.6906185,
+        "p90": 40.2305174,
+        "p95": 43.568416199999994,
+        "p99": 48.62573711,
+        "max": 1317.152638
+      },
+      "slowest_frame": 189,
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 1317.152638,
+        "relocalization_ms": 1283.992263,
+        "delivery_to_paint_ms": 8.763974,
+        "paint_interval_ms": 1358.853422
+      },
+      "display": {
+        "painted": 2044,
+        "skipped": 0,
+        "max_interval_ms": 1358.853422,
+        "delivery_p90_ms": 12.4223647,
+        "start_to_paint_p90_ms": 50.10369419999188
+      },
+      "imu": {
+        "samples": 13529,
+        "segments": 1,
+        "max_published_gap_ms": 1177.310603,
+        "sensor_gap_there_ms": 9.990821,
+        "max_sensor_gap_ms": 20.060043
+      },
+      "recovery_frames": [
+        189,
+        309,
+        310,
+        525,
+        526,
+        531,
+        542,
+        582,
+        583,
+        609,
+        1112
+      ],
+      "accuracy": {
+        "online_count": 2030,
+        "td_range_ms": [
+          40.0,
+          40.0
+        ],
+        "global_ate_m": 0.5004997622441695,
+        "imu_ate_m": 0.5009922757664389,
+        "imu_score_samples": 10270
+      }
+    },
+    "fixed-gui": {
+      "input_frames": 2087,
+      "frames": 2044,
+      "within_50_ms": 2040,
+      "within_50_pct": 99.80430528375734,
+      "within_50_pct_lower_bound": 97.74796358409199,
+      "over_50_ms": 4,
+      "over_500_ms": 0,
+      "within_camera_period_pct": 100.0,
+      "frontend_ms": {
+        "mean": 26.18900858855186,
+        "p50": 24.678410999999997,
+        "p90": 36.4848188,
+        "p95": 39.81974614999999,
+        "p99": 46.60748653999999,
+        "max": 55.122958
+      },
+      "slowest_frame": 1515,
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 34.425878,
+        "relocalization_ms": 11.247731,
+        "delivery_to_paint_ms": 9.794428,
+        "paint_interval_ms": 80.51997
+      },
+      "display": {
+        "painted": 2044,
+        "skipped": 0,
+        "max_interval_ms": 105.46779,
+        "delivery_p90_ms": 12.4811553,
+        "start_to_paint_p90_ms": 47.113396899998044
+      },
+      "imu": {
+        "samples": 13529,
+        "segments": 1,
+        "max_published_gap_ms": 20.059138,
+        "sensor_gap_there_ms": 20.060043,
+        "max_sensor_gap_ms": 20.060043
+      },
+      "recovery_frames": [
+        189,
+        309,
+        310,
+        525,
+        526,
+        531,
+        542,
+        582,
+        583,
+        609,
+        1112
+      ],
+      "accuracy": {
+        "online_count": 2030,
+        "td_range_ms": [
+          40.0,
+          40.0
+        ],
+        "global_ate_m": 0.5003862310436167,
+        "imu_ate_m": 0.5008589635236531,
+        "imu_score_samples": 10270
+      }
+    },
+    "fixed-nogui": {
+      "input_frames": 2087,
+      "frames": 2044,
+      "within_50_ms": 2030,
+      "within_50_pct": 99.31506849315069,
+      "within_50_pct_lower_bound": 97.26880689985626,
+      "over_50_ms": 14,
+      "over_500_ms": 0,
+      "within_camera_period_pct": 100.0,
+      "frontend_ms": {
+        "mean": 26.158007674168296,
+        "p50": 24.8520835,
+        "p90": 36.2205952,
+        "p95": 40.44011819999999,
+        "p99": 48.43483711999998,
+        "max": 58.105672
+      },
+      "slowest_frame": 1662,
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 43.443337,
+        "relocalization_ms": 11.759262
+      },
+      "imu": {
+        "samples": 13529,
+        "segments": 1,
+        "max_published_gap_ms": 20.039835999999998,
+        "sensor_gap_there_ms": 20.060043,
+        "max_sensor_gap_ms": 20.060043
+      },
+      "recovery_frames": [
+        189,
+        309,
+        310,
+        525,
+        526,
+        531,
+        542,
+        582,
+        583,
+        609,
+        1112
+      ],
+      "accuracy": {
+        "online_count": 2030,
+        "td_range_ms": [
+          40.0,
+          40.0
+        ],
+        "global_ate_m": 0.500394752320928,
+        "imu_ate_m": 0.50087383195794,
+        "imu_score_samples": 10270
+      }
+    },
+    "rebuilt-gui": {
+      "input_frames": 2087,
+      "frames": 2044,
+      "within_50_ms": 2033,
+      "within_50_pct": 99.46183953033268,
+      "within_50_pct_lower_bound": 97.41255390512697,
+      "over_50_ms": 11,
+      "over_500_ms": 0,
+      "within_camera_period_pct": 99.95105237395987,
+      "frontend_ms": {
+        "mean": 27.673509012720157,
+        "p50": 26.2595175,
+        "p90": 38.6647812,
+        "p95": 41.5145682,
+        "p99": 48.09070167999999,
+        "max": 95.496687
+      },
+      "slowest_frame": 977,
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 44.726684,
+        "relocalization_ms": 11.520832,
+        "delivery_to_paint_ms": 5.312081,
+        "paint_interval_ms": 75.007233
+      },
+      "display": {
+        "painted": 2044,
+        "skipped": 0,
+        "max_interval_ms": 135.940342,
+        "delivery_p90_ms": 10.367540199999999,
+        "start_to_paint_p90_ms": 48.007304400001885
+      },
+      "imu": {
+        "samples": 13529,
+        "segments": 1,
+        "max_published_gap_ms": 20.059928,
+        "sensor_gap_there_ms": 20.060043,
+        "max_sensor_gap_ms": 20.060043
+      },
+      "recovery_frames": [
+        189,
+        309,
+        310,
+        525,
+        526,
+        531,
+        542,
+        582,
+        583,
+        609,
+        1112
+      ],
+      "accuracy": {
+        "online_count": 2030,
+        "td_range_ms": [
+          40.0,
+          40.0
+        ],
+        "global_ate_m": 0.4999117013666921,
+        "imu_ate_m": 0.5004048295568803,
+        "imu_score_samples": 10270
+      }
+    }
+  },
+  "native_prefix_215": {
+    "before-gui": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 146.227148,
+        "relocalization_ms": 123.740131,
+        "delivery_to_paint_ms": 7.580442,
+        "paint_interval_ms": 190.621548
+      },
+      "max_published_gap_ms": 12.861847
+    },
+    "before-nogui": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 101.916753,
+        "relocalization_ms": 78.704347
+      },
+      "max_published_gap_ms": 12.869318
+    }
+  },
+  "instrumented_prefix_215": {
+    "host-original": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 134.803583,
+        "relocalization_ms": 113.556124,
+        "delivery_to_paint_ms": 10.143590999999999,
+        "paint_interval_ms": 180.426538
+      },
+      "instrumented_ms": {
+        "orb": 112.074905,
+        "match": 1.458296,
+        "pnp-finish": 0.007698
+      },
+      "max_published_gap_ms": 12.913121
+    },
+    "host-probe": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 122.698128,
+        "relocalization_ms": 87.991895,
+        "delivery_to_paint_ms": 10.188236,
+        "paint_interval_ms": 171.29217
+      },
+      "instrumented_ms": {
+        "haveOpenCL-yes": 25.484273,
+        "orb": 60.902937,
+        "match": 1.58777,
+        "pnp-finish": 0.013478
+      },
+      "max_published_gap_ms": 12.878089
+    },
+    "host-disabled": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 35.609788,
+        "relocalization_ms": 13.932032,
+        "delivery_to_paint_ms": 8.089153999999999,
+        "paint_interval_ms": 80.083665
+      },
+      "instrumented_ms": {
+        "orb": 12.642225,
+        "match": 1.275214,
+        "pnp-finish": 0.011236
+      },
+      "max_published_gap_ms": 12.881345999999999
+    }
+  },
+  "simulated_probe_ms": 1260,
+  "simulated_prefix_215": {
+    "mock-old-gui": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 1307.101586,
+        "relocalization_ms": 1272.476951,
+        "delivery_to_paint_ms": 4.865991,
+        "paint_interval_ms": 1350.6052889999999
+      },
+      "probe_calls": 1,
+      "max_published_gap_ms": 1167.248943
+    },
+    "mock-old-nogui": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 1307.34883,
+        "relocalization_ms": 1275.283397
+      },
+      "probe_calls": 1,
+      "max_published_gap_ms": 1167.433904
+    },
+    "mock-disabled-gui": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 45.931292,
+        "relocalization_ms": 12.182737,
+        "delivery_to_paint_ms": 8.467051999999999,
+        "paint_interval_ms": 81.128002
+      },
+      "probe_calls": 0,
+      "max_published_gap_ms": 12.86858
+    },
+    "mock-disabled-nogui": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 35.491479,
+        "relocalization_ms": 11.562386
+      },
+      "probe_calls": 0,
+      "max_published_gap_ms": 12.927005
+    },
+    "raw-fixed-gui": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 50.239549,
+        "relocalization_ms": 13.608121,
+        "delivery_to_paint_ms": 5.898092,
+        "paint_interval_ms": 80.16108299999999
+      },
+      "probe_calls": 0,
+      "max_published_gap_ms": 12.885031999999999
+    },
+    "raw-fixed-no": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 36.204833,
+        "relocalization_ms": 12.098952
+      },
+      "probe_calls": 0,
+      "max_published_gap_ms": 12.927014
+    },
+    "raw-explicit": {
+      "first_relocalization": {
+        "frame": 189,
+        "frontend_total_ms": 1311.034416,
+        "relocalization_ms": 1285.367207
+      },
+      "probe_calls": 1,
+      "max_published_gap_ms": 1171.261252
+    }
+  }
+}

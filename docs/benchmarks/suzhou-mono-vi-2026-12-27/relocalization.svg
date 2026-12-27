@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="508" viewBox="0 0 1080 508" role="img" aria-labelledby="title desc">
+<title id="title">苏州第二包第 189 帧的前端、画面和 IMU 时间线</title>
+<desc id="desc">两次实机桌面记录对齐到该帧启动时刻。修复前，前端处理 1317.15 毫秒，IMU 发布中断 1177.31 毫秒。修复后，前端处理 34.43 毫秒，IMU 持续发布。</desc>
+<rect width="1080" height="508" fill="#f8fafc"/>
+<g font-family="Noto Sans CJK SC,Microsoft YaHei,sans-serif" fill="#142e47">
+<text x="28.00" y="37" fill="#203950" font-size="24" font-weight="700" text-anchor="start">苏州第二包  ·  第 189 帧前后的实际发布时间</text>
+<text x="29.00" y="65" fill="#435b73" font-size="15" font-weight="400" text-anchor="start">两次均开启桌面可视化。以该帧前端开始为 0 ms，横条表示前端计算，短线表示一次绘制或一次 IMU 发布。</text>
+<rect x="20.00" y="87" width="1040.00" height="163" rx="10" fill="#ffffff"/>
+<text x="36.00" y="115" fill="#af3e13" font-size="18" font-weight="700" text-anchor="start">原始记录</text>
+<text x="157.00" y="115" fill="#af3e13" font-size="16" font-weight="700" text-anchor="start">第 189 帧用时 1,317.15 ms</text>
+<path d="M210.00 127 L210.00 239" stroke="#a9bdcc" stroke-width="1"/>
+<path d="M340.00 127 L340.00 239" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M470.00 127 L470.00 239" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M600.00 127 L600.00 239" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M730.00 127 L730.00 239" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M860.00 127 L860.00 239" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M990.00 127 L990.00 239" stroke="#e3ebf0" stroke-width="1"/>
+<text x="36.00" y="149" fill="#203950" font-size="15" font-weight="400" text-anchor="start">前端计算</text>
+<path d="M145.00 144 L1042.00 144" stroke="#d4dfe8" stroke-width="1"/>
+<text x="36.00" y="189" fill="#203950" font-size="15" font-weight="400" text-anchor="start">画面绘制</text>
+<path d="M145.00 184 L1042.00 184" stroke="#d4dfe8" stroke-width="1"/>
+<text x="36.00" y="229" fill="#203950" font-size="15" font-weight="400" text-anchor="start">IMU 发布</text>
+<path d="M145.00 224 L1042.00 224" stroke="#d4dfe8" stroke-width="1"/>
+<rect x="145.00" y="135" width="7.19" height="18" rx="2" fill="#90aabb"/>
+<rect x="178.77" y="135" width="9.92" height="18" rx="2" fill="#90aabb"/>
+<rect x="210.00" y="135" width="684.92" height="18" rx="2" fill="#af3e13"/>
+<rect x="894.93" y="135" width="12.76" height="18" rx="2" fill="#90aabb"/>
+<rect x="907.72" y="135" width="7.39" height="18" rx="2" fill="#90aabb"/>
+<rect x="921.04" y="135" width="10.10" height="18" rx="2" fill="#90aabb"/>
+<rect x="957.39" y="135" width="10.63" height="18" rx="2" fill="#90aabb"/>
+<rect x="993.82" y="135" width="7.87" height="18" rx="2" fill="#90aabb"/>
+<rect x="1025.01" y="135" width="10.85" height="18" rx="2" fill="#90aabb"/>
+<path d="M155.62 175v18 M192.87 175v18 M899.47 175v18 M912.27 175v18 M919.85 175v18 M935.88 175v18 M972.89 175v18 M1006.73 175v18 M1039.80 175v18" stroke="#254c8a" stroke-width="3"/>
+<rect x="428.17" y="169" width="236.00" height="30" rx="5" fill="#fff4ed"/>
+<text x="546.17" y="189" fill="#af3e13" font-size="15" font-weight="700" text-anchor="middle">绘制间隔  1,358.85 ms</text>
+<path d="M148.11 215v18 M152.75 215v18 M158.27 215v18 M163.10 215v18 M168.29 215v18 M173.52 215v18 M178.71 215v18 M183.90 215v18 M189.06 215v18 M194.30 215v18 M199.50 215v18 M204.74 215v18 M209.94 215v18 M215.10 215v18 M220.29 215v18 M225.49 215v18 M230.72 215v18 M235.89 215v18 M241.07 215v18 M246.29 215v18 M251.50 215v18 M256.68 215v18 M261.93 215v18 M267.07 215v18 M272.29 215v18 M277.49 215v18 M282.73 215v18 M894.93 215v18 M900.15 215v18 M905.36 215v18 M910.57 215v18 M915.77 215v18 M921.00 215v18 M926.17 215v18 M931.37 215v18 M936.56 215v18 M941.74 215v18 M946.94 215v18 M952.14 215v18 M957.33 215v18 M962.53 215v18 M967.75 215v18 M972.94 215v18 M978.14 215v18 M983.33 215v18 M988.55 215v18 M993.77 215v18 M998.96 215v18 M1004.16 215v18 M1009.36 215v18 M1014.60 215v18 M1019.79 215v18 M1024.97 215v18 M1030.17 215v18 M1035.36 215v18 M1040.57 215v18" stroke="#126967" stroke-width="1.6"/>
+<rect x="470.83" y="209" width="236.00" height="30" rx="5" fill="#fff4ed"/>
+<text x="588.83" y="229" fill="#af3e13" font-size="15" font-weight="700" text-anchor="middle">发布间隔  1,177.31 ms</text>
+<rect x="20.00" y="264" width="1040.00" height="163" rx="10" fill="#ffffff"/>
+<text x="36.00" y="292" fill="#00756a" font-size="18" font-weight="700" text-anchor="start">修复后</text>
+<text x="157.00" y="292" fill="#00756a" font-size="16" font-weight="700" text-anchor="start">第 189 帧用时 34.43 ms</text>
+<path d="M210.00 304 L210.00 416" stroke="#a9bdcc" stroke-width="1"/>
+<path d="M340.00 304 L340.00 416" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M470.00 304 L470.00 416" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M600.00 304 L600.00 416" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M730.00 304 L730.00 416" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M860.00 304 L860.00 416" stroke="#e3ebf0" stroke-width="1"/>
+<path d="M990.00 304 L990.00 416" stroke="#e3ebf0" stroke-width="1"/>
+<text x="36.00" y="326" fill="#203950" font-size="15" font-weight="400" text-anchor="start">前端计算</text>
+<path d="M145.00 321 L1042.00 321" stroke="#d4dfe8" stroke-width="1"/>
+<text x="36.00" y="366" fill="#203950" font-size="15" font-weight="400" text-anchor="start">画面绘制</text>
+<path d="M145.00 361 L1042.00 361" stroke="#d4dfe8" stroke-width="1"/>
+<text x="36.00" y="406" fill="#203950" font-size="15" font-weight="400" text-anchor="start">IMU 发布</text>
+<path d="M145.00 401 L1042.00 401" stroke="#d4dfe8" stroke-width="1"/>
+<rect x="145.00" y="312" width="8.15" height="18" rx="2" fill="#90aabb"/>
+<rect x="178.82" y="312" width="7.49" height="18" rx="2" fill="#90aabb"/>
+<rect x="210.00" y="312" width="17.90" height="18" rx="2" fill="#00756a"/>
+<rect x="246.37" y="312" width="10.83" height="18" rx="2" fill="#90aabb"/>
+<rect x="282.80" y="312" width="7.48" height="18" rx="2" fill="#90aabb"/>
+<rect x="313.95" y="312" width="9.86" height="18" rx="2" fill="#90aabb"/>
+<rect x="350.33" y="312" width="10.76" height="18" rx="2" fill="#90aabb"/>
+<rect x="386.73" y="312" width="11.35" height="18" rx="2" fill="#90aabb"/>
+<rect x="417.96" y="312" width="11.15" height="18" rx="2" fill="#90aabb"/>
+<rect x="454.35" y="312" width="14.63" height="18" rx="2" fill="#90aabb"/>
+<rect x="490.81" y="312" width="7.58" height="18" rx="2" fill="#90aabb"/>
+<rect x="521.96" y="312" width="11.95" height="18" rx="2" fill="#90aabb"/>
+<rect x="558.33" y="312" width="11.13" height="18" rx="2" fill="#90aabb"/>
+<rect x="594.79" y="312" width="7.90" height="18" rx="2" fill="#90aabb"/>
+<rect x="626.03" y="312" width="12.40" height="18" rx="2" fill="#90aabb"/>
+<rect x="662.43" y="312" width="11.78" height="18" rx="2" fill="#90aabb"/>
+<rect x="698.82" y="312" width="8.61" height="18" rx="2" fill="#90aabb"/>
+<rect x="729.95" y="312" width="10.74" height="18" rx="2" fill="#90aabb"/>
+<rect x="766.35" y="312" width="11.46" height="18" rx="2" fill="#90aabb"/>
+<rect x="802.82" y="312" width="8.48" height="18" rx="2" fill="#90aabb"/>
+<rect x="834.03" y="312" width="20.59" height="18" rx="2" fill="#90aabb"/>
+<rect x="870.37" y="312" width="16.53" height="18" rx="2" fill="#90aabb"/>
+<rect x="906.76" y="312" width="15.95" height="18" rx="2" fill="#90aabb"/>
+<rect x="938.04" y="312" width="16.57" height="18" rx="2" fill="#90aabb"/>
+<rect x="974.34" y="312" width="12.82" height="18" rx="2" fill="#90aabb"/>
+<rect x="1010.75" y="312" width="10.72" height="18" rx="2" fill="#90aabb"/>
+<rect x="1041.94" y="312" width="0.06" height="18" rx="2" fill="#90aabb"/>
+<path d="M157.24 352v18 M191.12 352v18 M232.99 352v18 M261.88 352v18 M295.08 352v18 M330.42 352v18 M366.37 352v18 M401.68 352v18 M432.39 352v18 M475.16 352v18 M502.98 352v18 M539.89 352v18 M572.68 352v18 M606.85 352v18 M643.14 352v18 M679.90 352v18 M710.90 352v18 M745.74 352v18 M781.55 352v18 M815.49 352v18 M859.31 352v18 M890.73 352v18 M927.59 352v18 M958.41 352v18 M992.03 352v18 M1026.33 352v18" stroke="#254c8a" stroke-width="3"/>
+<path d="M148.17 392v18 M152.76 392v18 M158.33 392v18 M163.13 392v18 M168.35 392v18 M173.55 392v18 M178.77 392v18 M183.95 392v18 M189.12 392v18 M194.37 392v18 M199.55 392v18 M204.76 392v18 M210.00 392v18 M215.12 392v18 M220.34 392v18 M225.54 392v18 M230.74 392v18 M235.94 392v18 M241.13 392v18 M246.34 392v18 M251.61 392v18 M256.75 392v18 M261.97 392v18 M267.14 392v18 M272.36 392v18 M277.55 392v18 M282.76 392v18 M287.94 392v18 M293.12 392v18 M298.35 392v18 M303.54 392v18 M308.76 392v18 M313.95 392v18 M319.16 392v18 M324.35 392v18 M329.53 392v18 M334.72 392v18 M339.92 392v18 M345.16 392v18 M350.32 392v18 M355.52 392v18 M360.72 392v18 M365.92 392v18 M371.12 392v18 M376.31 392v18 M381.52 392v18 M386.72 392v18 M391.93 392v18 M397.12 392v18 M402.35 392v18 M407.54 392v18 M412.76 392v18 M417.95 392v18 M423.14 392v18 M428.35 392v18 M433.57 392v18 M438.78 392v18 M443.97 392v18 M449.16 392v18 M454.35 392v18 M459.58 392v18 M464.75 392v18 M469.95 392v18 M475.12 392v18 M480.36 392v18 M485.58 392v18 M490.77 392v18 M495.95 392v18 M501.09 392v18 M506.40 392v18 M511.56 392v18 M516.78 392v18 M521.94 392v18 M527.13 392v18 M532.36 392v18 M537.58 392v18 M542.78 392v18 M547.98 392v18 M553.15 392v18 M558.33 392v18 M563.53 392v18 M568.73 392v18 M573.93 392v18 M579.12 392v18 M584.34 392v18 M589.58 392v18 M594.78 392v18 M599.96 392v18 M605.14 392v18 M610.37 392v18 M615.55 392v18 M620.77 392v18 M625.98 392v18 M631.13 392v18 M636.38 392v18 M641.55 392v18 M646.76 392v18 M652.06 392v18 M657.15 392v18 M662.39 392v18 M667.55 392v18 M672.76 392v18 M677.94 392v18 M683.14 392v18 M688.37 392v18 M693.55 392v18 M698.77 392v18 M703.95 392v18 M709.13 392v18 M714.35 392v18 M719.55 392v18 M724.74 392v18 M729.94 392v18 M735.11 392v18 M740.35 392v18 M745.54 392v18 M750.73 392v18 M755.93 392v18 M761.12 392v18 M766.35 392v18 M771.54 392v18 M776.70 392v18 M781.96 392v18 M787.11 392v18 M792.32 392v18 M797.54 392v18 M802.77 392v18 M807.94 392v18 M813.14 392v18 M818.34 392v18 M823.55 392v18 M828.75 392v18 M833.97 392v18 M839.14 392v18 M844.34 392v18 M849.54 392v18 M854.70 392v18 M859.91 392v18 M865.28 392v18 M870.32 392v18 M875.51 392v18 M880.71 392v18 M885.91 392v18 M891.11 392v18 M896.32 392v18 M901.51 392v18 M906.72 392v18 M911.91 392v18 M917.11 392v18 M922.29 392v18 M927.49 392v18 M932.74 392v18 M937.98 392v18 M943.11 392v18 M948.34 392v18 M953.52 392v18 M958.73 392v18 M963.94 392v18 M969.14 392v18 M974.33 392v18 M979.53 392v18 M984.73 392v18 M989.92 392v18 M995.15 392v18 M1000.33 392v18 M1005.54 392v18 M1010.74 392v18 M1016.03 392v18 M1021.14 392v18 M1026.35 392v18 M1031.54 392v18 M1036.72 392v18 M1041.93 392v18" stroke="#126967" stroke-width="1.6"/>
+<text x="210.00" y="462" fill="#425f77" font-size="14" font-weight="400" text-anchor="middle">0</text>
+<text x="340.00" y="462" fill="#425f77" font-size="14" font-weight="400" text-anchor="middle">250</text>
+<text x="470.00" y="462" fill="#425f77" font-size="14" font-weight="400" text-anchor="middle">500</text>
+<text x="600.00" y="462" fill="#425f77" font-size="14" font-weight="400" text-anchor="middle">750</text>
+<text x="730.00" y="462" fill="#425f77" font-size="14" font-weight="400" text-anchor="middle">1,000</text>
+<text x="860.00" y="462" fill="#425f77" font-size="14" font-weight="400" text-anchor="middle">1,250</text>
+<text x="990.00" y="462" fill="#425f77" font-size="14" font-weight="400" text-anchor="middle">1,500</text>
+<text x="36.00" y="462" fill="#425f77" font-size="14" font-weight="400" text-anchor="start">相对时间 (ms)</text>
+<text x="28.00" y="492" fill="#526b80" font-size="13" font-weight="400" text-anchor="start">数据来源    frontend_stages.csv   /   frontend_timeline.csv   /   display_timing.csv   /   imu_odometry.csv</text>
+</g></svg>

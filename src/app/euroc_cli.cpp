@@ -1,5 +1,6 @@
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <opencv2/imgcodecs.hpp>
@@ -17,6 +18,29 @@
 #include "tiger_vslam/stereo_pipeline_config.h"
 namespace keyframe {
 namespace {
+// Direct launches can bypass run_vislam_accuracy.sh. Set a process default
+// here, before Qt and the tracking workers start. The library never changes
+// its caller's OpenCL settings. Even CPU Mat ORB can enumerate GPU devices.
+const char* ConfigureOpenClRuntime(const StereoConfig& config, bool offline,
+                                   bool check_only) {
+  if (const char* runtime = std::getenv("OPENCV_OPENCL_RUNTIME"))
+    return std::string(runtime) == "disabled" ? "disabled" : "configured";
+  if (std::getenv("OPENCV_OPENCL_DEVICE")) return "configured";
+  if (!config.online_vislam || !config.monocular || !config.async_history ||
+      !config.realtime_priority.value_or(false) || offline)
+    return "default";
+  if (!check_only) {
+#ifdef _WIN32
+    const int status = _putenv_s("OPENCV_OPENCL_RUNTIME", "disabled");
+#else
+    const int status = setenv("OPENCV_OPENCL_RUNTIME", "disabled", 0);
+#endif
+    if (status != 0)
+      throw std::runtime_error("Cannot configure the OpenCV OpenCL runtime");
+  }
+  return "disabled";
+}
+
 void WriteLiveFrame(const std::filesystem::path& directory,
                     std::ostream& records, const StereoImages& images,
                     const StereoFrame& frame, const FrameDiagnostics& diagnostics) {
@@ -628,6 +652,8 @@ int RunEuroc(int argc, char** argv) {
   if (gui.value_or(false))
     throw std::runtime_error("TigerVSLAM was built without Qt. Use --no-gui.");
 #endif
+  const char* opencl_runtime =
+      ConfigureOpenClRuntime(config, offline_imu, check_config);
   if (check_config) {
     GnssSettings receiver;
     if (config.gnss_mode != GnssMode::kOff)
@@ -675,6 +701,7 @@ int RunEuroc(int argc, char** argv) {
               << " vi_revisits=" << (config.vi_revisits ? "true" : "false")
               << " mono_map_matching=" << (config.MonoMapMatching() ? "true" : "false")
               << " spatial_keyframes=" << (config.SpatialKeyframes() ? "true" : "false")
+              << " opencv_opencl_runtime=" << opencl_runtime
               << '\n';
     return 0;
   }

@@ -420,18 +420,25 @@ with TemporaryDirectory() as tmp:
     assert "--offline-imu" not in cmd
     assert cmd[cmd.index("--imu-solver") + 1] == "multiview"
     assert cmd[cmd.index("--config") + 1].endswith("vislam-accuracy-mono.yaml")
-    # CPU-only WorldCode mono avoids the first ORB driver's cold start.
+    # Live mono with CPU images avoids the first ORB driver's cold start.
     # Leave stereo, synchronous processing and explicit runtime choices alone.
     runtime_probe = root / "print runtime"
     runtime_probe.write_text('#!/bin/bash\necho "${OPENCV_OPENCL_RUNTIME-unset}"\n')
     runtime_probe.chmod(0o755)
     probe_env = dict(env, TIGER_VSLAM_BIN=str(runtime_probe))
     probe_env.pop("OPENCV_OPENCL_RUNTIME", None)
-    for flags, expected in ((["--monocular"], "disabled"), ([], "unset"),
-                            (["--monocular", "--history-mode", "sync"], "unset"),
-                            (["--monocular", "--no-realtime-priority"], "unset")):
-        probe = [runner, "--check-config", "--worldcode", *flags, data, check_out]
-        assert subprocess.check_output(probe, env=probe_env, text=True).strip() == expected
+    probe_env.pop("OPENCV_OPENCL_DEVICE", None)
+    for profile in ([], ["--worldcode"]):
+        for flags, expected in ((["--monocular"], "disabled"), ([], "unset"), (["--stereo"], "unset"),
+                                (["--monocular", "--history-mode", "sync"], "unset"),
+                                (["--monocular", "--no-realtime-priority"], "unset"),
+                                (["--monocular", "--offline-imu", "--history-mode", "async"], "unset")):
+            probe = [runner, "--check-config", *profile, *flags, data, check_out]
+            assert subprocess.check_output(probe, env=probe_env, text=True).strip() == expected, probe
+    for profile in ("--vehicle-vi", "--kitti00-vislam", "--kitti00-vio"):
+        # These profiles set --no-realtime-priority in their feature budgets.
+        probe = [runner, "--check-config", profile, data, check_out]
+        assert subprocess.check_output(probe, env=probe_env, text=True).strip() == "unset", probe
     probe_env["OPENCV_OPENCL_RUNTIME"] = "explicit-runtime"
     assert subprocess.check_output([*check_args, "--worldcode", data, check_out],
                                    env=probe_env, text=True).strip() == "explicit-runtime"

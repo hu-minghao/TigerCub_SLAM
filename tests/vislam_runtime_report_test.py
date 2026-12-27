@@ -35,12 +35,36 @@ with TemporaryDirectory() as tmp:
     save(root, "frontend_timeline", [
         ["frame", "before_frame_ms", "frame_start_ms", "image_ready_ms",
          "published_ms", "next_ready_ms"],
+        [4, 0, 0, 1, 30, 30], [5, 30, 50, 51, 75, 75],
+        [6, 75, 90, 91, 1390, 1390]])
+    save(root, "frontend_stages", [
+        ["frame", "frontend_total_ms", "relocalization_ms", "pose_ms"],
+        [4, 30, 0, 2], [5, 25, 9, 1], [6, 1300, 1280, 3]])
+    save(root, "display_timing", [list(display[0]), *[list(r.values()) for r in display]])
+    result = report(root)
+    # Match by frame ID, even if the GUI skipped the first recovery frame.
+    peak = result["slowest_frontend_frame"]
+    assert peak["frame"] == 6 and peak["frontend_total_ms"] == 1300
+    assert peak["relocalization_ms"] == 1280 and peak["delivery_to_paint_ms"] == 15
+    assert peak["paint_interval_ms"] == 100
+    first = result["first_relocalization"]
+    assert first["frame"] == 5 and first["relocalization_ms"] == 9
+    assert "delivery_to_paint_ms" not in first
+
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    save(root, "frontend_timeline", [
+        ["frame", "before_frame_ms", "frame_start_ms", "image_ready_ms",
+         "published_ms", "next_ready_ms"],
         [4, 0, 0, 1, 30, 30], [5, 30, 50, 51, 550, 550],
         [6, 550, 550, 552, 1051, 1051]])
     save(root, "frontend_stages", [
         ["frame", "frontend_total_ms"], [4, 30], [5, 500], [6, 501]])
     result = report(root)
     assert result["frames"] == 3 and result["over_500_ms"] == 1
+    assert result["slowest_frontend_frame"] == {"frame": 6, "frontend_total_ms": 501}
+    assert "first_relocalization" not in result
     assert result["frontend_90pct_within_50_ms"] is False
     assert "gnss" not in result and "runtime_global_evaluation" not in result
     assert "tracking_snapshot" not in result
