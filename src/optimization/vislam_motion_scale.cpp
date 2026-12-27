@@ -201,15 +201,47 @@ std::optional<double> FitMotionScale(
   return median;
 }
 
+void MotionScaleGate::Rebase(int anchor, double ratio) {
+  if (!(ratio > 0.) || !std::isfinite(ratio))
+    throw std::invalid_argument("Invalid active map scale");
+  pending_.reset();
+  // Preserve the log-scale rate. Ratios of historical fits now refer to
+  // the revised active gauge, including when a turn spans two revisions.
+  for (auto& fit : fits_) fit.second -= std::log(ratio);
+  refits_.emplace_back(anchor, ratio);
+  // The scale check uses at most 240 consecutive camera intervals.
+  while (refits_.size() > 240) refits_.pop_front();
+}
+
+double MotionScaleGate::BaselineScale(int end) const {
+  double result = 1.;
+  for (const auto& [anchor, ratio] : refits_)
+    if (end <= anchor) result *= ratio;
+  return result;
+}
+
+std::optional<double> MotionScaleGate::RoadFallback(std::optional<double> motion,
+                                                     std::optional<double> road) {
+  // A conflicting vote or a motion fit awaiting confirmation must not
+  // release the same step through the height-only path.
+  if (motion || !road || !(*road > .7 && *road < 1.3) || std::abs(std::log(*road)) <= .045)
+    return std::nullopt;
+  return std::clamp(std::pow(*road, .65), .92, 1.08);
+}
+
 std::optional<double> MotionScaleGate::Confirm(int64_t timestamp,
                                                std::optional<double> ratio,
                                                double current_scale,
-                                               double window_s) {
+                                               double window_s,
+                                               std::optional<double> road) {
   const auto previous = pending_;
   pending_.reset();
   if (!ratio || !std::isfinite(*ratio) || *ratio <= .5 || *ratio >= 2. ||
       !(current_scale > 0.) || !(window_s > 0.))
     return {};
+  // A recent height consensus can veto a spurious inertial step. Do
+  // this before updating the drift rate, never average conflicting votes.
+  if (road && std::abs(std::log(*ratio / *road)) > .075) return {};
   // Each baseline averages recent motion. Estimate a log-scale rate
   // from well-separated pairs (Theil-Sen) to compensate its half-window
   // delay. Retain absolute fits so previous updates never feed themselves
@@ -243,6 +275,69 @@ std::optional<double> MotionScaleGate::Confirm(int64_t timestamp,
   return std::clamp(std::sqrt(previous->second * *ratio), .9, 1.1);
 }
 
+namespace {
+constexpr int64_t kMaxCameraStepNs = 250000000;
+
+// Estimate scale only when the two camera displacements agree in direction.
+// In particular, a turn or a projection error cannot be repaired by a scalar.
+void AddBaseline(std::vector<double>& ratios, const Matrix3& rotation,
+                 const Vector3& local, const Vector3& metric, double minimum) {
+  const double a = local.norm(), b = metric.norm();
+  if (!(a >= minimum && b >= minimum)) return;
+  const Vector3 aligned = rotation * local;
+  if ((aligned.normalized() - metric.normalized()).norm() > .045) return;
+  const double ratio = b / a;
+  if (ratio > .7 && ratio < 1.3) ratios.push_back(ratio);
+}
+
+std::optional<double> BaselineConsensus(std::vector<double>& ratios) {
+  const size_t n = ratios.size();
+  if (n < 4) return {};
+  std::sort(ratios.begin(), ratios.end());
+  if (ratios[3 * n / 4] - ratios[n / 4] >= .035) return {};
+  return ratios[n / 2];
+}
+}  // namespace
+
+void VehicleGapScale::Observe(int64_t time, const CameraPose& visual,
+                              const CameraPose& metric, std::optional<double> depth_scale) {
+  // Never compare displacements across two inertial segments.
+  if (!pairs_.empty() && (pairs_.back().time != last_time_ || time <= last_time_ ||
+                         time - last_time_ > kMaxCameraStepNs))
+    pairs_.clear();
+  while (!pairs_.empty() && (time - pairs_.front().time > kLookbackNs || pairs_.size() >= 64))
+    pairs_.pop_front();
+  pairs_.push_back({time, visual.Center(), metric.Center()});
+  metric_from_visual_ = metric.rotation.transpose() * visual.rotation;
+  depth_scale_ = depth_scale;
+  last_time_ = time;
+  scale_ = 1.;
+}
+
+double VehicleGapScale::Continue(int64_t time) {
+  if (pairs_.empty() || time <= last_time_ || time - last_time_ > kMaxCameraStepNs ||
+      time - pairs_.back().time > 2000000000LL) {
+    pairs_.clear();
+    return 1.;
+  }
+  const auto& last = pairs_.back();
+  // Freeze the estimate at the last exposure with both solutions. A visual
+  // fallback must never provide evidence for its own scale.
+  if (last.time == last_time_ && depth_scale_ && *depth_scale_ > .7 && *depth_scale_ < 1.3) {
+    std::vector<double> ratios;
+    for (const auto& p : pairs_)
+      AddBaseline(ratios, metric_from_visual_, last.visual - p.visual,
+                  last.metric - p.metric, .3);
+    const auto ratio = BaselineConsensus(ratios);
+    if (ratio && (*ratio - 1.) * (*depth_scale_ - 1.) > 0. &&
+        std::abs(std::log(*ratio / *depth_scale_)) <= .045 &&
+        std::abs(std::log(*ratio)) >= .035)
+      scale_ = *ratio;
+  }
+  last_time_ = time;
+  return scale_;
+}
+
 void MotionScaleCheck::Refit(int64_t timestamp) {
   // A scale change is pivoted on this exposure. No earlier displacement
   // can be compared across that change of local coordinates.
@@ -270,21 +365,11 @@ std::optional<double> MotionScaleCheck::Observe(
     if (age < 450000000 || age > 2250000000LL ||
         (refitted_ && view.timestamp < *refitted_))
       continue;
-    const Vector3 local = a - center(view.local);
-    const Vector3 metric = b - center(view.metric);
-    if (local.norm() < .4 || metric.norm() < .4) continue;
-    // A turn in the trajectory or a projection error cannot be repaired
-    // by a scalar. Require agreement in direction independently of scale.
-    const Vector3 aligned = rotation * local;
-    if ((aligned.normalized() - metric.normalized()).norm() > .045) continue;
-    const double ratio = metric.norm() / local.norm();
-    if (ratio > .7 && ratio < 1.3) ratios.push_back(ratio);
+    AddBaseline(ratios, rotation, a - center(view.local), b - center(view.metric), .4);
   }
-  const size_t n = ratios.size();
-  if (n < 4) return {};
-  std::sort(ratios.begin(), ratios.end());
-  if (ratios[3 * n / 4] - ratios[n / 4] >= .035) return {};
-  const double scale = ratios[n / 2];
+  const auto consensus = BaselineConsensus(ratios);
+  if (!consensus) return {};
+  const double scale = *consensus;
   const double error = std::abs(scale - 1.);
   if (error < .03) {
     previous_.reset();

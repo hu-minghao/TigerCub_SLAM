@@ -16,7 +16,15 @@
 namespace keyframe {
 class StereoCameraRig;
 
-// All calls here operate on measured pixels from the calibrated KB4 feed.
+// A shutter model corrects exposure times. Geometric screening only
+// requires a calibrated working camera and a valid inertial prediction.
+inline bool UseViMotionChecks(const StereoConfig& config) {
+  return config.track_outliers && config.online_vislam &&
+         (config.vehicle_motion || (config.image_mode == StereoImageMode::kRawModel &&
+                                    config.rolling_shutter.value_or(false)));
+}
+
+// All calls here operate on measured pixels in the working camera.
 // A prediction can screen a match. It never supplies a new observation.
 inline int MotionCell(cv::Point2f p, cv::Size size, int side) {
   const int x = std::clamp(int(side * p.x / size.width), 0, side - 1);
@@ -91,7 +99,8 @@ bool StableStereoSupport(const std::vector<Observation>& tracked, cv::Size size,
 // pixels still go through stereo, pose estimation and the VI inlier gate.
 template <class Projection>
 size_t ScreenPredictedFlow(std::vector<Observation>& tracked, cv::Size size,
-                           const Projection& project) {
+                           const Projection& project, bool* supported = nullptr) {
+  if (supported) *supported = false;
   if (tracked.size() < 30 || size.width <= 0 || size.height <= 0) return 0;
   std::vector<bool> conflict(tracked.size());
   size_t good = 0, bad = 0;
@@ -112,7 +121,9 @@ size_t ScreenPredictedFlow(std::vector<Observation>& tracked, cv::Size size,
       ++bad;
     }
   }
-  if (good < 24 || cells.count() < 6 || bad < 6) return 0;
+  if (good < 24 || cells.count() < 6) return 0;
+  if (supported) *supported = true;
+  if (bad < 6) return 0;
   size_t n = 0;
   for (size_t i = 0; i < tracked.size(); ++i) {
     if (conflict[i]) continue;

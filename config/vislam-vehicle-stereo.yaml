@@ -1,0 +1,15 @@
+# Ground vehicle. Disparity fixes scale. Keep the physical baseline and
+# the camera/IMU lever arm in metres, including during an IMU outage.
+use_imu: true
+vehicle_motion: true
+preintegration: tangent
+vislam_window_hz: 10
+recent_full_states: 8
+multiview_odometry: true
+stereo_depth_filter: true
+cross_keyframe_landmarks: true
+deterministic_vi_replay: true
+accel_noise_scale: 10.0
+time_offset: 0.0
+estimate_time_offset: false
+online_calibration: false

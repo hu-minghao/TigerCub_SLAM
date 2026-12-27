@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -33,13 +34,51 @@ std::vector<std::pair<int64_t, int64_t>> ReadCoverage(
   return ranges;
 }
 }  // namespace
-RuntimeEvaluator::RuntimeEvaluator(const std::filesystem::path& dataset) {
+void RuntimeEvaluator::ReadPositions(const std::filesystem::path& file) {
+  std::ifstream stream(file);
+  if (!stream) throw std::runtime_error("无法打开 RTK 文件");
+  coverage_.emplace();
+  for (std::string line; std::getline(stream, line);) {
+    std::istringstream row(line.substr(0, line.find('#')));
+    if ((row >> std::ws).eof()) continue;
+    TruthPose pose;
+    long double seconds;
+    if (!(row >> seconds >> pose.position.x() >> pose.position.y() >> pose.position.z()) ||
+        !pose.position.allFinite() || !std::isfinite(seconds) || seconds < 0 ||
+        seconds * 1.e9L >= std::numeric_limits<int64_t>::max())
+      throw std::runtime_error("RTK 时间或位置格式错误");
+    std::string token;
+    int trailing = 0;
+    while (row >> token) ++trailing;
+    if (trailing != 0 && trailing != 4) throw std::runtime_error("RTK 应有 4 或 8 列");
+    pose.timestamp = std::llround(seconds * 1.e9L);
+    // The receiver heading is not a calibrated body orientation. Never
+    // use it to synthesize a camera pose or a relative rotation metric.
+    pose.rotation.setIdentity();
+    if (!truth_.empty() && pose.timestamp <= truth_.back().timestamp)
+      throw std::runtime_error("RTK 时间戳需要严格递增");
+    if (truth_.empty() || pose.timestamp - truth_.back().timestamp > 150000000)
+      coverage_->emplace_back(pose.timestamp, pose.timestamp);
+    coverage_->back().second = pose.timestamp;
+    truth_.push_back(pose);
+  }
+  if (truth_.size() < 2) throw std::runtime_error("RTK 不足两帧");
+  status_ = "RTK 仅评估机体位置 · 假设天线与 IMU 同点";
+}
+
+RuntimeEvaluator::RuntimeEvaluator(const std::filesystem::path& dataset,
+                                   const std::filesystem::path& rtk)
+    : position_only_(!rtk.empty()) {
   const auto file = dataset / "state_groundtruth_estimate0/data.csv";
-  if (!std::filesystem::exists(file)) {
+  if (!position_only_ && !std::filesystem::exists(file)) {
     status_ = "未找到参考真值；精度指标 N/A";
     return;
   }
   try {
+    if (position_only_) {
+      ReadPositions(rtk);
+      return;
+    }
     std::ifstream calibration(dataset / "cam0/sensor.yaml");
     const std::string text((std::istreambuf_iterator<char>(calibration)), {});
     const auto key = text.find("T_BS:");
@@ -125,6 +164,11 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     bool restrict_to_reference_segments, bool scale_align, Target sensor) const {
   RuntimeMetrics result;
   result.truth_status = status_;
+  if (position_only_) {
+    if (sensor != Target::kBody) return result;
+    restrict_to_reference_segments = true;
+    scale_align = false;
+  }
   if (!truth_.empty())
     result.truth_status += scale_align ? " · Sim3 对齐" : " · SE3 对齐";
   std::vector<RuntimePose> selected;
@@ -186,7 +230,7 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
   const bool have_alignment = truth.size() >= 3;
   const auto global = have_alignment ? align(0, truth.size()) : Alignment{};
   double translation_squared = 0, rotation_squared = 0;
-  for (size_t i = 0; i < selected.size(); ++i) {
+  for (size_t i = 0; !position_only_ && i < selected.size(); ++i) {
     const auto target = selected[i].timestamp + kRpeIntervalNs;
     auto end = std::lower_bound(
         selected.begin(), selected.end(), target,
@@ -234,7 +278,7 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     size_t end = first + 1;
     while (end < truth.size() && (!coverage || segments[end] == segments[first]))
       ++end;
-    const bool local = coverage && end - first >= 3 &&
+    const bool local = !position_only_ && coverage && end - first >= 3 &&
                        (first != 0 || end != truth.size());
     const auto display = local ? align(first, end) : global;
     result.truth_segment_starts.push_back(first);
@@ -249,7 +293,7 @@ RuntimeMetrics RuntimeEvaluator::Evaluate(
     }
     first = end;
   }
-  if (result.truth_segment_starts.size() > 1)
+  if (!position_only_ && result.truth_segment_starts.size() > 1)
     result.truth_status += " · 参考线分段对齐，误差全局对齐";
   result.ate_cm = std::sqrt(ate_squared / truth.size()) * 100;
   result.ate_valid = true;

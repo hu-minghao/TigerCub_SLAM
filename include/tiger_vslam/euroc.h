@@ -58,6 +58,14 @@ struct Landmark {
   // Multiplier on the robust objective, independent of patch whitening.
   float depth_information = 1.f;
 };
+namespace inertial { struct GroundPath; }
+// Independent lower-image tracks, expressed at the IMU centre in the
+// body XY plane. Retain the measured velocity, never the fitted state.
+struct GroundVelocity {
+  Eigen::Vector2d metres_per_second;
+  double sigma;
+  std::shared_ptr<const inertial::GroundPath> path = {};
+};
 struct StereoFrame {
   int id = 0;
   int64_t timestamp = 0;
@@ -68,6 +76,7 @@ struct StereoFrame {
   CameraPose from_anchor;
   std::string status = "tracking";
   bool local_ba_retired = false;
+  std::optional<GroundVelocity> ground_velocity;
 };
 // A tracked but not-yet-triangulated feature candidate. Track ids persist
 // across frames; the local mapping backend promotes them once it has enough
@@ -82,6 +91,7 @@ struct StereoSeed {
 };
 enum class StereoImageMode { kRectified, kRawModel };
 enum class PreintegrationMethod { kTangent, kMidpoint };
+enum class ViFinalMode { kAlways, kOnLoop, kAuto };
 // Multipliers of the calibrated densities, applied before propagating the
 // complete joint covariance. In particular a bias walk is not white noise.
 struct ImuNoiseScale {
@@ -92,6 +102,14 @@ struct ImuNoiseScale {
 };
 enum class LoopModel { kAuto, kOff, kSim3, kSE3, kGravity4DoF };
 enum class GnssMode { kOff, kFix, kRaw };
+
+// In calibrated IMU axes, metres from the IMU origin to a rolling axle.
+// This is deliberately independent of both camera and GNSS extrinsics.
+struct VehicleVelocity {
+  Vector3 forward_imu = Vector3::Zero();
+  Vector3 axle_imu_m = Vector3::Zero();
+  double sigma_mps = 0.;
+};
 
 struct StereoConfig {
   TrackingBudget tracking_budget;
@@ -116,6 +134,9 @@ struct StereoConfig {
   bool photometric_bundle = false;
   std::optional<LoopModel> loop_model;
   bool compare_loop_models = false;
+  // Independent of the pose graph. Archived patches and full-sequence
+  // image searches may also recover correspondences across visits.
+  bool vi_revisits = true;
   std::optional<int> async_loop_keyframe_stride;
   std::optional<double> async_loop_max_queue_wait_ms;
   double async_pgo_time_ms = 0;
@@ -131,7 +152,26 @@ struct StereoConfig {
   bool record_online_odometry = false;
   bool record_optimization_stages = false;
   bool local_map_tracking = false;
+  // Independent of loop detection and of the legacy stereo projection pass.
+  std::optional<bool> mono_map_matching;
+  bool MonoMapMatching() const {
+    // Keep the other VI profiles opt-in. A road sequence can start in
+    // motion and need not have a verified rest-to-motion scale estimate.
+    return monocular && online_vislam &&
+           mono_map_matching.value_or(vehicle_ground && mono_stationary_start);
+  }
   bool inertial_adjustment = false;
+  ViFinalMode vi_final_mode = ViFinalMode::kAlways;
+  const char* ViFinalPolicy() const {
+    if (!inertial_adjustment || !online_vislam) return "off";
+    if (vi_final_mode == ViFinalMode::kAuto) return "auto";
+    return vi_final_mode == ViFinalMode::kOnLoop ? "on-loop" : "always";
+  }
+  bool ShouldRunViFinal(bool confirmed_loop, bool calibrated_ground) const {
+    return inertial_adjustment && online_vislam &&
+        (vi_final_mode == ViFinalMode::kAlways || confirmed_loop ||
+         (vi_final_mode == ViFinalMode::kAuto && calibrated_ground));
+  }
   std::optional<PreintegrationMethod> online_vislam;
   GnssMode gnss_mode = GnssMode::kOff;
   std::filesystem::path gnss_dir;  // Default dataset/gnss0 when enabled.
@@ -199,9 +239,16 @@ struct StereoConfig {
   double track_ray_threshold_deg = 1., track_ray_window_s = .25;
   bool monocular = false;
   bool mono_fast_init = false;
+  // Verify a stationary prefix before using its zero velocity and tilt.
+  bool mono_stationary_start = false;
+  double gravity_magnitude = 9.81;
   // Nonzero requests a longer interval of inertial excitation for moving
   // monocular starts. Zero retains the standard bootstrap and feedback.
   double mono_scale_window_s = 0.;
+  // Ground-vehicle motion. Independent of camera type, dataset and GNSS.
+  bool vehicle_motion = false;
+  bool vehicle_ground = false;  // Estimate camera height from tracked road features.
+  std::optional<VehicleVelocity> vehicle_velocity;
   // Unset enables creation in live mapping when keyframe images are retained.
   std::optional<bool> cross_keyframe_landmarks;
   std::optional<bool> stereo_depth_filter;
@@ -261,7 +308,7 @@ class StereoLkPyramids {
   static constexpr int kMaxLevel = 4;
   const StereoImages& images_;
   std::vector<cv::Mat> left_, right_;
-  // Engaged for spatially balanced raw VI seeding. Use a temporal
+  // Engaged for motion-verified VI seeding. Use a temporal
   // check only when this exposure also has a measured reference image.
   // The immutable Mat headers share the existing image storage.
   struct SeedReference {

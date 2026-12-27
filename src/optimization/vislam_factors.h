@@ -33,7 +33,7 @@ struct TrackRows {
 };
 struct MotionRows {
   ceres::ResidualBlockId from_previous = nullptr;
-  ceres::ResidualBlockId stationary = nullptr;
+  ceres::ResidualBlockId velocity = nullptr;  // ZUPT or axle, never both.
 };
 bool Marginalize(ceres::Problem& problem, VislamWindow& window,
                  const std::vector<size_t>& drops,

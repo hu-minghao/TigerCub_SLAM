@@ -172,7 +172,9 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"track_ray_check\":" << (config.track_ray_check.value_or(false) ? "true" : "false")
       << ",\"track_ray_use_imu\":" << (config.track_ray_use_imu ? "true" : "false")
       << ",\"image_rate_hz\":" << config.image_rate_hz
+      << ",\"mono_stationary_start\":" << (config.mono_stationary_start ? "true" : "false")
       << ",\"track_outliers\":" << (config.track_outliers ? "true" : "false")
+      << ",\"mono_map_matching\":" << (config.MonoMapMatching() ? "true" : "false")
       << ",\"track_ray_window_s\":" << config.track_ray_window_s
       << ",\"track_ray_threshold_deg\":" << config.track_ray_threshold_deg
       << ",\"temporal_orb_check\":" << (config.temporal_orb_check ? "true" : "false")
@@ -193,6 +195,10 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"metric_loop_verified\":" << vi.verified
       << ",\"metric_loop_accepted\":" << vi.accepted
       << ",\"metric_loop_dropped\":" << vi.dropped
+      << ",\"vi_final_policy\":\"" << config.ViFinalPolicy() << '"'
+      << ",\"vi_revisits\":" << (config.online_vislam && config.vi_revisits ? "true" : "false")
+      << ",\"vi_final_executed\":" << (c.vi_final_executed ? "true" : "false")
+      << ",\"vi_final_ground_height_m\":" << c.vi_final_ground_height_m
       << ",\"realtime_priority\":"
       << (config.realtime_priority.value_or(false) ? "true" : "false")
       << ",\"async_loop_keyframe_stride\":"
@@ -256,7 +262,17 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << (config.cross_keyframe_association ? "true" : "false")
       << ",\"recent_full_states\":" << config.recent_full_states
       << ",\"mono_scale_window_s\":" << config.mono_scale_window_s
-      << ",\"mono_fast_init\":" << (config.mono_fast_init ? "true" : "false")
+      << ",\"vehicle_motion\":" << (config.vehicle_motion ? "true" : "false")
+      << ",\"vehicle_ground\":" << (config.vehicle_ground ? "true" : "false");
+  if (config.vehicle_velocity) {
+    const auto& v = *config.vehicle_velocity;
+    const auto& f = v.forward_imu;
+    const auto& p = v.axle_imu_m;
+    summary << ",\"vehicle_velocity\":{\"forward_imu\":[" << f.x() << ',' << f.y()
+            << ',' << f.z() << "],\"axle_imu_m\":[" << p.x() << ',' << p.y() << ','
+            << p.z() << "],\"sigma_mps\":" << v.sigma_mps << '}';
+  }
+  summary << ",\"mono_fast_init\":" << (config.mono_fast_init ? "true" : "false")
       << ",\"vislam_window_hz\":" << config.vislam_window_hz
       << ",\"online_calibration\":" << (config.online_calibration ? "true" : "false")
       << ",\"estimate_time_offset\":" << (config.estimate_time_offset ? "true" : "false")
@@ -312,7 +328,7 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"photometric_bundle\":"
       << (config.photometric_bundle ? "true" : "false")
       << ",\"inertial_stride\":" << config.inertial_stride
-      << ",\"gravity_magnitude_m_s2\":9.81"
+      << ",\"gravity_magnitude_m_s2\":" << config.gravity_magnitude
       << ",\"gravity_prior_sigma_m_s2\":" << config.gravity_sigma
       << ",\"constant_inertial_bias\":"
       << (config.constant_inertial_bias ? "true" : "false")

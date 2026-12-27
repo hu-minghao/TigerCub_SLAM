@@ -89,7 +89,8 @@ SnapshotRequirements RecentMapTracker::Requirements(size_t max_hosts) const {
   for (auto it = images_.rbegin();
        it != images_.rend() && requirements.host_frames.size() < max_hosts;
        ++it)
-    requirements.host_frames.push_back(it->first);
+    if (it->second.timestamp >= recovery_cutoff_)
+      requirements.host_frames.push_back(it->first);
   return requirements;
 }
 int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,

@@ -22,8 +22,8 @@ class DisplayWorker {
  public:
   using Job = std::function<void(RuntimeRecorder&)>;
 
-  DisplayWorker(const std::filesystem::path& dataset, bool monocular)
-      : worker_([this, dataset, monocular] { Run(dataset, monocular); }) {}
+  DisplayWorker(const std::filesystem::path& dataset, bool monocular, const std::filesystem::path& rtk)
+      : worker_([this, dataset, monocular, rtk] { Run(dataset, monocular, rtk); }) {}
   ~DisplayWorker() { Stop(false); }
 
   struct BodySample {
@@ -33,6 +33,7 @@ class DisplayWorker {
     std::optional<GlobalPose> global;
     std::optional<CameraPose> body_from_cam0;
     double map_meters_per_unit;
+    std::shared_ptr<const ViMapUpdate> vi_map;
   };
   void Post(DisplayTask type, Job job, std::optional<BodySample> body = {}) {
     Job dropped;
@@ -77,10 +78,10 @@ class DisplayWorker {
     if (worker_.joinable()) worker_.join();
   }
 
-  void Run(const std::filesystem::path& dataset, bool monocular) {
+  void Run(const std::filesystem::path& dataset, bool monocular, const std::filesystem::path& rtk) {
     using Clock = std::chrono::steady_clock;
     try {
-      RuntimeRecorder recorder(dataset, monocular);
+      RuntimeRecorder recorder(dataset, monocular, rtk);
       Clock::time_point next_frame{};
       for (;;) {
         Job job;
@@ -109,7 +110,7 @@ class DisplayWorker {
         try {
           for (const auto& p : poses)
             recorder.RecordOdometry(p.stamp, p.pose, p.frame, p.global,
-                                    p.body_from_cam0, p.map_meters_per_unit);
+                                    p.body_from_cam0, p.map_meters_per_unit, p.vi_map);
           job(recorder);
         } catch (const std::exception& error) {
           std::clog << "[TigerVSLAM WARN] Display update: " << error.what() << '\n';
@@ -131,7 +132,7 @@ class DisplayWorker {
 };
 
 void WriteMetrics(const std::filesystem::path& output,
-                  const RuntimeSnapshot& s) {
+                  const RuntimeSnapshot& s, bool rtk) {
   std::ofstream stream(output / "runtime_evaluation.json");
   if (!stream) throw std::runtime_error("Cannot write runtime evaluation");
   stream << std::setprecision(16)
@@ -139,6 +140,8 @@ void WriteMetrics(const std::filesystem::path& output,
          << ",\"expected_frames\":" << s.input_total
          << ",\"complete\":" << (s.total == s.input_total ? "true" : "false")
          << ",\"truth_covered_frames\":" << s.metrics.covered
+         << ",\"rtk_position_reference\":" << (rtk ? "true" : "false")
+         << ",\"live_vi_map\":" << (s.live_vi_map ? "true" : "false")
          << ",\"scale_alignment\":" << (s.relative_scale ? "true" : "false")
          << ",\"rpe_interval_s\":" << kRuntimeRpeIntervalSeconds
          << ",\"pairs\":" << s.metrics.pairs << ",\"translation_rpe_cm\":";
@@ -170,6 +173,7 @@ void WriteMetrics(const std::filesystem::path& output,
     stream << "}";
   };
   if (s.online_metrics) write_body("online_body", *s.online_metrics);
+  if (s.vi_global_metrics) write_body("vi_global_body", *s.vi_global_metrics);
   if (s.global_metrics) write_body("global_body", *s.global_metrics);
   stream << "}\n";
 }
@@ -196,9 +200,10 @@ std::vector<ImuOdometrySample> ImuDisplayQueue::Take() {
 RuntimeController::RuntimeController(
     std::filesystem::path dataset, std::filesystem::path output,
     StereoConfig config, std::shared_ptr<const StereoSequence> sequence,
-    LogLevel log_level, int pose_every)
+    LogLevel log_level, int pose_every, std::filesystem::path rtk_reference)
     : dataset_(std::move(dataset)),
       output_(std::move(output)),
+      rtk_reference_(std::move(rtk_reference)),
       config_(ValidateStereoPipelineConfig(config)),
       sequence_(std::move(sequence)),
       log_level_(log_level),
@@ -400,7 +405,7 @@ void RuntimeController::Worker() {
     try {
       const int generation = State().generation;
       std::shared_ptr<const StereoSequence> display_reader;
-      DisplayWorker display(dataset_, config_.monocular);
+      DisplayWorker display(dataset_, config_.monocular, rtk_reference_);
       PipelineHooks hooks;
       if (vislam()) {
         hooks.imu_playback_speed = [this] { return imu_speed_.load(); };
@@ -477,7 +482,7 @@ void RuntimeController::Worker() {
           body = DisplayWorker::BodySample{
               sample.timestamp_ns,   sample.odom_from_body,
               sample.frame,          packet.diagnostics.global_pose,
-              packet.body_from_cam0, packet.map_meters_per_unit};
+              packet.body_from_cam0, packet.map_meters_per_unit, sample.vi_map};
         }
         display.Post(DisplayTask::kFrame,
                      [this, generation, posted, packet = std::move(packet)](auto& recorder) mutable {
@@ -552,7 +557,7 @@ void RuntimeController::Worker() {
           auto snapshot = recorder.Finish(frames, points, keys, samples, std::move(baseline));
           Publish(snapshot, generation);
           // Keep metrics for the completed generation only.
-          if (State().generation == generation) WriteMetrics(output_, *snapshot);
+          if (State().generation == generation) WriteMetrics(output_, *snapshot, rtkReference());
         });
       };
       RunLoggedStereo(sequence_.get(), dataset_, output_, config_, log_level_,

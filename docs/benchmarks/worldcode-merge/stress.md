@@ -1,5 +1,7 @@
 # 逐行校正与移动前景
 
+**测试日期 2026-12-26**　·　[2026-12-26 测试总报告](../vislam-2026-12-26/report.md)
+
 [返回合并报告](report.md) · [各次完整记录](metrics/stress.csv) · [分段记录](metrics/segments.csv) · [输入统计](metrics/readout.json) · [复现方法](method.md)
 
 本页的 `main` 指首次合并提交 `a217b27`。后续开启 `--track-outliers` 的单目和双目复测见[移动前景专项](foreground.md)，两批记录分开统计。

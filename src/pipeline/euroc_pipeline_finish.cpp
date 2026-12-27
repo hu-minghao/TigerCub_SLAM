@@ -99,14 +99,29 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
       point.position = c.gravity_from_map->Transform(point.position);
     changed = true;
     std::vector<StereoFrame> startup_frames;
+    // Use the same body frame, metric scale and map revision on both sides
+    // of the batch solve. A published odometry sample is not its input.
+    const auto body_rows = [&] {
+      auto rows = CaptureTrajectoryPoseRows(frames);
+      for (const auto& earlier : startup_frames)
+        rows.at(earlier.id) = CaptureTrajectoryPoseRow(earlier);
+      for (auto& row : rows) {
+        row.pose.translation *= c.metric_scale;
+        row.pose = Compose(c.body_from_camera, row.pose);
+      }
+      return rows;
+    };
     if (c.batch_seed) {
+      if (config.record_online_odometry)
+        WriteTrajectoryFiles(output, "pre_batch_imu.csv", "pre_batch_imu.tum",
+                             body_rows(), Matrix3::Identity());
       if (hooks.stage)
         hooks.stage("inertial_ba", 0,
                     config.global_iterations * config.inertial_rounds);
       auto solution = SolveInertialBatch(reader, dataset, output, frames, points, config,
                                          c.batch_seed->stationary,
                                          hooks.optimization_checkpoint,
-                                         &c.batch_seed->calibration);
+                                         &c.batch_seed->calibration, c.batch_seed->loops);
       startup_frames = std::move(solution.startup_frames);
       for (auto& frame : frames)
         if (!frame.keyframe)
@@ -116,13 +131,7 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
         SynchronizePointAliases(writable, async_session->fusion());
       capture_stage("post_inertial");
     }
-    auto rows = CaptureTrajectoryPoseRows(frames);
-    for (const auto& earlier : startup_frames)
-      rows.at(earlier.id) = CaptureTrajectoryPoseRow(earlier);
-    for (auto& row : rows) {
-      row.pose.translation *= c.metric_scale;
-      row.pose = Compose(c.body_from_camera, row.pose);
-    }
+    auto rows = body_rows();
     if (config.monocular) {
       // Change units only after the last visual/loop update. The body
       // trajectory above already includes the physical, unscaled lever arm.
@@ -213,7 +222,9 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
       final_loop_committed,
       c.gravity_from_map.has_value(),
       c.metric_scale,
-      SynchronizeReplayMapping(config, hooks), c.metric_loops};
+      SynchronizeReplayMapping(config, hooks), c.metric_loops,
+      c.gravity_from_map.has_value() && c.batch_seed != nullptr,
+      c.batch_seed ? c.batch_seed->calibration.batch_ground_height.value_or(0.) : 0.};
   WriteStereoRunSummary(output, summary);
   std::cout << "Completed " << frames.size() << " frames in " << seconds
             << " seconds; " << output << std::endl;
@@ -246,7 +257,8 @@ void FinishEurocPipeline(const EurocPipelineFinishContext& c) {
       // The last UI sample can be sparse or several revisions behind.
       const FinalMapTransform transform{
           c.gravity_from_map.value_or(CameraPose{}),
-          c.gravity_from_map && c.config.monocular ? c.metric_scale : 1.};
+          c.gravity_from_map && c.config.monocular ? c.metric_scale : 1.,
+          c.gravity_from_map.has_value() && !c.batch_seed};
       c.hooks.before_refinement(base.frames, transform);
     }
     if (c.config.save_map)

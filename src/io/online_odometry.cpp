@@ -89,7 +89,7 @@ bool ApplyOnlineCorrectionAtBoundary(
 
 OnlineOdometryLog::OnlineOdometryLog(const std::filesystem::path& output,
                                      const Matrix3& rectification, bool delayed_start)
-    : rectification_(rectification), delayed_start_(delayed_start) {
+    : output_(output), rectification_(rectification), delayed_start_(delayed_start) {
   std::filesystem::create_directories(output);
   csv_.open(output / "online_odometry.csv");
   tum_.open(output / "online_odometry.tum");
@@ -143,6 +143,23 @@ void OnlineOdometryLog::Append(int frame_id, TrajectoryPoseRow row,
   WriteTransform(poses_, sample.odom_from_body);
   WriteTransform(poses_, sample.map_from_odom);
   poses_ << '\n';
+  if (sample.vi_map) {
+    if (!vi_global_.is_open()) {
+      vi_global_.open(output_ / "online_vi_global.csv");
+      if (!vi_global_) throw std::runtime_error("Cannot open online VI global poses");
+      vi_global_ << "timestamp_ns,frame,global_epoch,tx,ty,tz,qx,qy,qz,qw";
+      for (const auto* name : {"tx", "ty", "tz", "qx", "qy", "qz", "qw"})
+        vi_global_ << ",global_from_odom_" << name;
+      vi_global_ << '\n' << std::setprecision(16);
+    }
+    const auto& update = *sample.vi_map;
+    vi_global_ << sample.timestamp_ns << ',' << sample.frame << ',' << sample.global_epoch;
+    WriteTransform(vi_global_, update.Global(sample.odom_from_body));
+    WriteTransform(vi_global_, Compose(update.target, Inverse(update.applied)));
+    vi_global_ << '\n';
+    vi_global_.flush();
+    live_map_.Append(frame_id, row.timestamp, sample.odom_from_body, update);
+  }
   csv_.flush();
   tum_.flush();
   state_.flush();
@@ -155,6 +172,20 @@ void OnlineOdometryLog::Append(int frame_id, TrajectoryPoseRow row,
 
 void OnlineOdometryLog::Finish() {
   if (finished_) return;
+  if (vi_global_.is_open()) {
+    vi_global_.close();
+    std::ofstream file(output_ / "live_vi_map.csv");
+    file << "timestamp_ns,frame,tx,ty,tz,qx,qy,qz,qw\n" << std::setprecision(16);
+    // Use only solutions installed by the last live exposure. The worker
+    // may have drained additional proposals, and the batch graph runs later.
+    for (const auto& p : live_map_.Poses()) {
+      file << p.timestamp << ',' << p.frame;
+      WriteTransform(file, p.world_from_body);
+      file << '\n';
+    }
+    file.close();
+    if (!file) throw std::runtime_error("Cannot finish live VI map");
+  }
   csv_.flush();
   tum_.flush();
   state_.flush();
@@ -169,7 +200,7 @@ void OnlineOdometryLog::Finish() {
 }
 
 void OnlineOdometryLog::CheckStreams() const {
-  if (!csv_ || !tum_ || !state_ || !poses_)
+  if (!csv_ || !tum_ || !state_ || !poses_ || !vi_global_)
     throw std::runtime_error("Cannot finish online odometry outputs");
 }
 }  // namespace keyframe

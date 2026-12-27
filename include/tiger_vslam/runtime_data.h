@@ -133,6 +133,7 @@ struct RuntimeSnapshot {
   std::optional<RuntimeBackendDiagnostics> backend;
   // Retained as the last online sample after final batch refinement.
   std::optional<OnlinePoseSample> online_pose = std::nullopt;
+  bool live_vi_map = false;
   std::optional<GlobalPose> global_pose = std::nullopt;
   std::shared_ptr<const std::vector<RuntimeGlobalPoint>> global_track;
   std::shared_ptr<const RuntimeGnssInput> gnss_input;
@@ -150,6 +151,7 @@ struct RuntimeSnapshot {
   RuntimeMetrics metrics;
   // Independent of the map snapshot and terminal trajectory.
   std::shared_ptr<const RuntimeMetrics> online_metrics;
+  std::shared_ptr<const RuntimeMetrics> vi_global_metrics;
   std::shared_ptr<const RuntimeMetrics> global_metrics;
   RuntimeMotion motion;
   std::vector<PlotSample> frame_times, inlier_rates;
@@ -162,7 +164,8 @@ class RuntimeEvaluator;
 class RuntimeRecorder {
  public:
   explicit RuntimeRecorder(const std::filesystem::path& dataset,
-                           bool scale_align = false);
+                           bool scale_align = false,
+                           const std::filesystem::path& rtk = {});
   ~RuntimeRecorder();
   void Start(const EurocReader& reader, int count);
   // VI image-time publications survive coalescing of intermediate images.
@@ -170,7 +173,8 @@ class RuntimeRecorder {
                       int frame = -1,
                       const std::optional<GlobalPose>& global = {},
                       const std::optional<CameraPose>& body_from_cam0 = {},
-                      double map_meters_per_unit = 1.);
+                      double map_meters_per_unit = 1.,
+                      const std::shared_ptr<const ViMapUpdate>& vi_map = {});
   void RecordGnssInput(GnssEpoch epoch, const GnssSettings& settings);
   void OpenReceiverLog(const std::filesystem::path& path);
   std::shared_ptr<RuntimeSnapshot> Frame(DisplayFrame frame);
@@ -201,6 +205,10 @@ class RuntimeRecorder {
                 const std::vector<int>& keyframes,
                 const std::vector<LandmarkDisplaySample>& display,
                 bool refresh_metrics = true);
+  void ApplyViMap(RuntimeSnapshot& snapshot,
+                  const std::vector<LandmarkDisplaySample>& display);
+  RuntimeMetrics EvaluateRtk(const std::vector<RuntimePose>& poses, bool camera,
+                             bool terminal = false) const;
   std::unique_ptr<RuntimeEvaluator> evaluator_;
   bool scale_align_ = false;
   FeatureHistory history_;
@@ -213,6 +221,12 @@ class RuntimeRecorder {
   std::vector<PlotSample> frame_times_, inlier_rates_;
   std::vector<PlotSample> ate_history_, online_ate_history_;
   std::vector<RuntimePose> online_;
+  ViMapTrack vi_map_;
+  std::vector<CameraPose> vi_rigs_;
+  std::vector<int64_t> vi_sensor_times_;
+  double vi_metres_per_unit_ = 1.;
+  std::vector<RuntimePose> vi_global_;
+  std::vector<PlotSample> vi_global_ate_;
   std::vector<RuntimePose> global_;
   struct GlobalCamera {
     CameraPose enu_from_working;

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "tiger_vslam/euroc.h"
+#include "tiger_vslam/vi_map.h"
 
 namespace keyframe {
 
@@ -27,6 +28,9 @@ struct OnlinePoseSample {
   CameraPose map_from_body;
   CameraPose odom_from_body;
   CameraPose map_from_odom;
+  // Independent global VI graph. The existing map fields continue to
+  // describe the local BA frame, including when GNSS owns the global pose.
+  std::shared_ptr<const ViMapUpdate> vi_map;
 };
 
 OnlinePoseSample MakeOnlinePoseSample(const StereoFrame& frame,
@@ -79,6 +83,9 @@ class OnlineOdometryLog {
  private:
   void CheckStreams() const;
   std::ofstream csv_, tum_, state_, poses_;
+  std::filesystem::path output_;
+  std::ofstream vi_global_;
+  ViMapTrack live_map_;
   Matrix3 rectification_ = Matrix3::Identity();
   bool delayed_start_ = false;
   int previous_frame_ = -1;

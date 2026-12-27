@@ -442,12 +442,12 @@ int RunStereoWindow(int argc, char** argv, const std::filesystem::path& dataset,
                     const StereoConfig& config,
                     std::shared_ptr<const StereoSequence> sequence,
                     LogLevel log_level, int pose_every, bool autoplay, bool exit_on_finish,
-                    const std::string& gnss_map) {
+                    const std::string& gnss_map, const std::filesystem::path& rtk_reference) {
   QApplication app(argc, argv);
   app.setApplicationName("TigerCub SLAM");
   app.setFont(QFont("Noto Sans CJK SC", 10));
   RuntimeController controller(dataset, output, config, std::move(sequence),
-                               log_level, pose_every);
+                               log_level, pose_every, rtk_reference);
   RuntimeWindow window(controller, gnss_map);
   const auto available = QApplication::primaryScreen()->availableGeometry();
   window.resize(std::min(1600, available.width() - 40),

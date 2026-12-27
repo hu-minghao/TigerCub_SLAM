@@ -28,6 +28,7 @@ struct ImuPropagation {
   // Each anchor owns its response. Delayed corrections replay raw packets
   // with the new model, while the previous cursor keeps its own model.
   Matrix3 gyro_response = Matrix3::Identity();
+  double gravity_magnitude = 9.81;
   bool Valid() const;
   bool Advance(const ImuSample& packet);
   // Match a rebuilt solution to the old prediction at the same IMU time.
@@ -42,7 +43,8 @@ class ImuOdometry {
  public:
   bool Correct(const ImuSample& at, const inertial::State& state,
                uint64_t segment, OdometryFrame* continuing_output = nullptr,
-               const Matrix3& gyro_response = Matrix3::Identity());
+               const Matrix3& gyro_response = Matrix3::Identity(),
+               double gravity_magnitude = 9.81);
   std::optional<ImuOdometrySample> Push(const ImuSample& packet);
 
  private:

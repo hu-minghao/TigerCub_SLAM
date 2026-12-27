@@ -16,16 +16,22 @@ struct Calibration {
   bool acceleration_observable = false;
   bool stationary = false;
   Vector3 gravity_local = Vector3::Zero();
+  // Only a verified departure from rest supplies the velocity of the
+  // first tracked pose. It may already be moving after triangulation.
+  std::optional<Vector3> initial_velocity;
   // Earliest metric exposure. Batch initialization may only change the
   // visual scale of the preceding, unaligned monocular map.
   std::optional<int64_t> mono_alignment_ns;
+  // Set only on the final seed when all ground intervals can be relinearized.
+  std::optional<double> batch_ground_height;
 };
 
-// Only the optional final BA retains accepted zero-velocity timestamps.
-// No marginalized factors enter this independent solve.
+// Only final BA retains stationary detections and cross-visit measurements.
+// Neither marginalized priors nor optimized trajectory poses enter this solve.
 struct BatchSeed {
   Calibration calibration;
   std::vector<StationaryWindow> stationary;
+  std::vector<StereoPoseGraphEdge> loops;
 };
 
 // Metric camera poses in the current gravity frame. Refine tilt and

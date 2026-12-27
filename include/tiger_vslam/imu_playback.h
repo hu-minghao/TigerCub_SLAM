@@ -28,7 +28,8 @@ class ImuPlayback {
                int64_t end_ns, const std::optional<CameraPose>& rebase = {},
                const ImuDisplayAnchor& display = {},
                const Matrix3& gyro_response = Matrix3::Identity(),
-               const CameraPose& loop_correction = {});
+               const CameraPose& loop_correction = {},
+               double gravity_magnitude = 9.81);
   void Invalidate();
   // Permit packet-clock overlap through the supplied upper time bound.
   // Paused single-step playback always stops at time_ns.

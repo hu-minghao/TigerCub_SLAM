@@ -30,6 +30,48 @@ def worker(rows, *keys):
     return stats
 
 
+def published_loop_correction(root, updates=()):
+    """Compare raw and first-published IMU centres on matching exposures."""
+    raw, online = root / "metric_loop_raw.csv", root / "online_poses.csv"
+    if not raw.exists() or not online.exists():
+        return {}
+
+    def center(row):
+        return np.array([float(row["odom_from_body_t" + axis]) for axis in "xyz"])
+
+    before = {r["timestamp_ns"]: center(r) for r in read_rows(raw)}
+    samples = [(int(r["frame"]), float(np.linalg.norm(center(r) - before[r["timestamp_ns"]])))
+               for r in read_rows(online) if r["timestamp_ns"] in before]
+    if not samples:
+        return {}
+    first = next(((frame, shift) for frame, shift in samples if shift > 1.e-6), (None, 0.))
+    result = dict(matched=len(samples), first_changed_frame=first[0], first_shift_m=first[1],
+                  last_frame=samples[-1][0], last_shift_m=samples[-1][1],
+                  shift_m=distribution([shift for _, shift in samples]))
+    update = next((r for r in updates if r.get("kind") == "loop"), None)
+    if not update or update.get("timestamp_ns") not in before:
+        return result
+    frame = int(update["frame"])
+    published = next((shift for i, shift in samples if i == frame), None)
+    if published is None or not all(k in update for k in (
+            "source", "reference", "shift_m", "tx", "ty", "tz", "qx", "qy", "qz", "qw")):
+        return result
+    # The logged loop shift is the matched constraint discrepancy. Evaluate
+    # the optimized rigid transform at this exposure's IMU centre as well.
+    p = before[update["timestamp_ns"]]
+    t = np.array([float(update["t" + k]) for k in "xyz"])
+    q = np.array([float(update["q" + k]) for k in "xyzw"])
+    if not np.isfinite(q).all() or not np.linalg.norm(q) > 0 or not np.isfinite(t).all():
+        raise ValueError("Invalid loop target")
+    q /= np.linalg.norm(q)
+    change = t + 2 * np.cross(q[:3], np.cross(q[:3], p) + q[3] * p)
+    result["first_loop"] = dict(source=int(update["source"]), reference=int(update["reference"]),
+                                frame=frame, constraint_shift_m=float(update["shift_m"]),
+                                target_shift_m=float(np.linalg.norm(change)),
+                                published_shift_m=published)
+    return result
+
+
 def history_stats(rows):
     stats = worker(rows, "ms", "joint_age_s")
     if not rows:
@@ -60,17 +102,30 @@ def history_stats(rows):
     return stats
 
 
-def check_edges(rows):
+def check_edges(rows, vehicle=False):
     # The two independently verified directions form one loop. A delayed
     # historical estimate may replace odometry edges, never add a loop.
     accepted = Counter()
+    previous_nodes = 0
+    previous_segment = None
     for row in rows:
         segment = row["segment"]
+        nodes = int(row["nodes"])
+        # A vehicle can retain the visual graph over IMU discontinuities.
+        # Node numbering restarts only when the map is discarded.
+        graph = segment
+        if vehicle:
+            graph = "vehicle"
+            if nodes == 1 and segment != previous_segment:
+                accepted.clear()
+            elif nodes != previous_nodes + 1:
+                raise ValueError("Inconsistent loop nodes in segment " + segment)
+            previous_nodes, previous_segment = nodes, segment
         if row["status"] == "accepted":
-            accepted[segment] += 1
-        expected = int(row["nodes"]) - 1 + 2 * accepted[segment]
+            accepted[graph] += 1
+        expected = nodes - 1 + 2 * accepted[graph]
         if (int(row["edges"]) != expected or
-                (row["status"] == "refit" and not accepted[segment])):
+                (row["status"] == "refit" and not accepted[graph])):
             raise ValueError("Inconsistent loop edges in segment " + segment)
 
 
@@ -151,6 +206,50 @@ def report(root):
     timeline = read_rows(root / "frontend_timeline.csv")
     stages = read_rows(root / "frontend_stages.csv")
     result = replay_summary(timeline, stages, int(timeline[0]["frame"]) if timeline else 0)
+    snapshot = {}
+    if (root / "frontend_waits.csv").is_file():
+        # The mapping worker handles initial capture. The similarly named
+        # stage in frontend_stages.csv only times direct backend reads.
+        waits = read_rows(root / "frontend_waits.csv")
+        if waits and "snapshot_ms" in waits[0]:
+            snapshot["initial_wait_ms"] = distribution([r["snapshot_ms"] for r in waits])
+    if (root / "tracking_snapshots.csv").is_file():
+        rows = read_rows(root / "tracking_snapshots.csv")
+        initial = [r for r in rows if r["retry"] == "0"]
+        snapshot.update(requests=len(initial), retries=len(rows) - len(initial),
+                        frames=distribution([len(r["frame_ids"].split()) for r in initial]))
+        for name in ("keyframes", "points", "copied_observations", "retained_observations"):
+            snapshot[name] = distribution([r[name] for r in initial])
+        if initial and "multiview_points" in initial[0]:
+            snapshot["multiview_points"] = distribution([r["multiview_points"] for r in initial])
+            snapshot["protected_baseline_frames"] = sum(
+                int(r["baseline_frame"]) >= 0 and r["baseline_frame"] in r["frame_ids"].split()
+                for r in initial)
+    if snapshot:
+        result["tracking_snapshot"] = snapshot
+    if (root / "tracking_budget.csv").is_file():
+        rows = read_rows(root / "tracking_budget.csv")
+        if rows and "mature_inliers" in rows[0]:
+            # Rechecking a flow or pre-PnP patch measurement is not a new
+            # observation. Retain separate counts even if both checks pass.
+            matching = {name: sum(int(r[name]) for r in rows)
+                        for name in ("map_patch_attempts", "map_patch_matches", "map_patch_inliers",
+                                     "mature_projected", "mature_visible", "mature_older_matches",
+                                     "mature_candidates", "mature_attempts", "mature_matches",
+                                     "mature_inliers", "anchor_attempts", "anchor_aligned",
+                                     "anchor_inliers") if name in rows[0]}
+            matching.update(frames=len(rows),
+                            mature_inlier_frames=sum(int(r["mature_inliers"]) > 0 for r in rows),
+                            mature_inliers_flow_ge_60=sum(int(r["mature_inliers"]) for r in rows
+                                                          if int(r["flow_tracked"]) >= 60))
+            if (root / "vislam.csv").is_file():
+                states = read_rows(root / "vislam.csv")
+                if states and "anchor_current_pixels" in states[0]:
+                    fused = [s for s in states if s["status"] == "fused"]
+                    matching.update(fused_frames=len(fused))
+                    for key in ("anchor_current_pixels", "mature_current_pixels"):
+                        matching[key] = sum(int(s[key]) for s in fused)
+            result["mono_map_matching"] = matching
     if (root / "display_timing.csv").is_file():
         result["display"] = display_report(read_rows(root / "display_timing.csv"), timeline)
     durations = np.array([float(row["frontend_total_ms"]) for row in stages])
@@ -162,10 +261,22 @@ def report(root):
                   publish_interval_ms=distribution(intervals),
                   over_500_ms=int((durations > 500.).sum()),
                   intervals_over_500_ms=int((intervals > 500.).sum()))
+    if len(timeline) > 1 and "timestamp_ns" in timeline[0]:
+        # replay_summary verifies consecutive frames. The last exposure
+        # has no next timestamp with which to compare its processing time.
+        periods = np.diff([int(r["timestamp_ns"]) for r in timeline]) * 1e-6
+        if (periods <= 0.).any():
+            raise ValueError("Invalid camera period")
+        on_time = int((durations[:-1] <= periods).sum())
+        result.update(camera_period_ms=distribution(periods),
+                      measured_periods=len(periods), within_camera_period=on_time,
+                      within_camera_period_pct=100. * on_time / len(periods))
+    run = {}
     if (root / "run.json").exists():
         run = json.loads((root / "run.json").read_text())
         keys = ("completed", "mode", "online_vislam", "gnss_mode", "loop_model", "compare_loop_models",
-                "async_history", "metric_loop_dropped", "realtime_priority")
+                "async_history", "metric_loop_dropped", "realtime_priority", "vehicle_motion",
+                "vi_final_policy", "vi_final_executed", "vi_final_ground_height_m", "vi_revisits")
         result.update({k: run[k] for k in keys if k in run})
         # Bootstrap can precede frontend_stages.csv. Count only measured
         # successes, with the full completed run as a second denominator.
@@ -181,6 +292,11 @@ def report(root):
         result["runtime_evaluation"] = gui.get("online_body", gui)
         if "global_body" in gui:
             result["runtime_global_evaluation"] = gui["global_body"]
+        if "vi_global_body" in gui:
+            result["runtime_vi_global_evaluation"] = gui["vi_global_body"]
+        if gui.get("rtk_position_reference"):
+            result.update(rtk_position_reference=True, runtime_map_ate_cm=gui.get("ate_cm"),
+                          live_vi_map=gui.get("live_vi_map"))
     if (root / "gnss_summary.json").exists():
         summary = json.loads((root / "gnss_summary.json").read_text())
         # Keep GNSS counters in timing reports without exporting the receiver location.
@@ -212,14 +328,24 @@ def report(root):
                                   "fit_ms", "archive_ms", "ceres_ms", "linear_ms")
     if (root / "metric_loops.csv").exists():
         loops = read_rows(root / "metric_loops.csv")
-        check_edges(loops)
+        check_edges(loops, run.get("vehicle_motion", False))
         result["loops"] = worker(loops, "queue_ms", "work_ms")
         result["loops"]["graph_ms"] = distribution(
             [row["graph_ms"] for row in loops if float(row["graph_ms"]) > 0])
+        updates = []
         if (root / "metric_loop_updates.csv").exists():
             updates = read_rows(root / "metric_loop_updates.csv")
             result["loops"]["latency_ms"] = distribution([row["latency_ms"] for row in updates])
             result["loops"]["applied"] = len(updates)
+            if updates and "kind" in updates[0]:
+                result["loops"]["applied_by_kind"] = dict(Counter(row["kind"] for row in updates))
+                result["loops"]["loop_latency_ms"] = distribution(
+                    [row["latency_ms"] for row in updates if row["kind"] == "loop"])
+        # Legacy stereo expresses the graph target in a different gauge.
+        same_frame = run.get("mode") == "monocular" or run.get("multiview_odometry")
+        correction = published_loop_correction(root, updates if same_frame else ())
+        if correction:
+            result["loops"]["online_correction"] = correction
     return result
 
 

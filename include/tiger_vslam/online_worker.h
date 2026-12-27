@@ -58,15 +58,22 @@ class OnlineWorker {
     Shutdown();
     Check();
   }
+  // A terminal estimator may still need the final accepted requests.
+  // The default Stop and destruction retain the fast cancellation path.
+  void Finish() {
+    Shutdown(true);
+    Check();
+  }
 
  private:
   void Check() const {
     if (error_) std::rethrow_exception(error_);
   }
-  void Shutdown() {
+  void Shutdown(bool drain = false) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stop_ = true;
+      drain_ = drain;
       ready_.notify_one();
     }
     if (worker_.joinable()) worker_.join();
@@ -76,7 +83,7 @@ class OnlineWorker {
       for (;;) {
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [this] { return stop_ || !queue_.empty(); });
-        if (stop_) return;
+        if (stop_ && (!drain_ || queue_.empty())) return;
         const auto generation = generation_;
         Request job = std::move(queue_.front());
         queue_.pop_front();
@@ -92,6 +99,7 @@ class OnlineWorker {
   }
 
   const size_t capacity_;
+  bool drain_ = false;
   const Compute compute_;
   mutable std::mutex mutex_;
   std::condition_variable ready_;

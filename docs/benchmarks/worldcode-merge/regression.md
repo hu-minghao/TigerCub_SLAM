@@ -1,5 +1,7 @@
 # 原主线回归与在线标定
 
+**测试日期 2026-12-26（基准数据采自 2026-12-25 至 26 日）**　·　[2026-12-26 测试总报告](../vislam-2026-12-26/report.md)
+
 [返回合并报告](report.md) · [逐次测量](metrics/gs.csv) · [最后一次提交的标定矩阵](metrics/calibration.csv) · [配置汇总](metrics/summary.csv) · [计分方法](method.md)
 
 ## 固定外参与时差

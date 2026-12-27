@@ -13,13 +13,21 @@
 namespace keyframe::inertial {
 CameraPose VisualFallback::Publish(
     int64_t timestamp, const CameraPose& camera_from_visual,
-    const std::optional<CameraPose>& camera_from_metric) {
+    const std::optional<CameraPose>& camera_from_metric, double increment_scale) {
   if (camera_from_metric)
     visual_from_metric_ = Compose(Inverse(camera_from_visual), *camera_from_metric);
   if (!visual_from_metric_) return camera_from_visual;
-  published_ns_ = timestamp;
-  published_ = camera_from_metric ? *camera_from_metric
+  auto next = camera_from_metric ? *camera_from_metric
                                  : Compose(camera_from_visual, *visual_from_metric_);
+  if (!camera_from_metric && timestamp > published_ns_ && increment_scale != 1.) {
+    // Pivot at the last optical centre. Keep the world origin, camera
+    // rotation and physical IMU lever arm independent of monocular scale.
+    const Vector3 travel = next.Center() - published_.Center();
+    next.translation -= (increment_scale - 1.) * (next.rotation * travel);
+    visual_from_metric_ = Compose(Inverse(camera_from_visual), next);
+  }
+  published_ns_ = timestamp;
+  published_ = next;
   return published_;
 }
 
@@ -92,6 +100,7 @@ bool WeakVisualRejection(size_t observations, std::string_view gate,
 VislamWindow RetryFromAccepted(const VislamWindow& committed,
                                const BiasMatrix& covariance) {
   VislamWindow trial;
+  trial.gravity_magnitude = committed.gravity_magnitude;
   trial.keyframe_capacity = committed.keyframe_capacity;
   trial.recent_full_states = committed.recent_full_states;
   trial.fixed_capacity = committed.fixed_capacity;

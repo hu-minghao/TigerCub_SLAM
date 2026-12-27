@@ -57,6 +57,14 @@ struct WindowFrame {
   // advance the IMU clock, but cannot replace real visual constraints.
   int visual_index = -1;
   int VisualIndex() const { return visual_index < 0 ? id : visual_index; }
+  // Keep the angular rate at this exposure while its velocity remains
+  // live, even if the incoming preintegration has already entered QR.
+  struct VehicleSample {
+    Vector3 gyro;
+    double dt;
+  };
+  std::optional<VehicleSample> vehicle;
+  std::optional<GroundVelocity> ground_velocity;
 };
 uint64_t MeasurementKey(const Observation& obs);
 // One set of corrections relative to the same rig throughout a segment.
@@ -161,6 +169,12 @@ struct RelativeMotionReport {
   std::optional<RelativeCovariance> covariance;
 };
 class GnssWindow;
+// A confirmed stationary prefix provides bounds on plausible bias
+// changes. Bounds are not residuals and cannot accumulate in the QR prior.
+struct RestBiasLimits {
+  Bias center;
+  double gyro, accel;
+};
 struct WindowGeometry {
   const StereoFactorFactory* factory = nullptr;
   CameraPose body_from_camera;
@@ -174,6 +188,7 @@ struct WindowGeometry {
   std::vector<State> solved;  // includes the departing frame for writeback
   RelativeMotionReport* relative = nullptr;  // Optional, joint solves only.
   GnssWindow* gnss = nullptr;  // Only on an isolated copy for global output.
+  std::optional<RestBiasLimits> rest_bias;
 };
 // Count fractional periods on the sensor clock. Taking a frame never
 // discards the remainder (20 Hz input and 15 Hz target give 3 of every 4).
@@ -218,6 +233,7 @@ struct VislamWindow {
   int weak_axes = 0;
   struct SolveStats {
     int reused = 0, integrated = 0, steps = 0;
+    int vehicle_factors = 0;
     bool latest_only = false;
     double ceres_ms = 0, linear_ms = 0, marginalization_ms = 0;
     bool warm = false, early_stop = false, polished = false, timed_out = false;
@@ -226,17 +242,20 @@ struct VislamWindow {
   std::optional<BiasMatrix> restart_covariance;
   std::optional<Vector3> restart_velocity;
   double restart_speed_sigma = 0;
-  static Vector3 Gravity() { return {0, 0, 9.81}; }
+  double gravity_magnitude = 9.81;
+  static Vector3 Gravity(double magnitude = 9.81) { return {0, 0, magnitude}; }
+  Vector3 LocalGravity() const { return Gravity(gravity_magnitude); }
   // Invert the propagation position equation on a freshly integrated edge.
   // Used only when the initial velocity has not survived marginalization.
   static Vector3 InitialVelocity(const State& start, const State& end,
-                                 const Preintegration& edge) {
+                                 const Preintegration& edge, double magnitude = 9.81) {
     return (end.Position() - start.Position() - start.Rotation() * edge.position -
-            .5 * Gravity() * edge.dt * edge.dt) / edge.dt;
+            .5 * Gravity(magnitude) * edge.dt * edge.dt) / edge.dt;
   }
   std::optional<WindowPrior> prior;
   std::optional<RigState> rig;
   std::optional<GnssState> gnss;
+  std::optional<VehicleVelocity> vehicle_velocity;
   int dropped_id = -1;
   int expired_id = -1;
   int protected_id = -1;
@@ -247,7 +266,8 @@ struct VislamWindow {
 
   std::optional<CameraPose> AlignGravity(
       const ImuNoise& noise, PreintegrationMethod method,
-      const std::optional<Vector3>& measured_gravity = std::nullopt);
+      const std::optional<Vector3>& measured_gravity = std::nullopt,
+      const std::optional<Vector3>& initial_velocity = std::nullopt);
   // Choose a redundant frame using the optimized camera centres and shared
   // bearings. Indices are into the current chronological deque.
   std::optional<size_t> SelectRemoval(const WindowGeometry& geometry);

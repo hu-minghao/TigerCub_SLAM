@@ -11,6 +11,11 @@ class RigSchedule {
   bool Prepare(const StereoConfig& config, const Preintegration& edge,
                const WindowFrame& frame, const State& previous, bool joint,
                RigState& rig);
+  // Share the excitation test with the initial gyro-bias solve, before
+  // there are any metric states or marginal priors.
+  bool Observe(const StereoConfig& config, const Preintegration& edge,
+               const std::vector<ImuSample>& packets, RigState& rig,
+               bool joint = true, double angle_error = 0., double position_error = 0.);
   void Accepted(const RigState& before, const RigState& after);
   bool frozen() const { return stable_ >= 6; }
 

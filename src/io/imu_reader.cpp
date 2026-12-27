@@ -91,6 +91,9 @@ ImuData::ImuData(const std::filesystem::path& dataset) {
   if (noise_.gyro <= 0 || noise_.acceleration <= 0 || noise_.gyro_walk <= 0 ||
       noise_.acceleration_walk <= 0)
     throw std::runtime_error("Invalid IMU noise calibration");
+  const auto jitter = values["timestamp_jitter_ns"];
+  if (!(jitter >= 0 && jitter <= 1000000 && std::floor(jitter) == jitter))
+    throw std::runtime_error("Invalid IMU timestamp_jitter_ns");
   std::ifstream stream(dataset / "imu0/data.csv");
   if (!stream) throw std::runtime_error("Missing raw IMU measurements");
   for (std::string line; std::getline(stream, line);) {
@@ -98,6 +101,7 @@ ImuData::ImuData(const std::filesystem::path& dataset) {
     std::replace(line.begin(), line.end(), ',', ' ');
     std::istringstream row(line);
     ImuSample sample;
+    sample.max_interval_ns += static_cast<int32_t>(jitter);
     if (!(row >> sample.timestamp >> sample.gyro.x() >> sample.gyro.y() >>
           sample.gyro.z() >> sample.acceleration.x() >>
           sample.acceleration.y() >> sample.acceleration.z()) ||
@@ -131,6 +135,19 @@ void ImuData::ScaleNoise(const StereoConfig& config) {
       throw std::invalid_argument("Invalid scaled IMU noise");
 }
 
+bool ImuData::CoversInterval(int64_t begin, int64_t end) const {
+  if (begin >= end || samples_.empty() || begin < samples_.front().timestamp ||
+      end > samples_.back().timestamp)
+    return false;
+  auto next = std::upper_bound(samples_.begin(), samples_.end(), begin,
+                               [](int64_t t, const ImuSample& s) { return t < s.timestamp; });
+  for (; next != samples_.end(); ++next) {
+    if (!next->Follows((next - 1)->timestamp)) return false;
+    if (next->timestamp >= end) return true;
+  }
+  return false;
+}
+
 ImuSample ImuData::Interpolate(int64_t timestamp) const {
   if (timestamp < samples_.front().timestamp ||
       timestamp > samples_.back().timestamp)
@@ -140,12 +157,13 @@ ImuSample ImuData::Interpolate(int64_t timestamp) const {
       [](const ImuSample& a, int64_t t) { return a.timestamp < t; });
   if (b->timestamp == timestamp) return *b;
   const auto a = b - 1;
-  if (b->timestamp - a->timestamp > 20000000)
+  if (!b->Follows(a->timestamp))
     throw std::runtime_error("IMU gap at image timestamp");
   const double fraction =
       double(timestamp - a->timestamp) / (b->timestamp - a->timestamp);
   return {timestamp, a->gyro + fraction * (b->gyro - a->gyro),
-          a->acceleration + fraction * (b->acceleration - a->acceleration), true};
+          a->acceleration + fraction * (b->acceleration - a->acceleration), true,
+          b->max_interval_ns};
 }
 std::vector<ImuSample> ImuData::Between(int64_t begin, int64_t end) const {
   if (end <= begin)

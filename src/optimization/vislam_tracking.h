@@ -13,7 +13,8 @@ namespace inertial {
 class VisualFallback {
  public:
   CameraPose Publish(int64_t timestamp, const CameraPose& camera_from_visual,
-                     const std::optional<CameraPose>& camera_from_metric);
+                     const std::optional<CameraPose>& camera_from_metric,
+                     double increment_scale = 1.);
   std::optional<CameraPose> Origin(int64_t timestamp,
                                    const CameraPose& camera_from_map) const;
   CameraPose Recenter(int64_t timestamp, const CameraPose& camera_from_map,

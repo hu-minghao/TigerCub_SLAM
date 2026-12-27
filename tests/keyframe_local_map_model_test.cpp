@@ -1,4 +1,5 @@
 #include <iostream>
+#include <opencv2/imgproc.hpp>
 
 #include "keyframe_frontend_fixture.h"
 #include "keyframe_seed_fixture.h"
@@ -68,6 +69,140 @@ void MissingTracks(const std::filesystem::path& root, StereoImageMode mode,
   current.observations.resize(initial_count);
   publisher.Stamp(current, .01, .02);
   const auto before = current;
+  // The normal monocular path has only poses and a measured keyframe
+  // pixel per canonical point. It must work without full observation lists.
+  {
+    auto older = host;
+    older.observations.clear();
+    older.timestamp -= 300000000;
+    older.pose.translation.x() -= .3;
+    auto newest = host;
+    newest.id = 1;
+    newest.observations.clear();
+    auto compact_token = token;
+    compact_token.reference_frame = 1;
+    auto summarized = selected;
+    for (const auto& o : host.observations) {
+      auto& p = summarized.at(o.point);
+      p.first_keyframe = older.id;
+      p.last_keyframe = newest.id;
+      p.last_pixel = o.pixel;
+    }
+    RecentMapTracker matcher(reader.camera(), raw ? reader.model() : nullptr,
+                             factory, budget);
+    matcher.Remember(images.left, newest);
+    const auto model = LocalMapSnapshot::Create(compact_token, {older, newest}, summarized, {});
+    auto shifted = before;
+    shifted.id = 2;
+    for (auto& o : shifted.observations) {
+      o.right = o.right_y = -1;
+      o.pixel.x += .35f;
+    }
+    TrackingWorkStatistics checks;
+    const auto aligned = matcher.AlignMature(images, shifted, *model, checks);
+    Check(!aligned.empty() && aligned.size() == checks.anchor_aligned &&
+              checks.anchor_attempts >= aligned.size() && shifted.observations.size() == initial_count,
+          "no historical anchor alignment");
+    for (size_t i : aligned)
+      Check(shifted.observations[i].binding == before.observations[i].binding &&
+                cv::norm(shifted.observations[i].pixel - before.observations[i].pixel) < .2,
+            "subpixel remeasurement lost the original track or failed to remove flow drift");
+    const auto run = [&](const StereoFrame& first, const StereoImages& input,
+                         const std::vector<SnapshotPoint>& support,
+                         TrackingWorkStatistics& recent, std::unordered_set<int> excluded = {}) {
+      auto copy = before;
+      copy.id = 2;
+      const auto map = LocalMapSnapshot::Create(compact_token, {first, newest}, support, {});
+      const auto added = matcher.MatchMature(input, copy, *map, 1., excluded, recent);
+      Check(copy.observations.size() == initial_count + added &&
+                copy.pose.translation == before.pose.translation,
+            "rematching changed independent pose or reference");
+      for (size_t i = 0; i < initial_count; ++i)
+        excluded.insert(before.observations[i].point);
+      for (size_t i = initial_count; i < copy.observations.size(); ++i) {
+        const auto& o = copy.observations[i];
+        Check(excluded.insert(o.point).second && o.right < 0 &&
+                  cv::norm(o.pixel - support[o.point].last_pixel) < .55,
+              "duplicate, excluded or unmeasured monocular pixel");
+      }
+      return added;
+    };
+    TrackingWorkStatistics recent;
+    const int n = run(older, images, summarized, recent, {host.observations[initial_count].point});
+    Check(n > 0 && recent.mature_matches == static_cast<size_t>(n) &&
+              recent.mature_matches <= recent.mature_attempts &&
+              recent.mature_attempts <= recent.mature_candidates &&
+              recent.mature_candidates <= recent.mature_visible &&
+              recent.mature_visible <= recent.mature_projected &&
+              recent.mature_attempts <= 100,
+          "mature projection failed with a compact snapshot");
+    // Perturb the actual pixels while leaving the predicted pose alone.
+    // A method that just reuses the projected centres must fail this check.
+    auto translated = images;
+    translated.left.release();
+    cv::warpAffine(images.left, translated.left, cv::Matx23d(1, 0, 1, 0, 1, 0),
+                   images.left.size());
+    auto probe = before;
+    probe.id = 2;
+    TrackingWorkStatistics offset;
+    Check(matcher.MatchMature(translated, probe, *model, 1., {}, offset) > 0,
+          "a one-pixel innovation was not recovered");
+    for (size_t i = initial_count; i < probe.observations.size(); ++i) {
+      const auto& o = probe.observations[i];
+      const auto measured = summarized[o.point].last_pixel + cv::Point2f(1, 0);
+      Check(cv::norm(o.pixel - measured) < .2, "a prediction passed as a measured pixel");
+    }
+    auto stopped = older;
+    stopped.pose = newest.pose;
+    TrackingWorkStatistics rejected;
+    Check(run(stopped, images, summarized, rejected) == 0 && !rejected.mature_attempts,
+          "stationary views cannot manufacture parallax");
+    auto masked = images;
+    masked.left_mask = cv::Mat(images.left.size(), CV_8UC1, cv::Scalar(0));
+    Check(run(older, masked, summarized, rejected) == 0, "masked reobservation");
+    auto occluded = images;
+    occluded.left = cv::Mat(images.left.size(), CV_8UC1, cv::Scalar(0));
+    Check(run(older, occluded, summarized, rejected) == 0, "projection used without pixels");
+    // Several equal peaks can pass a forward/backward check in a tiled image.
+    auto repeated = images;
+    repeated.left = cv::Mat(images.left.size(), CV_8UC1);
+    for (int y = 0; y < repeated.left.rows; ++y)
+      for (int x = 0; x < repeated.left.cols; ++x)
+        repeated.left.at<uchar>(y, x) = (x % 3 + 3 * (y % 3)) * 28;
+    RecentMapTracker ambiguous(reader.camera(), raw ? reader.model() : nullptr, factory, budget);
+    ambiguous.Remember(repeated.left, newest);
+    auto tiled = before;
+    tiled.id = 2;
+    TrackingWorkStatistics peaks;
+    Check(!ambiguous.MatchMature(repeated, tiled, *model, 1., {}, peaks) &&
+              peaks.mature_attempts > 0,
+          "repeated texture produced an unverified match");
+    TrackingWorkStatistics full;
+    full.map_patch_matches = budget.max_local_additions;
+    Check(!run(older, images, summarized, full) && !full.mature_attempts,
+          "shared addition budget ignored");
+    full = {};
+    full.anchor_attempts = budget.max_local_candidates - 1;
+    full.map_patch_attempts = 1;
+    Check(!run(older, images, summarized, full) && !full.mature_attempts &&
+              matcher.AlignMature(images, shifted, *model, full).empty(),
+          "shared image search budget ignored");
+    Check(!run(older, images, selected, rejected), "single-view point promoted");
+    // The VI cache may keep dormant host pixels beyond the weak-tracking
+    // interval without adding them to the recovery candidate list.
+    auto late = before;
+    late.timestamp += 5000000000LL;
+    late.id = 3;
+    matcher.Remember(images.left, late, true);
+    Check(matcher.Requirements(10).host_frames.empty(), "aged host leaked to pose recovery");
+    TrackingWorkStatistics revisited;
+    Check(matcher.MatchMature(images, late, *model, 1., {}, revisited) > 0 &&
+              revisited.mature_older_matches == revisited.mature_matches,
+          "an older visible keyframe in the snapshot was silently ignored");
+    matcher.Remember(images.left, late);
+    Check(!matcher.MatchMature(images, late, *model, 1., {}, revisited),
+          "disabled history could still use expired pixels");
+  }
   int prepared = 0;
   const auto prepare = [&](StereoFrame& f) {
     ++prepared;

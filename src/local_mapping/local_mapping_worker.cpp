@@ -878,11 +878,10 @@ void LocalMappingWorker::RunCommittedFrame(const EurocPipelineUpdates& c,
                 std::max(0, id - c.config.ba_window * c.config.keyframe_gap));
           });
         });
-  // Only before metric alignment, refine two-view depths and keyframe
-  // rotations with the existing visual solver. Finish on the map owner
-  // before capturing the VI input so no visual job outlives the switch.
-  if (c.vislam && c.config.monocular && keyframe && c.local_ba &&
-      !c.vislam->GravityFromMap()) {
+  // Bootstrap and missing-IMU intervals otherwise have no local solve.
+  // Refine true measured tracks on the owner before taking a VI snapshot.
+  // A rejected, but covered, VI trial must never also run a visual BA.
+  if (c.vislam && keyframe && c.local_ba && c.vislam->NeedsVisualBundle()) {
     auto visual = c.config;
     visual.online_vislam.reset();
     c.local_ba->ScheduleKeyframe(c.backend, c.tracker.optimizer(),

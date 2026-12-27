@@ -123,18 +123,25 @@ std::optional<MetricLoopFit> FitMetricLoop(
 }
 
 void AdvanceMetricCorrection(const CameraPose& target, const Vector3& center,
-                             double dt, CameraPose& applied) {
-  if (!(dt > 0.)) return;
-  dt = std::min(.05, dt);
+                             double dt, CameraPose& applied,
+                             std::optional<double> travel_m) {
+  if (!(dt > 0.) || (travel_m && !(*travel_m > 0.))) return;
+  dt = std::min(travel_m ? .125 : .05, dt);
   const Vector3 start = applied.Transform(center);
   const Vector3 error = target.Transform(center) - start;
   const Eigen::AngleAxisd turn(target.rotation * applied.rotation.transpose());
   // Limit the *change of gauge at the IMU centre*. Limiting just the
   // transform's translation creates large jumps far from the map origin.
-  const double fraction = 1. - std::exp(-dt / .55);
-  const double angle = std::min(.04 * dt, fraction * turn.angle());
+  const double fraction = 1. - std::exp(-dt / (travel_m ? 1.5 : .55));
+  // A vehicle may accept several degrees of heading correction in one
+  // revisit. Spread that change over the travelled baseline as well.
+  const double yaw_limit = travel_m ? std::min(.008 * dt, .001 * *travel_m) : .04 * dt;
+  const double angle = std::min(yaw_limit, fraction * turn.angle());
   applied.rotation = Eigen::AngleAxisd(angle, turn.axis()) * applied.rotation;
-  const double gain = std::min(fraction, .08 * dt / std::max(1.e-12, error.norm()));
+  // Spend at most 2.5% of actual travel on correcting the origin. The
+  // time bound also covers a delayed camera or a large reference change.
+  const double shift = travel_m ? std::min(.4 * dt, .025 * *travel_m) : .08 * dt;
+  const double gain = std::min(fraction, shift / std::max(1.e-12, error.norm()));
   applied.translation = start + gain * error - applied.rotation * center;
 }
 }  // namespace keyframe

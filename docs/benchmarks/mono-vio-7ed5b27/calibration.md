@@ -1,5 +1,7 @@
 # 单目 VIO 标定参考与每次最终估计
 
+**测试日期 2026-12-25 至 2026-12-26**　·　[2026-12-26 测试总报告](../vislam-2026-12-26/report.md)
+
 采用相机到 IMU 的 T_BC，p_B = R_BC p_C + t_BC。下表平移以 mm 表示，四元数按 x、y、z、w 排列。JSON 和 CSV 中的绝对平移单位为 m。每次保留最后一个已提交的标定状态，按轨迹逐帧反算核验。时差按 t_imu = t_cam0 + Δt 记录，表内单位为 ms。
 
 [逐次官方与最终矩阵](metrics/calibration.csv) · [官方来源](metrics/official.json) · [可观测与触限统计](metrics/activity.csv) · [试验结果](report.md)

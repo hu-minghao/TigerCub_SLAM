@@ -57,8 +57,9 @@ int RunEuroc(int argc, char** argv) {
   bool calibrate_camera_imu = false;
   bool gvins = false;
   std::optional<std::string> gnss_map;
+  std::filesystem::path rtk_reference;
   std::optional<std::filesystem::path> backend_config;
-  std::optional<bool> gui, async_history, track_outliers;
+  std::optional<bool> gui, async_history, track_outliers, vehicle_ground;
   std::optional<double> image_rate_hz;
   StereoFolderInput folders;
   std::filesystem::path calibration, imu_root;
@@ -113,7 +114,7 @@ int RunEuroc(int argc, char** argv) {
              "--ba-iterations N --global-iterations N --max-frames N "
              "--no-ba --defer-local-ba --realtime-priority "
              "--no-realtime-priority "
-             "--gui --no-gui "
+             "--gui --no-gui --rtk-reference TUM_FILE "
              "--monocular  Monocular frontend (EuRoC cam0, metric with VI)\n"
              "  --rolling-shutter | --no-rolling-shutter  Gyro row correction\n"
              "  --rs-row-delay-us US --rs-time-offset-ms MS  Prepared image timing\n"
@@ -122,6 +123,7 @@ int RunEuroc(int argc, char** argv) {
              "  --track-ray-threshold-deg DEG --track-ray-window-s SEC\n"
              "  --image-rate-hz HZ  Limit camera inputs on sensor time (0 keeps all)\n"
              "  --track-outliers | --no-track-outliers  Screen gyro-compensated tracks before PnP\n"
+             "  --vehicle-ground | --no-vehicle-ground  Monocular VI road support\n"
              "  --baseline --dense-local-ba "
              "--anchor-tracking --lk-orb-check --no-lk-orb-check --lk-orb-threshold BITS "
              "--multiview --model-multiview --photometric-stereo "
@@ -131,7 +133,8 @@ int RunEuroc(int argc, char** argv) {
              "--stereo-depth-filter --no-stereo-depth-filter "
              "--weak-depth-rescue --no-weak-depth-rescue "
              "--cross-keyframe-association "
-             "--loop-model auto|off|sim3|se3|4dof --compare-loop-models "
+             "--loop-model auto|off|sim3|se3|4dof --compare-loop-models --no-revisits "
+             "--mono-map-matching|--no-mono-map-matching "
              "--history-mode async|sync "
              "--async-loop-keyframe-stride N "
              "--async-loop-max-queue-wait-ms MS --async-pgo-time-ms MS "
@@ -155,7 +158,7 @@ int RunEuroc(int argc, char** argv) {
              "--imu-constant-bias "
              "--visual-sigma PIXELS --imu-stride N --gravity-sigma M_S2 "
              "--imu-noise-scale FACTOR "
-             "--imu-init --imu-stationary --imu-rounds N "
+             "--imu-init --imu-stationary --imu-rounds N --final-policy auto|always|on-loop "
              "--imu-solver auto|sparse|jacobi|cluster|staged|multiview "
              "--support-diagnostics\n";
       return 0;
@@ -315,6 +318,10 @@ int RunEuroc(int argc, char** argv) {
       config.loop_model = ParseLoopModel(value());
     else if (arg == "--compare-loop-models")
       config.compare_loop_models = true;
+    else if (arg == "--no-revisits")
+      config.vi_revisits = false;
+    else if (arg == "--mono-map-matching" || arg == "--no-mono-map-matching")
+      config.mono_map_matching = arg == "--mono-map-matching";
     else if (arg == "--history-mode") {
       const auto mode = value();
       if (mode != "async" && mode != "sync")
@@ -406,6 +413,8 @@ int RunEuroc(int argc, char** argv) {
     }
     else if (arg == "--gnss-map")
       gnss_map = value();
+    else if (arg == "--rtk-reference")
+      rtk_reference = value();
     else if (arg == "--vislam")
       config.online_vislam = PreintegrationMethod::kTangent;
     else if (arg == "--vislam-midpoint")
@@ -418,6 +427,8 @@ int RunEuroc(int argc, char** argv) {
     }
     else if (arg == "--track-outliers" || arg == "--no-track-outliers")
       track_outliers = arg == "--track-outliers";
+    else if (arg == "--vehicle-ground" || arg == "--no-vehicle-ground")
+      vehicle_ground = arg == "--vehicle-ground";
     else if (arg == "--rolling-shutter" || arg == "--no-rolling-shutter")
       config.rolling_shutter = arg == "--rolling-shutter";
     else if (arg == "--rs-row-delay-us")
@@ -459,7 +470,13 @@ int RunEuroc(int argc, char** argv) {
       config.inertial_adjustment = true;
     } else if (arg == "--imu-rounds")
       config.inertial_rounds = std::stoi(value());
-    else if (arg == "--imu-solver")
+    else if (arg == "--final-policy") {
+      const auto choice = value();
+      if (choice == "always") config.vi_final_mode = ViFinalMode::kAlways;
+      else if (choice == "auto") config.vi_final_mode = ViFinalMode::kAuto;
+      else if (choice == "on-loop") config.vi_final_mode = ViFinalMode::kOnLoop;
+      else throw std::invalid_argument("Expected --final-policy auto, always or on-loop");
+    } else if (arg == "--imu-solver")
       config.inertial_solver = value();
     else if (arg == "--imu-stride")
       config.inertial_stride = std::stoi(value());
@@ -552,9 +569,20 @@ int RunEuroc(int argc, char** argv) {
   if (async_history) config.async_history = *async_history;
   if (image_rate_hz) config.image_rate_hz = *image_rate_hz;
   if (track_outliers) config.track_outliers = *track_outliers;
+  if (vehicle_ground) config.vehicle_ground = *vehicle_ground;
   if (accel_noise_override) config.imu_noise_scale = *accel_noise_override;
   if (offset_override) config.camera_imu_offset_s = *offset_override;
   config = ValidateStereoPipelineConfig(config);
+  if (!config.vi_revisits && !config.online_vislam)
+    throw std::invalid_argument("--no-revisits requires online VISLAM");
+  if (!rtk_reference.empty()) {
+    if (!gui.value_or(folder_mode) || !config.online_vislam || config.gnss_mode != GnssMode::kOff ||
+        !(config.monocular || config.multiview_odometry))
+      throw std::invalid_argument("--rtk-reference needs a VI map in --gui without GNSS fusion");
+    if (std::filesystem::is_directory(rtk_reference)) rtk_reference /= "rtk_trj.txt";
+    if (!std::filesystem::is_regular_file(rtk_reference))
+      throw std::invalid_argument("Cannot read RTK position reference " + rtk_reference.string());
+  }
   if (gnss_map) {
     if (!gui.value_or(folder_mode) || config.gnss_mode == GnssMode::kOff)
       throw std::invalid_argument("--gnss-map requires --gui and GNSS positioning");
@@ -634,6 +662,15 @@ int RunEuroc(int argc, char** argv) {
               << " track_ray_check=" << (*config.track_ray_check ? "true" : "false")
               << " image_rate_hz=" << config.image_rate_hz
               << " track_outliers=" << (config.track_outliers ? "true" : "false")
+              << " vehicle_motion=" << (config.vehicle_motion ? "true" : "false")
+              << " vehicle_ground=" << (config.vehicle_ground ? "true" : "false")
+              << " vehicle_velocity=" << (config.vehicle_velocity ? "true" : "false")
+              << " imu_offset_s=" << config.camera_imu_offset_s
+              << " mono_stationary_start=" << (config.mono_stationary_start ? "true" : "false")
+              << " gravity_magnitude=" << config.gravity_magnitude
+              << " vi_final_policy=" << config.ViFinalPolicy()
+              << " vi_revisits=" << (config.vi_revisits ? "true" : "false")
+              << " mono_map_matching=" << (config.MonoMapMatching() ? "true" : "false")
               << '\n';
     return 0;
   }
@@ -641,7 +678,7 @@ int RunEuroc(int argc, char** argv) {
   if (gui.value_or(folder_mode))
     return RunStereoWindow(argc, argv, dataset, output, config, sequence,
                            log_level, pose_every, autoplay, exit_on_finish,
-                           gnss_map.value_or("auto"));
+                           gnss_map.value_or("auto"), rtk_reference);
 #endif
   PipelineHooks hooks;
   hooks.offline_imu = offline_imu;

@@ -186,6 +186,33 @@ void MixedPhysicalModels(const std::filesystem::path& root) {
   Check(rejected, "rectified mixed-family rejection must remain");
 }
 
+void IndexedMono8(const std::filesystem::path& root) {
+  using namespace keyframe;
+  WriteCamera(root, 0, "radial-tangential");
+  // Two ROS Image payloads separated by other records. The reader may
+  // seek backwards when the place graph requests an old exposure.
+  const auto index = root / "cam0/data.csv";
+  const auto file = root / "cam0/data.mono8";
+  const std::string a(640 * 480, 'a'), b(640 * 480, 'b');
+  std::ofstream(file, std::ios::binary) << "abc" << a << "other" << b;
+  std::ofstream(index) << "1000000000,mono8:3\n1100000000,mono8:307208\n";
+  StereoSequence input(root, StereoImageMode::kRawModel, true);
+  Check(input.timestamps().size() == 2 && input.Read(1).left.at<uchar>(479, 639) == 'b' &&
+            input.Read(0).left.at<uchar>(0, 0) == 'a' && input.Read(0).right.empty(),
+        "indexed mono8 must preserve offsets and random access");
+  for (const auto* invalid : {"-1", "+1", "9x", "307209", "18446744073709551615"}) {
+    std::ofstream(index) << "1000000000,mono8:" << invalid << '\n';
+    bool rejected = false;
+    try {
+      StereoSequence bad(root, StereoImageMode::kRawModel, true);
+      bad.Read(0);
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    Check(rejected, "bad or truncated mono8 offset");
+  }
+}
+
 }  // namespace
 int main(int argc, char** argv) {
   try {
@@ -193,6 +220,7 @@ int main(int argc, char** argv) {
     RateLimit();
     RawInput(argv[1]);
     MixedPhysicalModels(std::filesystem::path(argv[1]) / "mixed");
+    IndexedMono8(std::filesystem::path(argv[1]) / "mono8");
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

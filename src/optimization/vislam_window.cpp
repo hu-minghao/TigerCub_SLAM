@@ -16,6 +16,7 @@
 #include "vislam_factors.h"
 #include "vislam_gnss.h"
 #include "vislam_inverse_depth.h"
+#include "vislam_vehicle.h"
 
 namespace keyframe::inertial {
 const Preintegration& ImuEdgeCache::Get(const std::vector<ImuSample>& samples,
@@ -179,14 +180,17 @@ ceres::CostFunction* StoppedCost() {
 
 std::optional<CameraPose> VislamWindow::AlignGravity(
     const ImuNoise& noise, PreintegrationMethod method,
-    const std::optional<Vector3>& measured_gravity) {
+    const std::optional<Vector3>& measured_gravity,
+    const std::optional<Vector3>& initial_velocity) {
   if (frames.size() < 4 || prior) return std::nullopt;
-  if (measured_gravity) {
+  if (initial_velocity && (!measured_gravity || !initial_velocity->allFinite()))
+    return std::nullopt;
+  if (measured_gravity && !initial_velocity) {
     const Vector3 g = *measured_gravity;
-    if (!g.allFinite() || std::abs(g.norm() - 9.81) > 1.5) return std::nullopt;
+    if (!g.allFinite() || std::abs(g.norm() - gravity_magnitude) > 1.5) return std::nullopt;
     const Vector3 origin = frames.front().state.Position();
     const Matrix3 rotation =
-        Eigen::Quaterniond::FromTwoVectors(g, Gravity()).toRotationMatrix();
+        Eigen::Quaterniond::FromTwoVectors(g, LocalGravity()).toRotationMatrix();
     const CameraPose aligned{rotation, -rotation * origin};
     for (auto& f : frames) {
       f.state.SetPose(rotation * f.state.Rotation(),
@@ -216,18 +220,18 @@ std::optional<CameraPose> VislamWindow::AlignGravity(
     frames[i].state.Velocity() = dv;
   }
   const Eigen::MatrixXd estimate = design.colPivHouseholderQr().solve(rhs);
-  const Vector3 g = estimate.row(1).transpose();
-  if (!g.allFinite() || std::abs(g.norm() - 9.81) > 1.5) return std::nullopt;
+  const Vector3 g = measured_gravity.value_or(estimate.row(1).transpose());
+  if (!g.allFinite() || std::abs(g.norm() - gravity_magnitude) > 1.5) return std::nullopt;
   const Matrix3 rotation =
-      Eigen::Quaterniond::FromTwoVectors(g, Gravity()).toRotationMatrix();
+      Eigen::Quaterniond::FromTwoVectors(g, LocalGravity()).toRotationMatrix();
   const CameraPose aligned{rotation, -rotation * origin};
-  const Vector3 v0 = estimate.row(0).transpose();
+  const Vector3 v0 = initial_velocity.value_or(estimate.row(0).transpose());
   for (size_t i = 0; i < frames.size(); ++i) {
     auto& f = frames[i];
     f.state.SetPose(rotation * f.state.Rotation(),
                     aligned.Transform(f.state.Position()));
     f.state.Velocity() = rotation * (v0 + f.state.Velocity()) +
-                         (i ? design(i - 1, 0) : 0.) * Gravity();
+                         (i ? design(i - 1, 0) : 0.) * LocalGravity();
     f.visual.reference = f.state;
     // Right rotation increments are body-local and need no transport.
     f.visual.root.rightCols<3>() *= rotation.transpose();
@@ -432,6 +436,8 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
     order->AddElementToGroup(pose, mono ? 1 + 2 * i : 1);
     if (i >= compact) {
       problem.AddParameterBlock(pose + 6, 9);
+      if (geometry && geometry->rest_bias)
+        BoundRestBias(problem, pose + 6, *geometry->rest_bias);
       order->AddElementToGroup(pose + 6, mono ? 2 + 2 * i : 1);
     }
   }
@@ -490,7 +496,7 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
     previous_prior.push_back(problem.AddResidualBlock(
         new ceres::NormalPrior(root, center), nullptr, first + 6));
   }
-  Vector3 gravity = Gravity();
+  Vector3 gravity = LocalGravity();
   problem.AddParameterBlock(gravity.data(), 3);
   problem.SetParameterBlockConstant(gravity.data());
   order->AddElementToGroup(gravity.data(), 1);
@@ -507,10 +513,25 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
       if (!f.from_previous.empty()) return false;
       continue;
     }
-    if (f.stationary)
-      motion[i].stationary = problem.AddResidualBlock(
+    if (f.stationary) {
+      motion[i].velocity = problem.AddResidualBlock(
           StoppedCost(),
           new ceres::HuberLoss(2.), f.state.pose.data() + 6);
+    } else if (f.ground_velocity) {
+      motion[i].velocity = AddGroundVelocity(problem, f.state, *f.ground_velocity);
+      ++stats.vehicle_factors;
+    } else if (vehicle_velocity) {
+      if (f.from_previous.size() >= 2) {
+        const auto& end = f.from_previous.back();
+        const double dt = (end.timestamp - f.from_previous.front().timestamp) * 1.e-9;
+        if (dt > 0.) f.vehicle = WindowFrame::VehicleSample{end.gyro, dt};
+      }
+      if (f.vehicle) {
+        motion[i].velocity = AddVehicleVelocity(problem, f.state, *vehicle_velocity,
+                                                f.vehicle->gyro, f.vehicle->dt, gyro_response);
+        ++stats.vehicle_factors;
+      }
+    }
     if (!i || (f.from_previous.empty() && prior && i < prior->ids.size()))
       continue;
     if (i == compact || f.from_previous.empty()) return false;
@@ -527,7 +548,7 @@ bool VislamWindow::Solve(const ImuNoise& noise, PreintegrationMethod method,
       ++stats.integrated;
     if (clean_start && prior && geometry && i + 1 == frames.size() &&
         delta.dt <= .1 && (delta.bias - previous.BiasValues()).isZero()) {
-      const auto predicted = Propagate(previous, delta, Gravity());
+      const auto predicted = Propagate(previous, delta, LocalGravity());
       stats.warm = (predicted.Position() - f.state.Position()).norm() < .025 &&
                    Eigen::AngleAxisd(predicted.Rotation().transpose() *
                                      f.state.Rotation())

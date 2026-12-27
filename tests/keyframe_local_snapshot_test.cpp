@@ -225,6 +225,56 @@ void HealthyHistoryWindow() {
             !snapshot->statistics().truncated,
         "normal recent history window misclassified as truncation");
 }
+void ProtectedBaselineAndSupport() {
+  Fixture f(15, 40);
+  f.frames[14].keyframe = f.frames[13].keyframe = false;
+  f.keyframes.resize(13);
+  TrackingBudget budget;
+  budget.max_frames = 5;
+  SnapshotRequirements requests;
+  requests.host_frames = {12, 11};
+  auto ordinary = BuildLocalMapSnapshot(f.Read(), f.token, requests, budget, *f.factory);
+  Check(ordinary->FindFrame(10) && !ordinary->FindFrame(2),
+        "legacy snapshot must keep the chronological tail");
+  requests.summarize_keyframes = true;
+  requests.baseline_frame = 2;
+  requests.baseline_partner = 12;
+  auto selected = BuildLocalMapSnapshot(f.Read(), f.token, requests, budget, *f.factory);
+  Check(selected->frames().size() == 5 && selected->frames()[0].id == 13 &&
+            selected->frames()[1].id == 14 && selected->FindFrame(12) &&
+            selected->FindFrame(11) && selected->FindFrame(2) &&
+            !selected->FindFrame(10) && !selected->statistics().truncated,
+        "loss of baseline in a long run of recent keyframes");
+  const auto* p = selected->FindPoint(0);
+  Check(p && p->first_keyframe == 2 && p->last_keyframe == 12 &&
+            p->first_pixel == f.frames[2].observations[0].pixel &&
+            p->last_pixel == f.frames[12].observations[0].pixel,
+        "temporal order or ordinary frames corrupted keyframe evidence");
+  auto aliased = BuildLocalMapSnapshot(f.Read(), f.token, requests, budget, *f.factory,
+                                        [](int id) { return id == 0 ? 40 : id; });
+  Check(aliased->FindPoint(40)->first_keyframe == 2 &&
+            aliased->FindPoint(40)->last_keyframe == 12 &&
+            aliased->FindPoint(0)->first_keyframe == -1,
+        "evidence must belong to the canonical landmark");
+  f.frames[2].status = "imu_bridge";
+  f.frames[11].status = "imu_supported";
+  auto predicted = BuildLocalMapSnapshot(f.Read(), f.token, requests, budget, *f.factory);
+  Check(predicted->FindPoint(0)->first_keyframe == 12 &&
+            predicted->FindPoint(0)->last_keyframe == 12,
+        "prediction-only or sparse IMU frames were counted as keyframe evidence");
+  requests.baseline_frame = 1000;
+  requests.baseline_partner = 14;
+  auto stale = BuildLocalMapSnapshot(f.Read(), f.token, requests, budget, *f.factory);
+  Check(stale->FindFrame(10) && !stale->statistics().truncated,
+        "stale or ordinary baseline must not degrade a fresh snapshot");
+  requests.baseline_frame = 2;
+  budget.max_frames = 2;
+  requests.host_frames.clear();
+  auto tiny = BuildLocalMapSnapshot(f.Read(), f.token, requests, budget, *f.factory);
+  Check(tiny->frames().size() == 2 && !tiny->statistics().truncated &&
+            tiny->FindPoint(0)->first_keyframe == -1,
+        "an optional baseline exceeded the mandatory pair budget");
+}
 // Unlimited archive scans, duplicate requests, or alias half-pairs break caps.
 void BoundedSelectionAndGrid() {
   Fixture f(6, 4000);
@@ -339,6 +389,7 @@ int main() {
     AliasesAndOwnerIsolation();
     PreviousPosesAndBootstrap();
     HealthyHistoryWindow();
+    ProtectedBaselineAndSupport();
     BoundedSelectionAndGrid();
     InvalidBudgetsAndContext();
     return 0;

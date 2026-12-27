@@ -296,6 +296,8 @@ add_test(NAME extra_online_worker COMMAND extra_online_worker_test)
 set_tests_properties(extra_online_worker PROPERTIES TIMEOUT 10)
 vslam_test(extra_metric_loop_geometry_test keyframe_metric_loop_geometry_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_metric_loop_geometry COMMAND extra_metric_loop_geometry_test)
+vslam_test(extra_vi_map_test vi_map_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_vi_map COMMAND extra_vi_map_test)
 vslam_test(extra_metric_loop_test keyframe_metric_loop_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_metric_loop COMMAND extra_metric_loop_test)
 vslam_test(extra_async_loop_graph_test keyframe_async_loop_graph_test.cpp tiger_vslam_stereo)
@@ -317,10 +319,18 @@ add_test(NAME extra_vislam_repeats COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/compare_vislam_repeats_test.py")
 add_test(NAME extra_vislam_runtime_report COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/vislam_runtime_report_test.py")
+add_test(NAME extra_vislam_rtk COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/evaluate_rtk_vislam_test.py")
 add_test(NAME extra_tumvi_adapter COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/prepare_tumvi_mav0_test.py")
 add_test(NAME extra_kitti_vio_adapter COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/prepare_kitti_vio_test.py")
+add_test(NAME extra_vins_mono_adapter COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/prepare_vins_mono_test.py")
+if(VSLAM_ENABLE_FBOW)
+  set_tests_properties(extra_vins_mono_adapter PROPERTIES
+    ENVIRONMENT "TIGER_VSLAM_BIN=$<TARGET_FILE:tiger_vslam>")
+endif()
 add_test(NAME extra_gnss_map_adapter COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/gnss_map_test.py")
 add_test(NAME extra_worldcode_adapter COMMAND ${Python3_EXECUTABLE}
@@ -342,6 +352,17 @@ if(VSLAM_ENABLE_ROS)
   set_tests_properties(extra_gnss_ros PROPERTIES TIMEOUT 30)
 endif()
 vslam_test(extra_vislam_test keyframe_vislam_test.cpp tiger_vslam_stereo)
+vslam_test(extra_mono_rest_start_test mono_rest_start_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_mono_rest_start COMMAND extra_mono_rest_start_test "${test_output}/mono_rest")
+vslam_test(extra_ground_flow_test ground_flow_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_ground_flow COMMAND extra_ground_flow_test "${test_output}/ground_flow")
+vslam_test(extra_vehicle_vislam_test vehicle_vislam_test.cpp tiger_vslam_stereo)
+if(VSLAM_ENABLE_FBOW)
+  add_test(NAME extra_vehicle_vislam COMMAND extra_vehicle_vislam_test "${test_output}/vehicle_vi"
+    "${PROJECT_SOURCE_DIR}/data/vocabulary/orb_vocab.fbow")
+else()
+  add_test(NAME extra_vehicle_vislam COMMAND extra_vehicle_vislam_test "${test_output}/vehicle_vi")
+endif()
 target_sources(extra_vislam_test PRIVATE vislam_window_test.cpp)
 add_test(NAME extra_vislam COMMAND extra_vislam_test "${test_output}/vislam")
 if(VSLAM_ENABLE_FBOW)
@@ -367,6 +388,8 @@ if(VSLAM_ENABLE_FBOW)
     "${PROJECT_SOURCE_DIR}/data/adapters/kitti00/mav0" "${test_output}/config_only")
   set_tests_properties(extra_kitti00_vio_config PROPERTIES
     PASS_REGULAR_EXPRESSION "camera=mono image_mode=rectified multiview_odometry=false imu_solver=off loop_model=off async_history=false")
+  add_test(NAME extra_vehicle_config COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/vehicle_cli_test.py" $<TARGET_FILE:tiger_vslam>)
   add_test(NAME extra_worldcode_vio_config COMMAND ${CMAKE_COMMAND} -E env
     "TIGER_VSLAM_BIN=$<TARGET_FILE:tiger_vslam>"
     "${PROJECT_SOURCE_DIR}/scripts/run_vislam_accuracy.sh" --monocular --check-config

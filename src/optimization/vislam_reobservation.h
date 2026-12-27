@@ -87,6 +87,6 @@ void AlignTracks(const StereoSequence& reader, std::vector<StereoFrame>& views,
 void RefindTracks(const StereoSequence& reader, std::vector<StereoFrame>& views,
                   const std::vector<Landmark>& points, double scale,
                   const std::function<void()>& checkpoint,
-                  ReobservationStats& stats);
+                  ReobservationStats& stats, bool allow_revisits = true);
 }  // namespace keyframe::inertial
 #endif

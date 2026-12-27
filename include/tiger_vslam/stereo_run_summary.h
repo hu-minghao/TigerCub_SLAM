@@ -38,6 +38,8 @@ struct StereoRunSummaryContext {
   double imu_metric_scale = 1.;
   bool synchronized_replay_mapping = false;
   const MetricLoopStats* metric_loops = nullptr;
+  bool vi_final_executed = false;
+  double vi_final_ground_height_m = 0.;
 };
 
 void WriteStereoRunSummary(const std::filesystem::path& output,

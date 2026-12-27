@@ -15,11 +15,12 @@ class MetricLoopOrigin {
     origin_ = target_ = applied_;
   }
   void SetTarget(const CameraPose& pose) { target_ = Compose(origin_, pose); }
-  void Advance(const Vector3& pivot, double dt) {
-    AdvanceMetricCorrection(target_, pivot, dt, applied_);
+  void Advance(const Vector3& pivot, double dt, std::optional<double> travel_m = {}) {
+    AdvanceMetricCorrection(target_, pivot, dt, applied_, travel_m);
   }
   const CameraPose& Applied() const { return applied_; }
   const CameraPose& Target() const { return target_; }
+  const CameraPose& Origin() const { return origin_; }
 
  private:
   CameraPose origin_, target_, applied_;

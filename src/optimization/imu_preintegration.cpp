@@ -92,7 +92,7 @@ Preintegration Integrate(const std::vector<ImuSample>& samples,
   Joint p = Joint::Zero();
   for (size_t i = 1; i < samples.size(); ++i) {
     const double dt = (samples[i].timestamp - samples[i - 1].timestamp) * 1e-9;
-    if (dt <= 0 || dt > .02)
+    if (!samples[i].Follows(samples[i - 1].timestamp))
       throw std::runtime_error("IMU gap or unordered preintegration samples");
     const Vector3 rate =
         .5 * (samples[i - 1].gyro + samples[i].gyro) - bias.head<3>();
@@ -169,7 +169,7 @@ Preintegration Tangent(const std::vector<ImuSample>& samples,
   Joint p = Joint::Zero();
   for (size_t i = 1; i < samples.size(); ++i) {
     const double dt = (samples[i].timestamp - samples[i - 1].timestamp) * 1e-9;
-    if (dt <= 0 || dt > .02)
+    if (!samples[i].Follows(samples[i - 1].timestamp))
       throw std::runtime_error("IMU gap or unordered samples");
     const Vector3 rate =
         .5 * (samples[i].gyro + samples[i - 1].gyro) - bias.head<3>();

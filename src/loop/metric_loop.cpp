@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <initializer_list>
+#include <opencv2/calib3d.hpp>
 
 #include "../optimization/vislam_projection.h"
 #include "../optimization/vislam_reobservation.h"
@@ -32,6 +33,9 @@ double Angle(const Matrix3& rotation) {
 struct View {
   int id;
   int64_t timestamp;
+  uint64_t map_epoch = 0, segment = 0;
+  bool bootstrap = false;
+  double travel = 0.;
   CameraPose original, world_from_body, body_from_camera;
   std::vector<MetricRefit> refits;
   std::vector<Observation> pixels;
@@ -46,6 +50,7 @@ struct Proposal {
   LoopEvent event;
   Clock::time_point queued;
   bool refit = false;
+  std::shared_ptr<const ViMapSolution> solution;
 };
 
 struct Evidence {
@@ -62,9 +67,45 @@ bool Distinct(const View& a, const View& b) {
 
 // Absolute transforms, all expressed in the same *uncorrected* metric
 // odometry frame. A yaw update must not be tested at the distant origin.
-bool Agree(const CameraPose& a, const CameraPose& b, const Vector3& pivot) {
-  return (a.Transform(pivot) - b.Transform(pivot)).norm() < .045 &&
-         Angle(a.rotation * b.rotation.transpose()) < .012;
+bool Agree(const CameraPose& a, const CameraPose& b, const Vector3& pivot,
+           bool vehicle) {
+  return (a.Transform(pivot) - b.Transform(pivot)).norm() < (vehicle ? .6 : .045) &&
+         Angle(a.rotation * b.rotation.transpose()) < (vehicle ? .025 : .012);
+}
+
+// At road distances the accumulated drift can be many pixels even for
+// identical views. Estimate a fresh pose from calibrated image matches.
+// RANSAC only seeds the projection-model fit, whose support is checked
+// against the original correspondences, including the rejected samples.
+std::optional<CameraPose> RoadPose(const inertial::ViewProjection& camera,
+                                   const View& host,
+                                   const std::vector<Observation>& pixels) {
+  std::vector<cv::Point3d> xyz;
+  std::vector<cv::Point2d> uv;
+  for (const auto& match : pixels) {
+    Vector3 ray;
+    if (!camera.Bearing(match.pixel, ray) || ray.z() < .2) continue;
+    const auto& p = host.points[match.point].position;
+    xyz.emplace_back(p.x(), p.y(), p.z());
+    uv.emplace_back(ray.x() / ray.z(), ray.y() / ray.z());
+  }
+  if (xyz.size() < 14) return {};
+  cv::Vec3d w, t;
+  std::vector<int> inliers;
+  const double focal = std::sqrt(camera.nominal().fx * camera.nominal().fy);
+  if (!(focal > 0.) ||
+      !cv::solvePnPRansac(xyz, uv, cv::Matx33d::eye(), cv::noArray(), w, t,
+                          false, 80, 2.5 / focal, .995, inliers, cv::SOLVEPNP_EPNP) ||
+      inliers.size() < 14) return {};
+  cv::Matx33d r;
+  cv::Rodrigues(w, r);
+  CameraPose seed;
+  for (int i = 0; i < 3; ++i) {
+    seed.translation[i] = t[i];
+    for (int j = 0; j < 3; ++j) seed.rotation(i, j) = r(i, j);
+  }
+  if (!seed.rotation.allFinite() || !seed.translation.allFinite()) return {};
+  return seed;
 }
 
 class Graph {
@@ -85,19 +126,21 @@ class Graph {
     const auto start = Clock::now();
     const double wait = Elapsed(view.queued);
     ++stats.processed;
-    if (segment_ != segment) {
-      segment_ = segment;
+    view.segment = segment;
+    if (!views_.empty() && view.map_epoch != views_.back().map_epoch) {
       index_.Clear();
       views_.clear();
       edges_.clear();
       visits_.clear();
       poses_.clear();
       alternatives_.clear();
+      global_from_local_ = alternative_ = {};
+    }
+    if (views_.empty() || views_.back().segment != segment) {
       active_since_.reset();
       recent_.clear();
       last_.reset();
       revision_target_.reset();
-      global_from_local_ = alternative_ = {};
     }
     const auto id = view.id;
     const auto stamp = view.timestamp;
@@ -114,15 +157,18 @@ class Graph {
         view.refits.front().timestamp <= *last_ &&
         view.refits.back().timestamp >= *last_ + 249999000;
     const auto refreshed = Refresh(std::move(view.refits));
+    if (current)
+      view.travel = views_.back().travel +
+                    (view.world_from_body.translation -
+                     views_.back().world_from_body.translation).norm();
     alternative_solved_ = false;
     const auto words = Words(view, current);
-    const auto candidates = Candidates(view, words);
+    const auto candidates = view.bootstrap ? std::vector<LoopPlace>{} : Candidates(view, words);
     index_.Insert(id, current, stamp, words);
     if (current) {
       const auto motion = Compose(Inverse(views_.back().world_from_body),
                                   view.world_from_body);
-      const double dt = 1.e-9 * (stamp - views_.back().timestamp);
-      const auto sigma = MetricOdometryNoise(dt, motion);
+      const auto sigma = Noise(views_.back(), view, motion);
       edges_.push_back({current - 1, current, motion, sigma.first, sigma.second});
     }
     poses_.push_back(Inverse(Compose(global_from_local_, view.world_from_body)));
@@ -152,7 +198,8 @@ class Graph {
               return Distinct(views_[e.edge.from], views_[hit->edge.from]) &&
                      Distinct(views_[e.edge.to], views_[current]) &&
                      Agree(e.correction, hit->correction,
-                           views_[current].world_from_body.translation);
+                           views_[current].world_from_body.translation,
+                           config_.vehicle_motion);
             });
         if (support != recent_.rend()) {
           const auto begin = Clock::now();
@@ -197,7 +244,37 @@ class Graph {
 
   MetricLoopStats stats;
 
+  std::vector<StereoPoseGraphEdge> VerifiedLoops(uint64_t epoch) const {
+    std::vector<StereoPoseGraphEdge> result;
+    if (views_.empty() || views_.back().map_epoch != epoch) return result;
+    for (auto edge : edges_) {
+      if (!edge.loop) continue;
+      edge.from = views_.at(edge.from).id;
+      edge.to = views_.at(edge.to).id;
+      result.push_back(edge);
+    }
+    return result;
+  }
+
  private:
+  std::pair<double, double> Noise(const View& a, const View& b,
+                                  const CameraPose& motion) const {
+    const double dt = (b.timestamp - a.timestamp) * 1.e-9;
+    if (!config_.vehicle_motion) return MetricOdometryNoise(dt, motion);
+    const double d = motion.translation.norm();
+    // Across an IMU outage this is only the visual displacement in the
+    // continuous map. No velocity, bias or preintegration spans this edge.
+    if (a.segment != b.segment)
+      return {std::hypot(.25 * std::sqrt(dt), .08 * d), .008 * std::sqrt(dt)};
+    return {std::hypot(.02 * std::sqrt(dt), .03 * std::sqrt(d)),
+            std::hypot(.001 * std::sqrt(dt), .002 * std::sqrt(Angle(motion.rotation)))};
+  }
+
+  double DriftLimit(const View& a, const View& b) const {
+    return config_.vehicle_motion ? std::min(100., 5. + .08 * (b.travel - a.travel))
+                                  : .65;
+  }
+
   size_t Refresh(std::vector<MetricRefit> refits) {
     if (refits.empty()) return 0;
     active_since_ = refits.front().timestamp;
@@ -224,8 +301,7 @@ class Graph {
       if (e->to < start) break;
       e->measurement = Compose(Inverse(views_[e->from].world_from_body),
                                views_[e->to].world_from_body);
-      const double dt = 1.e-9 * (views_[e->to].timestamp - views_[e->from].timestamp);
-      const auto sigma = MetricOdometryNoise(dt, e->measurement);
+      const auto sigma = Noise(views_[e->from], views_[e->to], e->measurement);
       e->translation_sigma_m = sigma.first;
       e->rotation_sigma_rad = sigma.second;
     }
@@ -255,6 +331,12 @@ class Graph {
       if (active_since_ && host.timestamp >= *active_since_) continue;
       const auto delta = Compose(Inverse(host.Camera()), target.Camera());
       const double angle = Angle(delta.rotation);
+      if (config_.vehicle_motion) {
+        const double radius = DriftLimit(host, target) + .35 * host.depth;
+        if (angle > .45 || delta.translation.norm() > radius) continue;
+        ranked.emplace_back(-p.score + .015 * angle + .004 * delta.translation.norm() / radius, p);
+        continue;
+      }
       const double base = delta.translation.norm() / std::max(.5, host.depth);
       if (angle > .55 || base > .55) continue;
       ranked.emplace_back(angle + 1.5 * base - .2 * p.score, p);
@@ -278,10 +360,13 @@ class Graph {
   std::optional<Evidence> Verify(const LoopPlace& place, int current) {
     const auto& host = views_[place.ordinal];
     const auto& target = views_[current];
-    const auto predicted = Compose(Inverse(target.Camera()), host.Camera());
+    const bool vehicle = config_.vehicle_motion;
+    const auto predicted = vehicle ? CameraPose{} : Compose(Inverse(target.Camera()), host.Camera());
     const auto pixels = patches_.LoopPixels(host.id, target.id, predicted,
                                             host.pixels, host.points);
-    auto forward = FitMetricLoop(camera_, predicted, host.points, pixels);
+    const auto seed = vehicle ? RoadPose(camera_, host, pixels) : std::optional<CameraPose>(predicted);
+    if (!seed) return {};
+    auto forward = FitMetricLoop(camera_, *seed, host.points, pixels);
     if (!forward) return {};
     auto relative = forward->target_from_host;
     const auto back = patches_.LoopPixels(target.id, host.id, Inverse(relative),
@@ -291,7 +376,7 @@ class Graph {
     double angle_sigma = forward->rotation_sigma_rad;
     if (reverse) {
       const auto cycle = Compose(relative, reverse->target_from_host);
-      if (cycle.translation.norm() > .05 || Angle(cycle.rotation) > .012)
+      if (cycle.translation.norm() > (vehicle ? .3 : .05) || Angle(cycle.rotation) > .012)
         return {};
       // The two directions share pixels and map geometry. Keep the less
       // certain estimate and use the cycle disagreement as a depth check.
@@ -315,7 +400,8 @@ class Graph {
     const auto correction = Compose(desired, Inverse(target.world_from_body));
     const double shift = (desired.translation - target.world_from_body.translation).norm();
     const double turn = Angle(correction.rotation);
-    if (shift > .65 || turn > .12 || correction.rotation(2, 2) < std::cos(.02))
+    if (shift > DriftLimit(host, target) || turn > (vehicle ? .35 : .12) ||
+        correction.rotation(2, 2) < std::cos(vehicle ? .065 : .02))
       return {};
     Evidence hit;
     hit.correction = correction;
@@ -345,7 +431,8 @@ class Graph {
     const double uncertainty = std::sqrt(2.) * (reverse ? 1. : 1.6);
     // Pose covariance assumes fixed XYZ. Include an independent floor
     // for the local map and the common pixel-alignment uncertainty.
-    const double map_sigma = (config_.monocular ? .027 : .018) * coverage;
+    const double map_sigma = (vehicle ? (config_.monocular ? .12 : .07) :
+                                        (config_.monocular ? .027 : .018)) * coverage;
     hit.edge = {place.ordinal, current, measured,
                 uncertainty * std::hypot(map_sigma, position_sigma),
                 uncertainty * std::hypot(.003 * coverage, angle_sigma), true};
@@ -396,15 +483,25 @@ class Graph {
     for (const auto& edge : additions) {
       const auto fitted = Compose(result.poses[edge.from], Inverse(result.poses[edge.to]));
       const auto error = Compose(Inverse(edge.measurement), fitted);
+      double angle = Angle(error.rotation);
+      if (config_.vehicle_motion && ResolveLoopModel(config_) == LoopModel::kGravity4DoF) {
+        // Use the same gravity projection as the graph. Tilt already
+        // passed its separate visual check and cannot change in 4 DoF.
+        const Matrix3 d = result.poses[edge.from].rotation.transpose() *
+                          edge.measurement.rotation * result.poses[edge.to].rotation;
+        angle = std::abs(std::atan2(d(1, 0) - d(0, 1), d(0, 0) + d(1, 1)));
+      }
       if (error.translation.norm() > 5. * edge.translation_sigma_m ||
-          Angle(error.rotation) > 5. * edge.rotation_sigma_rad) return {};
+          angle > 5. * edge.rotation_sigma_rad) return {};
     }
     const auto& last = views_.back();
     const auto global = Compose(Inverse(result.poses.back()), Inverse(last.world_from_body));
     const auto& pivot = last.world_from_body.translation;
     const double shift = (global.Transform(pivot) - global_from_local_.Transform(pivot)).norm();
     const double turn = Angle(global.rotation * global_from_local_.rotation.transpose());
-    if (shift > .45 || turn > .1) return {};
+    if (config_.vehicle_motion) {
+      if (shift > DriftLimit(views_.front(), last) || turn > .35) return {};
+    } else if (shift > .45 || turn > .1) return {};
     if (refit) {
       event.correction_m = shift;
       event.correction_rad = turn;
@@ -430,7 +527,15 @@ class Graph {
       event.reason = event.constraint.reason = "metric_loop_verified";
     }
     event.enqueue_to_ready_ms = Elapsed(last.queued);
-    return Proposal{global, alternative_, event, last.queued, refit};
+    auto solution = std::make_shared<ViMapSolution>();
+    solution->knots.reserve(views_.size());
+    for (size_t i = 0; i < views_.size(); ++i) {
+      // Refresh can replace world_from_body. Relate each solved node
+      // to its *first* raw pose so a later refit replaces the last one.
+      solution->knots.push_back({views_[i].timestamp,
+          Compose(Inverse(poses_[i]), Inverse(views_[i].original))});
+    }
+    return Proposal{global, alternative_, event, last.queued, refit, std::move(solution)};
   }
 
   const StereoConfig& config_;
@@ -448,7 +553,6 @@ class Graph {
   std::optional<int> revision_target_;
   CameraPose global_from_local_, alternative_;
   bool alternative_solved_ = false;
-  uint64_t segment_ = 0;
 };
 }  // namespace
 
@@ -456,20 +560,39 @@ struct MetricLoopSession::Impl {
   const StereoConfig& config;
   inertial::ViewProjection camera;
   Graph graph;
+  std::vector<StereoPoseGraphEdge> verified;
   MetricLoopStats stats;
   std::optional<LoopEvent> event;
   MetricLoopOrigin primary, alternative;
+  std::shared_ptr<const ViMapSolution> solution;
   std::optional<int64_t> previous, selected;
+  Vector3 previous_center = Vector3::Zero();
   int ordinal = 0;
+  uint64_t map_epoch = 0;
   std::ofstream log;
-  OnlineWorker<View, Proposal> worker;
+  // The initialization sweep is a single bounded request. Submitting
+  // each keyframe separately would evict most of the departure views.
+  std::vector<View> startup;
+  struct Request {
+    std::vector<View> startup;
+    std::optional<View> live;
+  };
+  OnlineWorker<Request, Proposal> worker;
+
+  void Submit(std::optional<View> live = {}) {
+    if (startup.empty() && !live) return;
+    stats.submitted += startup.size() + live.has_value();
+    worker.Submit({std::exchange(startup, {}), std::move(live)});
+  }
 
   Impl(const StereoSequence& reader, const StereoConfig& settings,
        const std::filesystem::path& output)
       : config(settings), camera(reader), graph(reader, settings, output),
         log(output / "metric_loop_updates.csv"),
-        worker(4, [this](View view, uint64_t segment) {
-          return graph.Process(std::move(view), segment);
+        worker(4, [this](Request request, uint64_t segment) -> std::optional<Proposal> {
+          for (auto& view : request.startup) graph.Process(std::move(view), segment);
+          if (request.live) return graph.Process(std::move(*request.live), segment);
+          return {};
         }) {
     if (!log) throw std::runtime_error("Cannot write metric loop updates");
     log << "frame,timestamp_ns,epoch,source,reference,latency_ms,shift_m,turn_rad,"
@@ -482,29 +605,45 @@ MetricLoopSession::MetricLoopSession(const StereoSequence& reader,
     : impl_(std::make_unique<Impl>(reader, config, output)) {}
 MetricLoopSession::~MetricLoopSession() = default;
 
-void MetricLoopSession::Reset(bool retain_origin) {
+void MetricLoopSession::Reset(bool retain_origin, bool same_map) {
   auto& v = *impl_;
   v.worker.Invalidate();
+  v.startup.clear();
   v.previous.reset();
   v.selected.reset();
   v.event.reset();
   v.ordinal = 0;
+  // Keep the current graph's gauge, including the portion of its last
+  // correction already applied. Composing it again would shift the output.
+  if (v.config.vehicle_motion && retain_origin && same_map) return;
+  ++v.map_epoch;
+  v.solution.reset();
   v.primary.Reset(retain_origin);
   v.alternative.Reset(retain_origin);
 }
 
 void MetricLoopSession::Stop() {
   auto& v = *impl_;
-  v.worker.Stop();
+  if (v.config.vehicle_motion) {
+    v.Submit();
+    v.worker.Finish();
+  } else {
+    v.worker.Stop();
+  }
+  if (v.config.vehicle_motion) v.verified = v.graph.VerifiedLoops(v.map_epoch);
   v.stats.processed = v.graph.stats.processed;
   v.stats.verified = v.graph.stats.verified;
   v.stats.accepted = v.graph.stats.accepted;
   v.stats.dropped = v.stats.submitted - v.stats.processed;
 }
 
+const std::vector<StereoPoseGraphEdge>& MetricLoopSession::VerifiedLoops() const {
+  return impl_->verified;
+}
+
 void MetricLoopSession::Observe(const StereoFrame& frame, const CameraPose& pose,
                                 const CameraPose& bc, const PointLookup& lookup,
-                                const std::vector<MetricRefit>* refits) {
+                                const std::vector<MetricRefit>* refits, bool bootstrap) {
   auto& v = *impl_;
   if (v.previous && frame.timestamp <= *v.previous) Reset();
   if (auto answer = v.worker.Take()) {
@@ -512,6 +651,7 @@ void MetricLoopSession::Observe(const StereoFrame& frame, const CameraPose& pose
     const auto stamp = e.constraint.current_timestamp;
     if (frame.timestamp > stamp && frame.timestamp - stamp <= 1500000000LL) {
       v.primary.SetTarget(answer->global_from_local);
+      v.solution = std::move(answer->solution);
       v.alternative.SetTarget(answer->alternative);
       e.online_effect_frame = frame.id;
       e.enqueue_to_apply_ms = Elapsed(answer->queued);
@@ -531,13 +671,22 @@ void MetricLoopSession::Observe(const StereoFrame& frame, const CameraPose& pose
   }
   if (v.previous && v.stats.epoch) {
     const double dt = (frame.timestamp - *v.previous) * 1.e-9;
-    v.primary.Advance(pose.translation, dt);
-    if (v.config.compare_loop_models) v.alternative.Advance(pose.translation, dt);
+    std::optional<double> travel;
+    if (v.config.vehicle_motion) travel = (pose.translation - v.previous_center).norm();
+    v.primary.Advance(pose.translation, dt, travel);
+    if (v.config.compare_loop_models)
+      v.alternative.Advance(pose.translation, dt, travel);
   }
   v.previous = frame.timestamp;
+  v.previous_center = pose.translation;
   if (!frame.keyframe || v.ordinal++ % v.config.async_loop_keyframe_stride.value_or(1) ||
-      (v.selected && frame.timestamp - *v.selected < 249999000)) return;
+      (v.selected && frame.timestamp - *v.selected < 249999000)) {
+    if (!bootstrap) v.Submit();
+    return;
+  }
   View view;
+  view.bootstrap = bootstrap;
+  view.map_epoch = v.map_epoch;
   view.id = frame.id;
   view.timestamp = frame.timestamp;
   view.queued = Clock::now();
@@ -557,18 +706,27 @@ void MetricLoopSession::Observe(const StereoFrame& frame, const CameraPose& pose
     view.points.push_back({ray * (z / ray_depth)});
     depths.push_back(z);
   }
-  if (depths.size() < 20) return;
+  if (depths.size() < 20) {
+    if (!bootstrap) v.Submit();
+    return;
+  }
   const auto middle = depths.begin() + depths.size() / 2;
   std::nth_element(depths.begin(), middle, depths.end());
   view.depth = *middle;
   if (refits) view.refits = *refits;
-  v.worker.Submit(std::move(view));
-  ++v.stats.submitted;
+  if (bootstrap)
+    v.startup.push_back(std::move(view));
+  else
+    v.Submit(std::move(view));
   v.selected = frame.timestamp;
 }
 
 const CameraPose& MetricLoopSession::Correction() const {
   return impl_->primary.Applied();
+}
+ViMapUpdate MetricLoopSession::MapUpdate() const {
+  const auto& v = *impl_;
+  return {v.map_epoch, v.primary.Origin(), v.primary.Applied(), v.primary.Target(), v.solution};
 }
 const CameraPose& MetricLoopSession::Alternative() const {
   return impl_->alternative.Applied();

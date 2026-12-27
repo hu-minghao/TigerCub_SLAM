@@ -1,0 +1,25 @@
+# Ground vehicle. The camera/IMU offset is device-specific, in seconds.
+# Wait for observable scale before publishing metric poses. Recheck scale
+# over several baselines within each contiguous IMU segment.
+use_imu: true
+vehicle_motion: true
+vehicle_ground: true
+# Optional soft constraint for a known mounting. Both vectors use IMU
+# coordinates. The arm points from the IMU origin to the rolling axle.
+# vehicle_velocity: {forward_imu: [1, 0, 0], axle_imu_m: [0, 0, 0], sigma_mps: 0.12}
+track_outliers: true
+mono_fast_init: true
+mono_scale_window_s: 6.0
+preintegration: tangent
+vislam_window_hz: 10
+recent_full_states: 8
+multiview_odometry: true
+# Density multipliers on the sensor YAML. The graph multipliers operate
+# on the scaled noise. They do not change the raw OXTS measurements.
+gyro_noise_scale: 2.5
+accel_noise_scale: 3.0
+multiview_history_noise: {accel: 0.65}
+multiview_refinement_noise: {accel: 0.10}
+time_offset: 0.0
+estimate_time_offset: false
+online_calibration: false

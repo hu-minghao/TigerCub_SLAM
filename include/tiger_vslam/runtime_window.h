@@ -70,6 +70,7 @@ int RunStereoWindow(int argc, char** argv, const std::filesystem::path& dataset,
                     LogLevel log_level = LogLevel::kInfo,
                     int pose_every = kDefaultPoseInterval,
                     bool autoplay = false, bool exit_on_finish = false,
-                    const std::string& gnss_map = "auto");
+                    const std::string& gnss_map = "auto",
+                    const std::filesystem::path& rtk_reference = {});
 }  // namespace keyframe
 #endif

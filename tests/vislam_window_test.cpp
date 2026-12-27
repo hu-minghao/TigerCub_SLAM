@@ -1243,7 +1243,7 @@ void PartialSchur() {
   // State 1 loses only its motion block. State 2 leaves entirely.
   // Both velocity constraints are disconnected from their pose blocks.
   const auto velocity = [&](size_t i, double weight) {
-    motion[i].stationary = problem.AddResidualBlock(
+    motion[i].velocity = problem.AddResidualBlock(
         new ceres::NormalPrior(weight * Eigen::MatrixXd::Identity(3, 9),
                                Eigen::VectorXd::Zero(9)),
         nullptr, params[i] + 6);

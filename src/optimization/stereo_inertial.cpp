@@ -150,7 +150,8 @@ inertial::Solution SolveInertialBatch(
     std::vector<Landmark>& points, const StereoConfig& config,
     const std::vector<StationaryWindow>& stationary,
     const std::function<void()>& checkpoint,
-    const inertial::Calibration* calibrated) {
+    const inertial::Calibration* calibrated,
+    const std::vector<StereoPoseGraphEdge>& loops) {
   if (frames.size() < 3)
     throw std::runtime_error("Inertial optimization needs three frames");
   if (calibrated && (!config.online_vislam || config.constant_inertial_bias))
@@ -161,7 +162,7 @@ inertial::Solution SolveInertialBatch(
           "Multiview VI needs calibration in the working camera model");
     return inertial::SolveMultiviewBatch(reader, dataset, output, frames,
                                          points, config, stationary,
-                                         checkpoint, *calibrated);
+                                         checkpoint, *calibrated, loops);
   }
   if (calibrated && config.monocular &&
       frames.front().status == "placeholder") {
@@ -228,7 +229,7 @@ inertial::Solution SolveInertialBatch(
   }
   Vector3 gravity;
   if (calibrated) {
-    gravity = inertial::VislamWindow::Gravity();
+    gravity = inertial::VislamWindow::Gravity(config.gravity_magnitude);
     for (auto& state : states) state.BiasValues() = calibrated->bias;
     for (size_t i = 0; i < intervals.size(); ++i) {
       const auto d = integrate(intervals[i], imu.noise(), calibrated->bias);

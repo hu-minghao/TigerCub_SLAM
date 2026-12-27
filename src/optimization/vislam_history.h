@@ -9,6 +9,7 @@
 #include "tiger_vslam/sim3.h"
 #include "vislam_gyro_response.h"
 #include "vislam_reobservation.h"
+#include "vislam_refit.h"
 
 namespace keyframe::inertial {
 
@@ -33,7 +34,7 @@ struct HistorySchedule {
   size_t fixed = 3;
   int64_t min_spacing_ns = 250000000;
   bool weak_start = false;
-  static HistorySchedule ForStartup(bool monocular, const Bias& bias);
+  static HistorySchedule ForStartup(bool monocular, const Bias& bias, bool vehicle = false);
 
   static bool EarlyView(const StereoFrame& host, const StereoFrame& next,
                         const State& previous, const State& current, bool monocular);
@@ -65,7 +66,21 @@ struct HistorySchedule {
 // Apply the positional correction in the moving IMU frame. Never clip
 // physical motion. The full posterior stays in the joint graph.
 double CorrectOdometryPosition(const Vector3& prediction, double dt,
-                               State& output);
+                               State& output, bool vehicle = false);
+double CorrectVehicleAttitude(const Matrix3& prediction, double dt,
+                              const std::pair<double, double>& bias_variance,
+                              double gyro_density, State& output);
+
+// Condition the common camera/IMU output on a continuous measured stop.
+// Keep retaining the unconditioned estimate in the joint history.
+class GroundStopAnchor {
+ public:
+  bool Update(const StereoFrame& frame, bool stationary, State& output);
+
+ private:
+  std::optional<Vector3> position_;
+  int64_t timestamp_ = 0;
+};
 
 // An independent, bounded reconstruction from the measurements that have
 // arrived so far. Local BA supplies associations and starting geometry.
@@ -81,17 +96,23 @@ class MetricHistory {
 
   void Reset();
   void Stop();
+  void SetMovingBias(const MovingBiasSeed& seed);
   void Observe(const StereoFrame& frame, const State& state,
                const Calibration& calibration, const Lookup& lookup,
                bool stationary, bool bootstrap, const Check& check,
-               const CameraPose* predicted_body);
+               const CameraPose* predicted_body,
+               std::optional<double> entry_speed = {});
   const State* Anchor() const;
   const Matrix3& GyroResponse() const;
   std::optional<int64_t> LastOutput() const;
   bool RecentJointFit(int64_t camera_ns) const;
+  bool CoversClock(int64_t camera_ns, int64_t offset_ns) const;
   std::vector<Observation> TrackRecent(int id, int64_t timestamp,
                                        const CameraPose& camera_from_metric);
   double DepthScale() const;
+  std::optional<double> RecentDepthScale(int64_t time) const;
+  void ObserveMotionScale(int64_t begin, int64_t end, double scale);
+  std::optional<double> RoadScale(int64_t time) const;
   std::optional<Vector3> CameraPoint(int id) const;
   const std::vector<MetricRefit>& Refits() const;
 
@@ -149,8 +170,14 @@ struct HistoryFitOptions {
   bool polish = false;
   Matrix3 gyro_response = Matrix3::Identity();
   double gyro_rotation_sigma = 0.;
+  std::optional<MovingBiasSeed> moving_bias = std::nullopt;
+  std::optional<double> road_height = std::nullopt;
+  double road_sigma = 0.;
+  std::optional<double> entry_speed = std::nullopt;
 };
 struct HistoryFit {
+  size_t road_points = 0;
+  double road_height = 0.;
   size_t pixels = 0;
   size_t supported = 0;
   bool usable = false;

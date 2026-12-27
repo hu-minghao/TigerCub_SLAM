@@ -98,6 +98,14 @@ QString TrackingBadge(const RuntimeSnapshot& s) {
 }
 QString Drift(const RuntimeSnapshot& s) {
   if (!s.online_pose) return "—";
+  if (s.online_pose->vi_map) {
+    const auto& odom = s.online_pose->odom_from_body;
+    const auto global = s.online_pose->vi_map->Global(odom);
+    return QString("%1 m / %2°")
+        .arg((global.translation - odom.translation).norm(), 0, 'f', 3)
+        .arg(Eigen::AngleAxisd(global.rotation * odom.rotation.transpose()).angle() *
+             180 / std::acos(-1.0), 0, 'f', 2);
+  }
   const auto& drift = s.online_pose->map_from_odom;
   const double degrees = std::abs(Eigen::AngleAxisd(drift.rotation).angle()) *
                          180 / std::acos(-1.0);
@@ -458,12 +466,22 @@ void RuntimeWindow::Refresh() {
   const auto& local = controller_.vislam()
       ? (s.online_metrics ? *s.online_metrics : empty) : s.metrics;
   const auto& metrics = controller_.gnss()
-      ? (s.global_metrics ? *s.global_metrics : empty) : local;
+      ? (s.global_metrics ? *s.global_metrics : empty)
+      : s.vi_global_metrics ? *s.vi_global_metrics : local;
   if (controller_.gnss()) {
     final_loop_comparison_->setText(
         QString("GVINS ATE　<b>%1</b>　%2 帧<br/>本地 VIO 对照　%3　%4 帧")
             .arg(Value(metrics.ate_cm, metrics.ate_valid, "cm", 2)).arg(metrics.covered)
             .arg(Value(local.ate_cm, local.ate_valid, "cm", 2)).arg(local.covered));
+  } else if (s.vi_global_metrics) {
+    final_loop_comparison_->setText(
+        QString("在线全局 ATE　<b>%1</b>　%2 帧<br/>连续里程计　%3　%4　%5")
+            .arg(Value(metrics.ate_cm, metrics.ate_valid, "cm", 2)).arg(metrics.covered)
+            .arg(Value(local.ate_cm, local.ate_valid, "cm", 2))
+            .arg(controller_.rtkReference()
+                ? (s.live_vi_map ? "地图机体" : "终局机体")
+                : (s.live_vi_map ? "地图相机" : "终局相机"))
+            .arg(Value(s.metrics.ate_cm, s.metrics.ate_valid, "cm", 2)));
   } else if (controller_.vislam()) {
     final_loop_comparison_->setText(
         QString("在线机体 ATE　<b>%1</b>　%2 帧<br/>%3 ATE　%4　%5")
@@ -508,7 +526,9 @@ void RuntimeWindow::Refresh() {
                        : QString{});
   } else {
     localization_->setText(Drift(s));
-    localization_->setToolTip("在线 map_from_odom 的平移与转角。\n" + details);
+    localization_->setToolTip((s.vi_global_metrics
+        ? QString("当前 IMU 中心的全局位姿与连续里程计之差。\n")
+        : QString("在线 map_from_odom 的平移与转角。\n")) + details);
   }
   SetBadge(tracking_, TrackingBadge(s), TrackingTone(s));
   tracking_->setToolTip(details);

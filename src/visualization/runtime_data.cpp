@@ -97,8 +97,8 @@ void RuntimeRecorder::OpenReceiverLog(const std::filesystem::path& path) {
 }
 
 RuntimeRecorder::RuntimeRecorder(const std::filesystem::path& dataset,
-                                 bool scale_align)
-    : evaluator_(std::make_unique<RuntimeEvaluator>(dataset)),
+                                 bool scale_align, const std::filesystem::path& rtk)
+    : evaluator_(std::make_unique<RuntimeEvaluator>(dataset, rtk)),
       scale_align_(scale_align) {}
 RuntimeRecorder::~RuntimeRecorder() = default;
 void RuntimeRecorder::Start(const EurocReader& reader, int count) {
@@ -196,11 +196,18 @@ void RuntimeRecorder::RecordOdometry(
     int64_t stamp, const CameraPose& odom_from_body, int frame,
     const std::optional<GlobalPose>& global,
     const std::optional<CameraPose>& body_from_cam0,
-    double map_meters_per_unit) {
+    double map_meters_per_unit, const std::shared_ptr<const ViMapUpdate>& vi_map) {
   if (!online_.empty() && stamp <= online_.back().timestamp) return;
   // RuntimePose is sensor-from-world. The first publication is immutable,
   // including when later loop closures revise the live map.
   online_.push_back({stamp, Inverse(odom_from_body)});
+  if (vi_map && !global) {
+    vi_map_.Append(frame, stamp, odom_from_body, *vi_map);
+    vi_global_.push_back({stamp, Inverse(vi_map->Global(odom_from_body)), false, frame});
+    vi_rigs_.push_back(body_from_cam0.value_or(body_from_cam0_.value_or(CameraPose{})));
+    if (evaluator_->PositionOnly()) vi_sensor_times_.push_back(stamp + vi_map->camera_offset_ns);
+    vi_metres_per_unit_ = map_meters_per_unit;
+  }
   if (global && global->timestamp_ns == stamp) {
     global_.push_back({stamp, Inverse(global->enu_from_body)});
     auto rig = body_from_cam0.value_or(body_from_cam0_.value_or(CameraPose{}));
@@ -235,17 +242,90 @@ void RuntimeRecorder::RecordGnssInput(GnssEpoch epoch, const GnssSettings& setti
       RuntimeGnssInput{std::move(epoch), stamp, settings.coast_after_s, valid, quality});
 }
 
+void RuntimeRecorder::ApplyViMap(RuntimeSnapshot& s,
+                                 const std::vector<LandmarkDisplaySample>& display) {
+  const auto& poses = vi_map_.Poses();
+  if (poses.empty() || s.trajectory.empty() || poses.back().timestamp != s.timestamp) return;
+  const double scale = s.final ? 1. : vi_metres_per_unit_;
+  const auto camera = [&](int64_t stamp) -> std::optional<CameraPose> {
+    const auto it = std::lower_bound(poses.begin(), poses.end(), stamp,
+        [](const ViMapTrack::Pose& p, int64_t t) { return p.timestamp < t; });
+    if (it == poses.end() || it->timestamp != stamp) return {};
+    return Compose(it->world_from_body, vi_rigs_[it - poses.begin()]);
+  };
+  // Images before gravity initialization can still host landmarks. Use
+  // the first common camera to place these in the new metric gauge.
+  std::optional<CameraPose> world_from_local;
+  for (const auto& p : s.trajectory) {
+    auto global = camera(p.timestamp);
+    if (!global) continue;
+    auto from_local = p.pose;
+    from_local.translation *= scale;
+    world_from_local = Compose(*global, from_local);
+    break;
+  }
+  if (!world_from_local) return;
+  for (auto& p : s.trajectory) {
+    if (const auto global = camera(p.timestamp)) {
+      p.pose = Inverse(*global);
+    } else {
+      p.pose.translation *= scale;
+      p.pose = Compose(p.pose, Inverse(*world_from_local));
+    }
+  }
+  for (size_t i = 0; i < s.map.size(); ++i) {
+    if (i < display.size()) {
+      const auto& point = display[i];
+      if (const auto host = camera(point.host_timestamp_ns)) {
+        // Host rays use the working camera. Apply scale to the point,
+        // never to the physical camera-to-IMU lever arm.
+        s.map[i].position = host->Transform(rectification_.transpose() *
+                                           (scale * point.host_position));
+        continue;
+      }
+    }
+    s.map[i].position = world_from_local->Transform(scale * s.map[i].position);
+  }
+  s.live_vi_map = true;
+  s.relative_scale = false;
+  s.map_meters_per_unit = 1.;
+}
+
+RuntimeMetrics RuntimeRecorder::EvaluateRtk(const std::vector<RuntimePose>& poses,
+                                            bool camera, bool terminal) const {
+  // Match the same published images as the offline scorer. Initial visual
+  // poses have neither a sensor-clock timestamp nor metric body geometry.
+  std::vector<RuntimePose> bodies;
+  bodies.reserve(vi_global_.size());
+  size_t i = 0;
+  for (const auto& p : poses) {
+    while (i < vi_global_.size() && vi_global_[i].timestamp < p.timestamp) ++i;
+    if (i == vi_global_.size()) break;
+    if (vi_global_[i].timestamp != p.timestamp) continue;
+    auto& body = bodies.emplace_back(p);
+    body.timestamp = vi_sensor_times_[i];
+    if (camera) body.pose = Compose(terminal ? vi_rigs_.back() : vi_rigs_[i], p.pose);
+  }
+  return evaluator_->Evaluate(bodies, true, false, RuntimeEvaluator::Target::kBody);
+}
+
 void RuntimeRecorder::Geometry(
     RuntimeSnapshot& s, const std::vector<StereoFrame>& frames,
     const std::vector<Landmark>& points, const std::vector<int>& keyframes,
     const std::vector<LandmarkDisplaySample>& display, bool refresh_metrics) {
   s.total = total_;
   s.input_total = input_total_;
-  s.relative_scale = scale_align_;
+  s.relative_scale = scale_align_ && vi_global_.empty();
   s.keyframes = static_cast<int>(keyframes.size());
   s.landmarks = static_cast<int>(points.size());
   s.trajectory = DisplayTrajectory(frames, rectification_);
   s.map = DisplayLandmarks(points, display, frames.back().observations);
+  if (!s.global_pose && (!s.final || s.live_vi_map) && !vi_global_.empty()) {
+    ApplyViMap(s, display);
+    if (last_ && s.online_pose && last_->online_pose &&
+        s.online_pose->global_epoch != last_->online_pose->global_epoch)
+      refresh_metrics = true;
+  }
   if (s.global_pose && !global_.empty() && !display.empty()) {
     // The host and point are sampled together. A new ENU correction can
     // move the current camera without rotating an entire historical cloud
@@ -278,7 +358,9 @@ void RuntimeRecorder::Geometry(
     }
   }
   if (refresh_metrics || !last_) {
-    s.metrics = evaluator_->Evaluate(s.trajectory, true, scale_align_);
+    s.metrics = evaluator_->PositionOnly()
+        ? EvaluateRtk(s.trajectory, true, s.final && !s.live_vi_map)
+        : evaluator_->Evaluate(s.trajectory, true, s.relative_scale);
     if (s.metrics.ate_valid) {
       const PlotSample sample{s.seconds, s.metrics.ate_cm};
       if (s.final && !ate_history_.empty())
@@ -296,8 +378,9 @@ void RuntimeRecorder::Geometry(
       -> std::shared_ptr<const RuntimeMetrics> {
     if (poses.empty()) return {};
     if (!refresh_metrics && previous) return previous;
-    auto metrics = std::make_shared<RuntimeMetrics>(evaluator_->Evaluate(
-        poses, true, false, RuntimeEvaluator::Target::kBody));
+    auto metrics = std::make_shared<RuntimeMetrics>(evaluator_->PositionOnly()
+        ? EvaluateRtk(poses, false)
+        : evaluator_->Evaluate(poses, true, false, RuntimeEvaluator::Target::kBody));
     if (metrics->ate_valid && (history.empty() || s.seconds > history.back().seconds))
       history.push_back({s.seconds, metrics->ate_cm});
     metrics->ate = history;
@@ -305,6 +388,8 @@ void RuntimeRecorder::Geometry(
   };
   s.online_metrics = evaluate(online_, online_ate_history_,
                               last_ ? last_->online_metrics : nullptr);
+  s.vi_global_metrics = evaluate(vi_global_, vi_global_ate_,
+                                 last_ ? last_->vi_global_metrics : nullptr);
   s.global_metrics = evaluate(global_, global_ate_history_,
                               last_ ? last_->global_metrics : nullptr);
   s.motion = SummarizeMotion(global_.empty() ? s.trajectory : global_);
@@ -341,7 +426,7 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(DisplayFrame packet) {
     snapshot->body_from_cam0 = *packet.body_from_cam0;
     snapshot->rig_calibrated = true;
   }
-  snapshot->map_meters_per_unit = packet.map_meters_per_unit;
+  if (!snapshot->live_vi_map) snapshot->map_meters_per_unit = packet.map_meters_per_unit;
   return snapshot;
 }
 std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Frame(
@@ -482,8 +567,14 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Finish(
   s->frame = frames.back().id;
   s->timestamp = frames.back().timestamp;
   s->seconds = (s->timestamp - first_) * 1e-9;
-  s->final_map_transform = baseline.transform;
-  if (!baseline.trajectory.empty())
+  const bool was_live = s->live_vi_map;
+  s->live_vi_map = was_live && baseline.transform.keep_live_vi;
+  s->final_map_transform = was_live ? FinalMapTransform{} : baseline.transform;
+  if (was_live) {
+    // Both the last graph snapshot and the batch map already use metres
+    // and gravity axes. Never align away a physical correction on finish.
+    if (!s->live_vi_map) s->before_refinement = s->trajectory;
+  } else if (!baseline.trajectory.empty())
     s->before_refinement = std::move(baseline.trajectory);
   else if (!before_final_loop_.empty())
     s->before_refinement = std::move(before_final_loop_);
@@ -491,10 +582,10 @@ std::shared_ptr<RuntimeSnapshot> RuntimeRecorder::Finish(
     s->before_refinement = s->trajectory;
   // Same gauge and length units as FinishOwnedMap. Never estimate a second
   // alignment from optimized poses: it would hide part of a real correction.
-  const auto map_from_gravity = Inverse(baseline.transform.gravity_from_map);
+  const auto map_from_gravity = Inverse(s->final_map_transform.gravity_from_map);
   for (auto& before : s->before_refinement) {
     before.pose = Compose(before.pose, map_from_gravity);
-    before.pose.translation *= baseline.transform.scale;
+    before.pose.translation *= s->final_map_transform.scale;
   }
   FrameDiagnostics final_diagnostics;
   final_diagnostics.accepted = frames.back().observations;

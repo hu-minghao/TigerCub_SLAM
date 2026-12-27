@@ -83,6 +83,7 @@ FrameTrackingOutput FrameTracker::Process(
   const auto& previous = bridge_reference_ ? bridge_reference_->images : input.previous;
   const bool raw = config_.image_mode == StereoImageMode::kRawModel;
   const bool mono = config_.monocular;
+  const bool ground_tracks = config_.vehicle_ground && config_.mono_stationary_start;
   if (id > 0 && !callbacks.prepare)
     throw std::invalid_argument("FrameTracker requires prepare callback");
   std::future<TemporalCorners> corners;
@@ -94,6 +95,9 @@ FrameTrackingOutput FrameTracker::Process(
   frame.id = id;
   frame.timestamp = input.timestamp;
   std::vector<ObservationGroupId> cohort;
+  std::vector<ObservationGroupId> patch_groups, mature_groups, anchor_groups;
+  bool search_mature = false;
+  std::unordered_set<int> temporal_points;
   std::vector<CrossKeyframeMatch> temporal_matches;
   std::unordered_set<int> near_points;
   const auto count_near = [&]() -> size_t {
@@ -147,6 +151,19 @@ FrameTrackingOutput FrameTracker::Process(
     work.orb_anchor_changes = appearance.changed;
     work.near_tracked = success ? count_near() : 0;
     work.temporal_verified = temporal_matches.size();
+    // PnP retries may replace the entire frame. Count only measurements
+    // that survived under the same group and pass the final pose gate.
+    const auto retained = [&](const std::vector<ObservationGroupId>& groups) -> size_t {
+      if (groups.empty() || !result.pose_valid) return 0;
+      return std::count_if(frame.observations.begin(), frame.observations.end(),
+                           [&](const Observation& o) {
+        return o.binding && std::find(groups.begin(), groups.end(), o.binding->group) != groups.end() &&
+               factory_->Inlier(frame.pose, o, {snapshot->Point(o.point)}, 2.5);
+      });
+    };
+    work.map_patch_inliers = retained(patch_groups);
+    work.mature_inliers = retained(mature_groups);
+    work.anchor_inliers = retained(anchor_groups);
     result.work = work;
     if (id == 0)
       result.state = TrackingState::kInitializing;
@@ -200,9 +217,11 @@ FrameTrackingOutput FrameTracker::Process(
     const auto& last = *previous_frame;
     const bool temporal_recovery = raw && mono && *config_.rolling_shutter &&
                                    callbacks.vislam && gyro_;
-    const bool check_motion = raw && *config_.rolling_shutter &&
-        config_.track_outliers && callbacks.vislam && gyro_ &&
-        callbacks.vislam->GravityFromMap().has_value();
+    const bool check_motion = UseViMotionChecks(config_) && callbacks.vislam && gyro_ &&
+        callbacks.vislam->GravityFromMap().has_value() &&
+        (!config_.vehicle_motion || gyro_->coversInterval(
+            last.timestamp + std::llround(gyro_->timeOffsetSeconds() * 1.e9),
+            frame.timestamp + std::llround(gyro_->timeOffsetSeconds() * 1.e9)));
     const bool check_seeds = !mono && check_motion;
     if (temporal_recovery || check_seeds) {
       if ((!temporal_views_.empty() && temporal_views_.back().id + 1 != last.id) ||
@@ -256,6 +275,13 @@ FrameTrackingOutput FrameTracker::Process(
     std::future<std::unique_ptr<StereoTemporalCycle>> cycle;
     const bool parallel_cycle = parallel_ && parallel_->threads() > 1;
     const bool overlap_stereo = config_.async_history && parallel_cycle;
+    // With the spatial quota, active tracks often fall below the nominal
+    // refill threshold even on a good frame. The image-only response can
+    // run alongside ground flow and LK. Mask and rank after pose inliers.
+    if (ground_tracks && pending && overlap_stereo && config_.realtime_priority.value_or(false))
+      corners = std::async(std::launch::async, [image = images.left] {
+        return TemporalCorners(image);
+      });
     const bool overlap_candidates = raw && pending && !bridge_reference_ &&
         overlap_stereo && config_.realtime_priority.value_or(false) &&
         !frontend_.monoCandidates().empty();
@@ -293,6 +319,12 @@ FrameTrackingOutput FrameTracker::Process(
         ? callbacks.vislam->Predict(last, frame.timestamp, frame.pose)
         : std::nullopt;
     if (prediction) frame.pose = *prediction;
+    search_mature = config_.MonoMapMatching() && prediction && !bridge_reference_ &&
+                    callbacks.vislam->CanBridge();
+    if (callbacks.vislam && ground_tracks && !bridge_reference_)
+      measure(Stage::kOpticalFlow, [&] {
+        callbacks.vislam->ObserveGround(last, previous.left, images.left, frame);
+      });
     const Vector3 predicted_center = frame.pose.Center();
     if (!mono && config_.async_history) vi_seed = prediction;
     const bool wide_motion = prediction && (bridge_reference_ ||
@@ -432,7 +464,7 @@ FrameTrackingOutput FrameTracker::Process(
     });
     // Deferred candidate LK leaves no current count yet. Compute just the
     // response now. Replenishment still depends on the final inliers.
-    if (pending && parallel_cycle && config_.async_history &&
+    if (pending && !corners.valid() && parallel_cycle && config_.async_history &&
         config_.realtime_priority.value_or(false)) {
       const auto live = std::count_if(pending->valid.begin(), pending->valid.end(),
                                       [](unsigned char ok) { return ok != 0; });
@@ -451,9 +483,16 @@ FrameTrackingOutput FrameTracker::Process(
         stereo_flow.right_ = right_pyramids_.current;
     }
     work.flow_tracked = frame.observations.size();
+    // Do not let a historical patch put a motion/ray or PnP outlier back
+    // into the same frame. Failed LK tracks can still be recovered.
+    if (search_mature) {
+      temporal_points.reserve(frame.observations.size());
+      for (const auto& o : frame.observations)
+        temporal_points.insert(snapshot->CanonicalPoint(o.point));
+    }
     work.near_reference = near_points.size();
     work.near_flow = count_near();
-    if (check_seeds)
+    if (check_seeds && !config_.vehicle_motion)
       stereo_flow.seed_reference_.emplace();
     if (config_.track_outliers && gyro_ && !expired()) {
       const auto stats = measure(Stage::kOpticalFlow, [&] {
@@ -467,6 +506,7 @@ FrameTrackingOutput FrameTracker::Process(
       if (check_motion && prediction && !bridge_reference_ &&
           callbacks.vislam->CanBridge()) {
         const auto& rig = factory_->geometry()->workingModel()->rig();
+        bool supported = false;
         work.predicted_flow_rejected = measure(Stage::kOpticalFlow, [&] {
           return ScreenPredictedFlow(frame.observations, images.left.size(),
               [&](int id) -> std::optional<cv::Point2f> {
@@ -475,15 +515,16 @@ FrameTrackingOutput FrameTracker::Process(
                 if (!p || !rig.ProjectLeft(prediction->Transform(p->position), pixel))
                   return {};
                 return cv::Point2f(pixel.x(), pixel.y());
-              });
+              }, &supported);
         });
         if (mono) {
-          candidate_motion = Compose(*prediction, Inverse(last.pose));
-        } else {
+          if (!config_.vehicle_motion || supported)
+            candidate_motion = Compose(*prediction, Inverse(last.pose));
+        } else if (!config_.vehicle_motion || supported) {
           // A moving surface can agree with the camera for one exposure.
           // Prefer the oldest nearby view with a usable pose from this
           // exact snapshot. A bridge never serves as visual evidence.
-          auto& ref = *stereo_flow.seed_reference_;
+          auto& ref = stereo_flow.seed_reference_.emplace();
           for (const auto& view : temporal_views_) {
             if (view.id >= last.id || view.image.empty()) continue;
             const auto relative = OlderSeedMotion(
@@ -567,7 +608,17 @@ FrameTrackingOutput FrameTracker::Process(
                                scale, images.left_mask, candidate_motion && verified < 40,
                                &work);
       });
+    std::vector<size_t> aligned;
+    if (search_mature && temporal_observations >= 30 && !expired())
+      aligned = measure(Stage::kLocalMap, [&] {
+        return local_map_.AlignMature(images, frame, *snapshot, work);
+      });
     if (!stable_flow) stamp(frame);
+    for (const auto i : aligned)
+      anchor_groups.push_back(frame.observations.at(i).binding->group);
+    if (mono && callbacks.vislam)
+      for (size_t i = verified; i < frame.observations.size(); ++i)
+        patch_groups.push_back(frame.observations[i].binding->group);
     if (callbacks.capture_candidates)
       diagnostics.candidates = frame.observations;
     // Use only temporal matches and verified VI tracks from earlier
@@ -1054,6 +1105,26 @@ FrameTrackingOutput FrameTracker::Process(
                                bridge_reference_ ? &diagnostics.pose : nullptr,
                                supported_pose ? 6 : 0);
     });
+  if (search_mature && temporal_matches.empty() && frame.status != "relocalized" &&
+      frame.observations.size() >= 15 && !expired()) {
+    measure(Stage::kLocalMap, [&] {
+      temporal_points.insert(drifted_points.begin(), drifted_points.end());
+      const size_t kept = frame.observations.size();
+      if (!local_map_.MatchMature(images, frame, *snapshot, callbacks.vislam->Scale(),
+                                  temporal_points, work)) return;
+      stamp(frame);
+      // Apply the same calibrated gate as the independent fit. Additions
+      // contribute to VI and mapping, never to the pose cohort denominator.
+      auto& obs = frame.observations;
+      obs.erase(std::remove_if(obs.begin() + kept, obs.end(), [&](const auto& o) {
+        return !factory_->Inlier(frame.pose, o, {snapshot->Point(o.point)}, 2.5);
+      }), obs.end());
+      for (size_t i = kept; i < obs.size(); ++i)
+        mature_groups.push_back(obs[i].binding->group);
+      work.added_observations += obs.size() - kept;
+      output.local_map_observations += static_cast<int>(obs.size() - kept);
+    });
+  }
   if (callbacks.vislam && id > 0 && temporal_matches.empty() &&
       callbacks.vislam->RecoverTranslation(frame, *snapshot))
     diagnostics.pose.refined_inliers = static_cast<int>(frame.observations.size());
@@ -1133,12 +1204,15 @@ FrameTrackingOutput FrameTracker::Process(
         if (corners.valid()) prepared.emplace(corners.get());
         // Before VI alignment preserve the original seed tracks and
         // parallax distribution. A weak-frame refill only proposes pixels.
-        const bool spread = mono_vi && raw && *config_.rolling_shutter &&
-                            callbacks.vislam->GravityFromMap().has_value();
+        const bool spread = ground_tracks || (mono_vi && raw && *config_.rolling_shutter &&
+                             callbacks.vislam->GravityFromMap().has_value()) ||
+                            (config_.vehicle_motion && candidate_motion.has_value());
         frontend_.RefillTemporalCandidates(
             images.left, frame.observations, capacity,
             prepared ? &*prepared : nullptr, images.left_mask, spread,
-            config_.track_outliers && spread);
+            // The quota prevents ground texture from displacing all
+            // distant features. Keep the original KITTI candidate budget.
+            ground_tracks || (config_.track_outliers && spread && !config_.vehicle_motion));
       }
       work.candidates_after = frontend_.monoCandidates().size();
     });
@@ -1158,6 +1232,8 @@ FrameTrackingOutput FrameTracker::Process(
 
   // DescribeTracking copies the final frame before assignment replaces storage.
   auto result = describe(id > 0);
+  if (search_mature && (!anchor_groups.empty() || !mature_groups.empty()))
+    callbacks.vislam->RecordMapMatches(std::move(anchor_groups), std::move(mature_groups));
   if (id == 0) result.state = TrackingState::kInitializing;
   diagnostics.tracking_state = result.state;
   diagnostics.tracking_quality = result.quality;
@@ -1217,8 +1293,9 @@ void FrameTracker::RememberTrackingCaches(const StereoImages& images,
                       [&] { anchors_.Remember(images.left, frame); });
   if (config_.local_map_tracking || config_.online_vislam ||
       (config_.image_mode == StereoImageMode::kRawModel && !config_.monocular))
-    telemetry.Measure(FrontendStage::kLocalMap,
-                      [&] { local_map_.Remember(images.left, frame); });
+    telemetry.Measure(FrontendStage::kLocalMap, [&] {
+      local_map_.Remember(images.left, frame, config_.MonoMapMatching() && config_.vi_revisits);
+    });
 }
 void FrameTracker::RememberRelocalizer(const StereoImages& images,
                                        const StereoFrame& frame,
@@ -1248,8 +1325,7 @@ void FrameTracker::RememberMapPatches(const cv::Mat& image,
   }
   constexpr size_t limit = 4000;
   if (map_patches_.size() <= limit) return;
-  if (config_.image_mode == StereoImageMode::kRawModel && *config_.rolling_shutter &&
-      config_.track_outliers && config_.online_vislam) {
+  if (UseViMotionChecks(config_)) {
     // The iteration order of an unordered map says nothing about age.
     // Keep recent BA patches across occlusion. Retire a batch to amortize
     // the scan. The point id resolves ties deterministically.
@@ -1275,14 +1351,14 @@ void FrameTracker::RecoverMapObservations(StereoFrame& frame,
   if (map_patches_.empty()) return;
   if (!mask.empty() && (mask.type() != CV_8UC1 || mask.size() != image.size()))
     throw std::invalid_argument("Invalid patch recovery mask");
-  const auto current_id = [&](int id) {
-    if (history_added)
-      if (const auto* p = snapshot.FindPoint(id)) return p->canonical_id;
-    return id;
-  };
+  // A cached patch can predate a landmark merge. Resolve both the
+  // temporal cohort and the proposed measurement in this snapshot.
+  const bool resolve_aliases = history_added || config_.MonoMapMatching();
   std::unordered_set<int> present;
-  for (const auto& observation : frame.observations)
-    present.insert(current_id(observation.point));
+  for (const auto& observation : frame.observations) {
+    const auto* p = resolve_aliases ? snapshot.FindPoint(observation.point) : nullptr;
+    present.insert(p ? p->canonical_id : observation.point);
+  }
   constexpr int kRadius = 5;
   const int patch_w = 2 * kRadius + 1, patch_h = 2 * kRadius + 1;
   const int search = 8;
@@ -1325,9 +1401,10 @@ void FrameTracker::RecoverMapObservations(StereoFrame& frame,
     while (next != map_patches_.end() && jobs.size() < kBatchSize &&
            tested < budget.max_local_candidates) {
       const auto& [point, entry] = *next++;
-      if (present.count(current_id(point))) continue;
       const auto* selected = snapshot.FindPoint(point);
       if (!selected) continue;
+      const int id = resolve_aliases ? selected->canonical_id : point;
+      if (present.count(id)) continue;
       ++tested;
       const auto& world = selected->position;
       if (!world.allFinite()) continue;
@@ -1344,9 +1421,10 @@ void FrameTracker::RecoverMapObservations(StereoFrame& frame,
       if (left < 0 || top < 0 || left + patch_w + 2 * search > image.cols ||
           top + patch_h + 2 * search > image.rows)
         continue;
-      jobs.push_back({point, {left, top, patch_w + 2 * search, patch_h + 2 * search},
+      jobs.push_back({id, {left, top, patch_w + 2 * search, patch_h + 2 * search},
                       &entry.patch, std::nullopt});
     }
+    if (work) work->map_patch_attempts += jobs.size();
     if (parallel_ && jobs.size() >= 16)
       parallel_->Run(jobs.size(), correlate);
     else
@@ -1356,7 +1434,7 @@ void FrameTracker::RecoverMapObservations(StereoFrame& frame,
     // order so duplicates and the addition budget resolve identically.
     for (const auto& job : jobs) {
       if (!can_add()) break;
-      if (!job.match || present.count(current_id(job.point))) continue;
+      if (!job.match || present.count(job.point)) continue;
       const auto pixel = *job.match;
       // Check the strongest match in the original search area. Cropping
       // first could promote an unrelated secondary peak. Resolve the
@@ -1380,12 +1458,12 @@ void FrameTracker::RecoverMapObservations(StereoFrame& frame,
                    std::abs(observation.pixel.y - pixel.y) < 3;
           });
       if (duplicate) continue;
-      const int id = current_id(job.point);
-      frame.observations.push_back({id, pixel, -1, -1});
-      present.insert(id);
+      frame.observations.push_back({job.point, pixel, -1, -1});
+      present.insert(job.point);
       ++added;
     }
   }
+  if (work) work->map_patch_matches += added;
 }
 
 int FrameTracker::RefineReplayMap(const StereoImages& images,

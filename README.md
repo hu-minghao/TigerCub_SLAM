@@ -111,6 +111,8 @@ cmake --build build-headless --target tiger_vslam -j2
 
 ## 精度
 
+查看 [2026-12-26 VISLAM 全序列测试总报告](docs/benchmarks/vislam-2026-12-26/report.md)、[离线合订版](docs/benchmarks/vislam-2026-12-26/report.html)和[合并版单目 VI 可视化命令](docs/benchmarks/vislam-2026-12-26/mono-vi-gui.md)。
+
 单目视觉惯性的七条全序列对照见 [7ed5b27 单目 VIO 经验报告](docs/benchmarks/mono-vio-7ed5b27/report.md)。报告分别列出在线与终局误差、初始化时刻、逐帧耗时、失跟记录，以及相机外参和时间偏移的估计结果。
 
 ISuit-V3 单目和双目鱼眼可按 [WorldCode 指南](docs/getting-started/worldcode.md)准备带曝光时刻的输入，使用陀螺仪逐行校正、动态射线过滤和[单目快速启动](docs/getting-started/mono-vio-startup.md)。[合并评审](docs/design/worldcode-integration.md)区分新增能力和主线改动，也说明了对 KITTI、GNSS 及全局快门的保护。参阅[合并前后实测](docs/benchmarks/worldcode-merge/report.md)，查看真实录包、模拟逐行曝光、动态遮挡和全局快门对照。启用 `--track-outliers` 前可查看[强纹理移动前景专项复测](docs/benchmarks/worldcode-merge/foreground.md)，了解单目、双目的稳定性与代价。
@@ -168,11 +170,30 @@ MH01="$PWD/results/datasets/MH_01_easy/mav0"
   --output results/mh01_stereo_gui --gui --autoplay
 ```
 
+### 苏州 ROS 1 录包 · 针孔单目 VI
+
+两段 `suzhou_vins*_image.bag` 可以直接用 [VINS-Fusion 配置启动](docs/getting-started/dataset-commands.md#苏州单目-vi)。首次运行会创建时间戳和文件偏移索引，保留原始录包。参见[起步标定、全程验证和回环修正量](docs/benchmarks/suzhou-mono-vi-2026-12-27/report.md)。
+
+外部 RTK 轨迹可通过 `--rtk-reference` 叠加到三维视图并独立计分。参见[两包开关回环及终局优化的 RTK 对照](docs/benchmarks/suzhou-mono-vi-2026-12-27/rtk.md)和[第 1000 帧的局部地图、选帧与里程计](docs/design/mono-vi-local-map.md)。
+
+静止起步并启用地面约束的单目 VI 默认重测已有长轨迹，并主动投影寻找漏跟的成熟地图点。用 `--no-mono-map-matching` 关闭这两项，其他单目 VI 可用 `--mono-map-matching` 开启。参见[在线与终局精度、轨迹差异和前端耗时](docs/benchmarks/suzhou-mono-vi-2026-12-27/frontend.md)。
+
 ### KITTI 00 · 矫正针孔
 
-**单目 VIO**
+**单目 VISLAM（完整车载模式）**
 
-先按[数据准备说明](data/README.md#kitti-00-单目-vio)接入左图、原始 OXTS 和相机到 IMU 的标定。此模式只发布在线结果，关闭回环和终局优化。去掉 `--gui` 可以无界面运行。
+先按[数据准备说明](data/README.md#kitti-00-单目-vio)接入左图、原始 OXTS 和相机到 IMU 的标定。完整模式只用左图和 IMU，默认开启重力系短窗、异步多视图历史图、4DoF 回环和分段终局优化。
+
+```bash
+./scripts/run_vislam_accuracy.sh --kitti00-vislam --monocular --gui \
+  results/datasets/kitti00-vio/mav0 "results/kitti00-vislam-$(date +%Y%m%d-%H%M%S)"
+```
+
+去掉 `--gui` 可无界面运行。加 `--online-only` 跳过终局优化，加 `--loop-model off` 关闭在线回环。匀速或匀加速直行缺少尺度激励时，程序等待可观测运动再发布米制位姿。IMU 断流时保留视觉跟踪和局部 BA。详见[车载配置和评测命令](docs/getting-started/dataset-commands.md#kitti-00)与[单目全序列报告](docs/benchmarks/vehicle-vi-2026-12-26/report.md)。
+
+**单目 VIO（原有轻量模式）**
+
+保留原有短窗配置，只发布在线结果，关闭历史图、回环和终局优化。
 
 ```bash
 ./scripts/run_vislam_accuracy.sh --kitti00-vio --gui \

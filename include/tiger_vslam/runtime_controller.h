@@ -39,10 +39,12 @@ class RuntimeController {
                     StereoConfig config,
                     std::shared_ptr<const StereoSequence> sequence = {},
                     LogLevel log_level = LogLevel::kInfo,
-                    int pose_every = kDefaultPoseInterval);
+                    int pose_every = kDefaultPoseInterval,
+                    std::filesystem::path rtk_reference = {});
   ~RuntimeController();
   StereoImageMode imageMode() const { return config_.image_mode; }
   bool vislam() const { return config_.online_vislam.has_value(); }
+  bool rtkReference() const { return !rtk_reference_.empty(); }
   bool gnss() const { return config_.gnss_mode != GnssMode::kOff; }
   bool loopsEnabled() const { return config_.loop_model != LoopModel::kOff; }
   std::filesystem::path GnssDirectory() const {
@@ -70,7 +72,7 @@ class RuntimeController {
   void Checkpoint(bool allow_pause);
   void Publish(std::shared_ptr<RuntimeSnapshot> snapshot, int generation);
   void Stage(const std::string& phase, int progress, int total, int generation);
-  const std::filesystem::path dataset_, output_;
+  const std::filesystem::path dataset_, output_, rtk_reference_;
   const StereoConfig config_;
   const std::shared_ptr<const StereoSequence> sequence_;
   const LogLevel log_level_;

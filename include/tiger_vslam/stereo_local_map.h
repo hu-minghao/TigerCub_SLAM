@@ -20,6 +20,17 @@ class RecentMapTracker {
                    TrackingBudget budget,
                    FeatureParallelExecutor* parallel = nullptr);
   SnapshotRequirements Requirements(size_t max_hosts) const;
+  // Remeasure an existing flow track in place, preserving its identity.
+  // The returned indices refer to the input observations, not point IDs.
+  std::vector<size_t> AlignMature(const StereoImages& images, StereoFrame& current,
+                                  const LocalMapSnapshot& snapshot,
+                                  TrackingWorkStatistics& work) const;
+  // Verify lost monocular points against a measured host and an independently
+  // tracked pose. Only appends measured left-image pixels, never predictions.
+  int MatchMature(const StereoImages& images, StereoFrame& current,
+                  const LocalMapSnapshot& snapshot, double meters_per_unit,
+                  const std::unordered_set<int>& excluded,
+                  TrackingWorkStatistics& work) const;
   int Refine(const StereoImages& images, StereoFrame& current,
              const LocalMapSnapshot& snapshot, StereoFrontend& frontend,
              const StereoOptimizer& optimizer,
@@ -37,7 +48,8 @@ class RecentMapTracker {
   int Refine(const StereoImages& images, StereoFrame& current,
              const std::vector<StereoFrame>& history,
              const std::vector<Landmark>& points) const;
-  void Remember(const cv::Mat& image, const StereoFrame& frame);
+  void Remember(const cv::Mat& image, const StereoFrame& frame,
+                bool retain_keyframes = false);
 
  private:
   Camera camera_;
@@ -52,6 +64,7 @@ class RecentMapTracker {
     mutable std::vector<cv::Mat> pyramid;
   };
   std::map<int, CachedImage> images_;
+  int64_t recovery_cutoff_ = 0;
 };
 }  // namespace keyframe
 #endif

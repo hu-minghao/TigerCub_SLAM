@@ -2,6 +2,11 @@
 #define TIGER_VSLAM_IMU_STATIONARY_H_
 #include "tiger_vslam/imu.h"
 namespace keyframe {
+// One near-field measurement can veto a stop, but cannot establish one.
+inline bool StillGround(const GroundVelocity& ground) {
+  return ground.sigma > 0. && ground.sigma <= .05 &&
+         ground.metres_per_second.norm() < .025;
+}
 struct StationaryWindow {
   int64_t begin = 0, end = 0;
   int features = 0, cells = 0;

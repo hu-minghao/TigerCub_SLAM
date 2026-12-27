@@ -26,9 +26,23 @@ bool StationaryEvidence(const std::vector<StereoFrame>& frames,
   }
   std::unordered_map<int, double> maximum;
   for (const auto& item : reference) maximum[item.first] = 0;
+  size_t still_ground = 0;
+  Eigen::Vector2d ground_displacement = Eigen::Vector2d::Zero();
+  double ground_seconds = 0.;
   for (size_t i = 1; i < frames.size(); ++i) {
     const int64_t dt = frames[i].timestamp - frames[i - 1].timestamp;
     if (dt <= 0 || dt > 100000000) return false;
+    if (const auto& near = frames[i].ground_velocity) {
+      // A distant skyline can look static during uniform translation.
+      // Motion of the nearby road vetoes that hypothesis.
+      const double speed = near->metres_per_second.norm();
+      if (!std::isfinite(speed) || speed > .08) return false;
+      if (near->sigma > 0 && near->sigma <= .05) {
+        ground_displacement += near->metres_per_second * (dt * 1.e-9);
+        ground_seconds += dt * 1.e-9;
+        if (StillGround(*near)) ++still_ground;
+      }
+    }
     std::set<int> present;
     for (const auto& feature : frames[i].observations) {
       const auto it = reference.find(feature.point);
@@ -47,7 +61,13 @@ bool StationaryEvidence(const std::vector<StereoFrame>& frames,
       else
         ++it;
   }
-  if (maximum.size() < 80) return false;
+  // Sustained creep can stay under every individual flow threshold.
+  // Check the signed integral before accepting subpixel vibration.
+  const double span = (frames.back().timestamp - frames.front().timestamp) * 1.e-9;
+  const bool covered = ground_seconds >= .8 * span;
+  if (covered && ground_displacement.norm() > .006 * ground_seconds) return false;
+  const bool near_still = covered && 5 * still_ground >= 4 * (frames.size() - 1);
+  if (maximum.size() < (near_still ? 40u : 80u)) return false;
   std::vector<double> displacements;
   std::set<int> cells;
   double min_x = size.width, min_y = size.height, max_x = 0, max_y = 0;
@@ -65,14 +85,14 @@ bool StationaryEvidence(const std::vector<StereoFrame>& frames,
   result.median = displacements[displacements.size() / 2];
   result.p95 =
       displacements[static_cast<size_t>(.95 * (displacements.size() - 1))];
-  if (result.median > .10 || result.p95 > .25 || cells.size() < 4 ||
+  if (result.median > (near_still ? .40 : .10) ||
+      result.p95 > (near_still ? .75 : .25) || cells.size() < 4 ||
       max_x - min_x < .25 * size.width || max_y - min_y < .15 * size.height)
     return false;
   Vector3 gyro = Vector3::Zero(), acceleration = Vector3::Zero();
   for (size_t i = 0; i < samples.size(); ++i) {
     if (!samples[i].gyro.allFinite() || !samples[i].acceleration.allFinite() ||
-        (i && (samples[i].timestamp <= samples[i - 1].timestamp ||
-               samples[i].timestamp - samples[i - 1].timestamp > 20000000)))
+        (i && !samples[i].Follows(samples[i - 1].timestamp)))
       return false;
     gyro += samples[i].gyro;
     acceleration += samples[i].acceleration;

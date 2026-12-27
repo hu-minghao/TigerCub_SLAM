@@ -341,12 +341,22 @@ def run(exe, demo, root):
     # A physical IMU gap expires the whole metric history. It cannot be
     # treated as a short visual rejection, even on a perfectly static rig.
     accurate = root / "metric"
+    # Reusing a GUI/batch output directory for online-only replay must
+    # not appear to have solved a graph or scored a previous RTK trace.
+    accurate.mkdir()
+    previous = ("multiview.csv", "multiview_loops.csv", "multiview_coverage.csv",
+                "inertial_states.csv", "pre_batch_imu.csv", "pre_batch_imu.tum",
+                "runtime_evaluation.json", "rtk_evaluation.json", "tracking_snapshots.csv")
+    for filename in previous:
+        (accurate / filename).write_text("stale")
     subprocess.run([exe, "--euroc-dir", root, "--output", accurate, "--no-gui",
                     "--offline-imu", "--config", configs / "vislam-accuracy-stereo.yaml",
                     "--imu-offset-s", ".001", "--fixed-imu-offset",
                     "--record-online-odometry"], check=True)
     report = json.loads((accurate / "run.json").read_text())
     assert report["multiview_odometry"] and not report["inertial_ba"]
+    assert not report["vi_final_executed"]
+    assert not [name for name in previous if (accurate / name).exists()]
     assert report["multiview_history_noise"]["accel"] == 3.
     assert report["multiview_refinement_noise"]["accel"] == 1.5
     assert report["multiview_gyro_response_sigma"] == 0.

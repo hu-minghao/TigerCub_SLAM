@@ -7,9 +7,6 @@
 #include "tiger_vslam/imu.h"
 
 namespace keyframe {
-namespace {
-constexpr int64_t kMaxGapNs = 20000000;  // Same as ImuData::Interpolate.
-}  // namespace
 
 GyroRotation::GyroRotation(const std::vector<ImuSample>& samples,
                            const Eigen::Matrix3d& camera_from_imu,
@@ -33,7 +30,7 @@ GyroRotation::GyroRotation(const std::vector<ImuSample>& samples,
     if (i) {
       const auto& prev = samples[i - 1];
       const int64_t dt = sample.timestamp - prev.timestamp;
-      if (dt > kMaxGapNs) {
+      if (!sample.Follows(prev.timestamp)) {
         ++segment;
       } else {
         const Vector3 step = camera_from_imu *

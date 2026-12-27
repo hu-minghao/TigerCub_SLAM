@@ -10,7 +10,6 @@ namespace {
 bool Finite(const ImuSample& s) {
   return s.gyro.allFinite() && s.acceleration.allFinite();
 }
-constexpr int64_t kMaxGapNs = 20000000;
 }  // namespace
 
 void OdometryFrame::Rebase(const CameraPose& new_from_old,
@@ -42,8 +41,7 @@ bool ImuPropagation::Valid() const {
 
 bool ImuPropagation::Advance(const ImuSample& packet) {
   const auto& a = previous;
-  if (!Finite(packet) || packet.interpolated || packet.timestamp <= a.timestamp ||
-      packet.timestamp - a.timestamp > kMaxGapNs)
+  if (!Finite(packet) || packet.interpolated || !packet.Follows(a.timestamp))
     return false;
   const double dt = (packet.timestamp - a.timestamp) * 1e-9;
   const Vector3 w = gyro_response *
@@ -55,7 +53,7 @@ bool ImuPropagation::Advance(const ImuSample& packet) {
     half = Eigen::AngleAxisd(.5 * dt * w.norm(), w.normalized())
                .toRotationMatrix();
   const Matrix3 mid = state.Rotation() * half;
-  const Vector3 world = mid * acc + inertial::VislamWindow::Gravity();
+  const Vector3 world = mid * acc + inertial::VislamWindow::Gravity(gravity_magnitude);
   state.SetPose(mid * half, state.Position() + state.Velocity() * dt +
                                  .5 * world * dt * dt);
   state.Velocity() += world * dt;
@@ -85,8 +83,8 @@ ImuOdometrySample ImuPropagation::Sample(int64_t anchor_ns,
 
 bool ImuOdometry::Correct(const ImuSample& at, const inertial::State& state,
                           uint64_t segment, OdometryFrame* continuing_output,
-                          const Matrix3& gyro_response) {
-  ImuPropagation candidate{at, state, gyro_response};
+                          const Matrix3& gyro_response, double gravity_magnitude) {
+  ImuPropagation candidate{at, state, gyro_response, gravity_magnitude};
   if (!candidate.Valid()) return false;
   std::unique_lock<std::mutex> lock(mutex_);
   for (;;) {

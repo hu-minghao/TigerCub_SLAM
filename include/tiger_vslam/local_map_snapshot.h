@@ -12,12 +12,18 @@ struct SnapshotPoint {
   Vector3 position = Vector3::Zero();
   int canonical_id = -1;
   float depth_information = 1.f;
+  // Evidence from retained measurements at this map revision. Only the
+  // canonical slot carries these values. A single view has first == last.
+  int first_keyframe = -1, last_keyframe = -1;
+  cv::Point2f first_pixel = {}, last_pixel = {};
 };
 struct SnapshotRequirements {
   std::vector<int> host_frames, point_ids;
   // The owner may publish only poses and selected observation counts for
   // history when no consumer needs the historical measurements themselves.
   bool copy_history_observations = true;
+  bool summarize_keyframes = false;
+  int baseline_frame = -1, baseline_partner = -1;
 };
 struct SnapshotStatistics {
   size_t frames_scanned = 0, observations_scanned = 0;
@@ -36,6 +42,7 @@ class LocalMapSnapshot {
   const LocalMapToken& token() const { return token_; }
   const SnapshotStatistics& statistics() const { return statistics_; }
   const std::vector<StereoFrame>& frames() const { return frames_; }
+  const std::vector<SnapshotPoint>& points() const { return points_; }
   const StereoFrame* FindFrame(int id) const;
   size_t FrameObservationCount(int id) const;
   const SnapshotPoint* FindPoint(int id) const;

@@ -1,5 +1,7 @@
 # 滚动快门鱼眼 VI 的移动前景复测
 
+**测试日期 2026-12-26**　·　[2026-12-26 测试总报告](../vislam-2026-12-26/report.md)
+
 [首次合并报告](report.md) · [分支取舍](../../design/worldcode-integration.md) · [Room1 与实机逐遍结果](metrics/foreground.csv) · [Room3 逐遍结果](metrics/foreground-holdout.csv) · [配置汇总](metrics/foreground-summary.csv)
 
 **强纹理移动前景下，最有用的改动是让当前观测接受局部地图、IMU 预测和历史实拍图像的共同检验。** 首次合并版 `a217b27` 已能修正逐行曝光，也有射线异常筛选，但仍会跟随大面积移动表面漂移。本次保留这两项设计，增加了位姿求解、单目地图补点和双目建点前的运动检查。两版都显式开启 `--track-outliers`，输入、运行参数和相机标定保持一致。

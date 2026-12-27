@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "../frontend/photometric_patch.h"
 #include "tiger_vslam/image_geometry.h"
 #include "vislam_landmark_precision.h"
 #include "vislam_projection.h"
@@ -188,7 +189,8 @@ void MatchPair(const Source& source, ImageCache& cache, int host, const Image& b
                const ViewProjection& camera, const CameraPose& target,
                const Points& points, double scale,
                const std::unordered_set<int>& observed,
-               std::vector<Match>& proposals, ReobservationStats& stats) {
+               std::vector<Match>& proposals, ReobservationStats& stats,
+               bool road_loop = false) {
   std::vector<Pixel> x, y;
   std::vector<int> ids;
   for (const auto& o : source.pixels) {
@@ -223,7 +225,8 @@ void MatchPair(const Source& source, ImageCache& cache, int host, const Image& b
   for (size_t k = 0; k < x.size(); k++) {
     if (!forward[k] || !reverse[k] || !Inside(b.left, y[k], 10)) continue;
     const double cycle = cv::norm(back[k] - x[k]);
-    if (!(cycle < .5) || cv::norm(y[k] - initial[k]) > 28.) continue;
+    if (!(cycle < .5) || cv::norm(y[k] - initial[k]) > (road_loop ? 110. : 28.))
+      continue;
     const double score = Correlation(a.left, b.left, x[k], y[k]);
     if (score < .9) continue;
     from.push_back(x[k]);
@@ -231,8 +234,11 @@ void MatchPair(const Source& source, ImageCache& cache, int host, const Image& b
     matches.push_back({ids[k], y[k], score - .15 * cycle});
   }
   if (from.size() < kMinSupport) return;
-  const auto keep = camera.TemporalInliers(
-      from, to, target.rotation * source.rotation.transpose());
+  // A car revisiting the same viewpoint can have zero baseline. In
+  // that case the fundamental matrix is singular. Vehicle loops use
+  // calibrated 3D-2D RANSAC immediately after this photometric check.
+  const auto keep = road_loop ? std::vector<uchar>(from.size(), 1) :
+      camera.TemporalInliers(from, to, target.rotation * source.rotation.transpose());
   if (keep.size() != from.size()) return;
   size_t inliers = 0;
   std::unordered_set<int> cells;
@@ -596,13 +602,15 @@ void LinkWideViews(const StereoSequence& reader, Frames& views,
 }
 }  // namespace
 
+constexpr double kLinkAgeSeconds = 1.5;
+
 void LinkViews(const StereoSequence& reader, Frames& views,
                const Points& points, double scale,
                const std::function<void()>& checkpoint,
                ReobservationStats& stats) {
   ImageCache cache(reader, true);
   Link(reader, views, Prepare(ViewProjection(reader), views, points), points,
-       scale, 1.5, cache, checkpoint, stats);
+       scale, kLinkAgeSeconds, cache, checkpoint, stats);
 }
 
 bool RecoverRevisits(const StereoSequence& reader, Frames& views,
@@ -626,113 +634,6 @@ bool RecoverRevisits(const StereoSequence& reader, Frames& views,
 }
 
 namespace {
-using Vec2 = Eigen::Vector2d;
-using Mat2 = Eigen::Matrix2d;
-
-double Interpolate(const cv::Mat& a, const Vec2& p) {
-  const int i = static_cast<int>(p.x()), j = static_cast<int>(p.y());
-  const auto* row = a.ptr<uchar>(j) + i;
-  const double s = p.x() - i, t = p.y() - j;
-  const double u = row[0] + (row[1] - row[0]) * s;
-  row += a.step;
-  return u + t * (row[0] + (row[1] - row[0]) * s - u);
-}
-
-// A single host patch limits accumulated drift from chained LK. Warp a
-// small fronto-parallel surface in the host, then solve for translation,
-// gain and offset. A poor photometric fit never creates a new observation.
-class Patch {
- public:
-  bool Read(const cv::Mat& a, Pixel x) {
-    if (!Inside(a, x, kRadius + 1)) return false;
-    double s = 0, ss = 0, w = 0;
-    size_t k = 0;
-    for (int i = -kRadius; i <= kRadius; i++)
-      for (int j = -kRadius; j <= kRadius; j++) {
-        auto& p = values_[k++];
-        p.delta = Vec2(j, i);
-        p.value = Interpolate(a, Vec2(x.x + j, x.y + i));
-        p.weight = std::exp(-.9 * p.delta.squaredNorm() / (kRadius * kRadius));
-        s += p.weight * p.value;
-        ss += p.weight * p.value * p.value;
-        w += p.weight;
-      }
-    if (ss - s * s / w < 25. * w) return false;
-    for (auto& p : values_) p.value -= s / w;
-    return true;
-  }
-
-  bool Align(const cv::Mat& image, const Mat2& warp, Pixel& x,
-             double min_cc = .9) const {
-    if (!warp.allFinite() || warp.determinant() < .25 ||
-        warp.determinant() > 4.)
-      return false;
-    double gain = 1., offset = 0., cc = 0.;
-    const Vec2 initial(x.x, x.y);
-    Vec2 pos = initial;
-    for (int it = 0; it <= 6; it++) {
-      Eigen::Matrix4d h = Eigen::Matrix4d::Zero();
-      Eigen::Vector4d g = Eigen::Vector4d::Zero();
-      double sy = 0, sxx = 0, syy = 0, sxy = 0, ws = 0;
-      for (const auto& p : values_) {
-        const Vec2 q = warp * p.delta + pos;
-        if (q.x() < 2 || q.x() >= image.cols - 3 || q.y() < 2 ||
-            q.y() >= image.rows - 3)
-          return false;
-        const double value = Interpolate(image, q);
-        const double d = value - gain * p.value - offset;
-        sy += p.weight * value;
-        sxx += p.weight * p.value * p.value;
-        syy += p.weight * value * value;
-        sxy += p.weight * value * p.value;
-        ws += p.weight;
-        const double w =
-            it ? p.weight * 12. / std::max(12., std::abs(d)) : p.weight;
-        Eigen::Vector4d j;
-        for (int k = 0; k < 2; ++k) {
-          const Vec2 axis = Vec2::Unit(k);
-          j[k] = .5 *
-                 (Interpolate(image, q + axis) - Interpolate(image, q - axis));
-        }
-        j[2] = -p.value;
-        j[3] = -1.;
-        g.noalias() += w * d * j;
-        h.selfadjointView<Eigen::Lower>().rankUpdate(j, w);
-      }
-      const double yy = syy - sy * sy / ws;
-      if (yy < 2. * ws) return false;
-      cc = sxy / std::sqrt(sxx * yy);
-      if (it == 6) break;
-      if (!it) {
-        offset = sy / ws;
-        continue;
-      }
-      h(0, 0) += 4.;
-      h(1, 1) += 4.;
-      h(2, 2) += 200.;
-      g[2] += 200. * (gain - 1.);
-      const Eigen::Vector4d delta = h.ldlt().solve(-g);
-      if (!delta.allFinite()) return false;
-      pos += delta.head<2>();
-      if ((pos - initial).squaredNorm() > 9.) return false;
-      gain += delta[2];
-      offset += delta[3];
-      if (it >= 2 && delta.head<2>().norm() < .002) break;
-    }
-    if (cc < min_cc || gain < .25 || gain > 3.) return false;
-    x = Pixel(pos.x(), pos.y());
-    return true;
-  }
-
- private:
-  static constexpr int kRadius = 5;
-  struct Sample {
-    Vec2 delta;
-    double value, weight;
-  };
-  std::array<Sample, (2 * kRadius + 1) * (2 * kRadius + 1)> values_;
-};
-
 struct Ray {
   const StereoFrame* frame;
   Observation* observation;
@@ -756,7 +657,7 @@ void AlignTrack(const ViewProjection& camera, ImageCache& cache,
   std::stable_sort(track.begin(), track.end(), [](const Ray& a, const Ray& b) {
     return a.score < b.score;
   });
-  Patch patch;
+  PhotometricPatch patch;
   const auto host = std::find_if(track.begin(), track.end(), [&](const Ray& r) {
     return patch.Read(cache.Get(r.frame->id)->left, r.observation->pixel);
   });
@@ -869,7 +770,7 @@ const Hit* PatchHost(const ViewProjection& camera, const Frames& frames,
 void Refind(const ViewProjection& camera, const Frames& frames,
             const Vector3& x, const std::vector<Hit>& track, const Hit& host,
             double scale, ImageCache& cache, std::vector<SearchTarget>& targets,
-            ReobservationStats& stats, size_t first, float weight) {
+            ReobservationStats& stats, size_t first, float weight, bool allow_revisits) {
   const auto& anchor = frames[host.first];
   const Pixel pixel = host.second->pixel;
   const double range = (x - targets[host.first].center).norm();
@@ -877,6 +778,9 @@ void Refind(const ViewProjection& camera, const Frames& frames,
   std::vector<std::pair<double, size_t>> ranked;
   for (size_t i = first; i < frames.size(); ++i) {
     const auto& view = frames[i];
+    if (!allow_revisits &&
+        std::abs(view.timestamp - anchor.timestamp) * 1.e-9 >= kLinkAgeSeconds)
+      continue;
     const auto& dst = targets[i];
     if (dst.additions.size() >= 140 || view.status == "placeholder" ||
         view.status == "imu_bridge")
@@ -903,7 +807,7 @@ void Refind(const ViewProjection& camera, const Frames& frames,
   if (ranked.empty()) return;
   std::sort(ranked.begin(), ranked.end());
   const auto source = cache.Get(anchor.id);
-  Patch patch;
+  PhotometricPatch patch;
   if (!patch.Read(source->left, pixel)) return;
   int attempts = 0;
   std::vector<int64_t> accepted;
@@ -924,7 +828,7 @@ void Refind(const ViewProjection& camera, const Frames& frames,
     Pixel expected;
     if (!camera.Left(local, expected)) continue;
     Pixel q = expected, back = pixel;
-    Patch reverse;
+    PhotometricPatch reverse;
     if (!patch.Align(image->left, warp, q, .946) || !dst.Available(q) ||
         cv::norm(q - expected) > 2.5 || !reverse.Read(image->left, q) ||
         !reverse.Align(source->left, warp.inverse(), back, .936) ||
@@ -962,7 +866,7 @@ void Reproject(const StereoSequence& reader, Frames& views,
                const Points& points, double scale,
                const std::function<void()>& checkpoint,
                ReobservationStats& stats, ImageCache& cache, size_t first,
-               float weight) {
+               float weight, bool allow_revisits = true) {
   if (first >= views.size()) return;
   const auto size = cache.Get(views[first].id)->left.size();
   std::vector<std::vector<Hit>> tracks(points.size());
@@ -985,7 +889,7 @@ void Reproject(const StereoSequence& reader, Frames& views,
         PatchHost(ViewProjection(reader), views, targets, x, tracks[k]);
     if (host)
       Refind(ViewProjection(reader), views, x, tracks[k], *host, scale, cache,
-             targets, stats, first, weight);
+             targets, stats, first, weight, allow_revisits);
   }
   // Keep all host pointers and search evidence immutable until the end.
   for (size_t i = first; i < views.size(); ++i) {
@@ -1000,9 +904,9 @@ void Reproject(const StereoSequence& reader, Frames& views,
 void RefindTracks(const StereoSequence& reader, Frames& views,
                   const Points& points, double scale,
                   const std::function<void()>& checkpoint,
-                  ReobservationStats& stats) {
+                  ReobservationStats& stats, bool allow_revisits) {
   ImageCache cache(reader, false);
-  Reproject(reader, views, points, scale, checkpoint, stats, cache, 0, 1.f);
+  Reproject(reader, views, points, scale, checkpoint, stats, cache, 0, 1.f, allow_revisits);
 }
 
 void BindActiveSightings(const std::unordered_map<int, size_t>& slots,
@@ -1036,6 +940,7 @@ struct HistoryPatches::Impl {
   ImageCache images, flow;
   ObservationNoise noise;
   double sigma;
+  bool road_loop;
 
   // Only poses, filtered rays and mature 3-D anchors survive eviction.
   // The decoded pyramids have a separate, byte-bounded LRU.
@@ -1057,7 +962,7 @@ struct HistoryPatches::Impl {
         noise(config.pixel_noise, ViewProjection(sequence).raw()
                                       ? "raw_sensor_pixel"
                                       : "rectified_pixel"),
-        sigma(config.visual_sigma) {}
+        sigma(config.visual_sigma), road_loop(config.vehicle_motion) {}
 };
 
 HistoryPatches::HistoryPatches(const StereoSequence& reader,
@@ -1079,7 +984,7 @@ std::vector<Observation> HistoryPatches::LoopPixels(
   ReobservationStats stats;
   MatchPair({Matrix3::Identity(), pixels}, h.flow, host, *destination,
             ViewProjection(h.reader), target_from_host, points_in_host, 1.,
-            {}, matches, stats);
+            {}, matches, stats, h.road_loop);
   std::vector<Observation> result;
   result.reserve(matches.size());
   for (const auto& m : matches) result.push_back({m.point, m.pixel});
@@ -1300,7 +1205,7 @@ void HistoryPatches::Align(Frames& views, const Points& points, size_t first,
   ReobservationStats stats;
   if (recover)
     Link(impl_->reader, views,
-         Prepare(ViewProjection(impl_->reader), views, points), points, 1., 1.5,
+         Prepare(ViewProjection(impl_->reader), views, points), points, 1., kLinkAgeSeconds,
          impl_->flow, checkpoint, stats, first, 6);
 
   // Older observations have already been aligned. Always look backwards
@@ -1333,7 +1238,7 @@ void HistoryPatches::Align(Frames& views, const Points& points, size_t first,
         }
         if (host) {
           const auto& hit = track[index];
-          Patch patch;
+          PhotometricPatch patch;
           if (patch.Read(cache.Get(views[hit.first].id)->left, hit.second)) {
             const auto warp = camera.Warp(x, *host, view.pose);
             Pixel pixel = o.pixel;

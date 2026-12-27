@@ -111,6 +111,20 @@ void PreintegrationAndResidual() {
     rejected = true;
   }
   Check(rejected, "IMU gaps cannot be silently integrated");
+  std::vector<ImuSample> burst(3);
+  burst[1].timestamp = 20060043;
+  burst[2].timestamp = 20100217;
+  rejected = false;
+  try {
+    TangentPreintegrate(burst, noise);
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  Check(rejected, "unconfigured streams must keep the original gap threshold");
+  burst[1].max_interval_ns = 20500000;
+  Check(std::abs(Preintegrate(burst, noise).dt - .020100217) < 1e-12 &&
+            std::abs(TangentPreintegrate(burst, noise).dt - .020100217) < 1e-12,
+        "a bounded delivery jitter must preserve both sensor intervals");
 }
 // With zero specific force the continuous scalar velocity/bias covariance
 // has a closed form. Recover it through the actual 15 residuals, including
@@ -368,6 +382,30 @@ void StationaryRequiresVisualAndImuEvidence() {
   keyframe::StationaryWindow result;
   Check(keyframe::StationaryEvidence(frames, samples, {640, 480}, result),
         "Stationary detection must tolerate a large raw gyro bias");
+  auto near = frames;
+  std::vector<ImuSample> low_rate;
+  for (size_t i = 0; i < samples.size(); i += 2) low_rate.push_back(samples[i]);
+  for (auto& f : near) f.observations.resize(60);
+  Check(!keyframe::StationaryEvidence(near, low_rate, {640, 480}, result),
+        "few far points alone cannot establish a stop");
+  for (auto& f : near) f.ground_velocity = keyframe::GroundVelocity{{.003, -.002}, .03};
+  Check(keyframe::StationaryEvidence(near, low_rate, {640, 480}, result),
+        "confirmed lower-image stillness should supplement sparse mapped tracks");
+  auto vibration = near;
+  for (size_t i = 1; i < vibration.size(); ++i)
+    for (auto& o : vibration[i].observations) o.pixel.x += i % 2 ? .24f : -.24f;
+  Check(keyframe::StationaryEvidence(vibration, low_rate, {640, 480}, result),
+        "subpixel vibration with a steady road must allow a stop");
+  for (auto& f : vibration) f.ground_velocity->metres_per_second.x() = .015;
+  Check(!keyframe::StationaryEvidence(vibration, low_rate, {640, 480}, result),
+        "slow consistent creep must not be classified as vibration");
+  auto creeping = frames;
+  for (auto& f : creeping) f.ground_velocity = keyframe::GroundVelocity{{.015, 0.}, .03};
+  Check(!keyframe::StationaryEvidence(creeping, low_rate, {640, 480}, result),
+        "a stable distant background cannot override sustained near-ground movement");
+  near[10].ground_velocity->metres_per_second.x() = .3;
+  Check(!keyframe::StationaryEvidence(near, low_rate, {640, 480}, result),
+        "moving ground must veto a stationary distant background");
   const Vector3 slow(.01, -.01, .01), moving_fast(.2, 0, 0);
   Check(result.AllowsZeroVelocity(result.gyro_mean, slow, slow) &&
             !result.AllowsZeroVelocity(result.gyro_mean, moving_fast, slow) &&

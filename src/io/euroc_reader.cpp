@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <opencv2/imgproc.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include "tiger_vslam/euroc.h"
@@ -117,6 +119,32 @@ std::vector<std::pair<int64_t, std::string>> ImageList(
   }
   return result;
 }
+
+// An uncompressed ROS bag can serve as the backing file for packed mono8
+// frames. The adapter validates the ROS records; playback only needs byte
+// ranges. Keep independent cursors for the front end and place recognition.
+constexpr std::string_view kMono8 = "mono8:";
+std::vector<std::streamoff> Mono8Offsets(
+    const std::filesystem::path& path, cv::Size size,
+    const std::vector<std::string>& names) {
+  const auto bytes = std::filesystem::file_size(path);
+  const auto pixels = uint64_t(size.width) * size.height;
+  std::vector<std::streamoff> offsets;
+  offsets.reserve(names.size());
+  for (const auto& name : names) {
+    if (name.compare(0, kMono8.size(), kMono8) != 0)
+      throw std::runtime_error("Mixed mono8 offsets and image filenames");
+    uint64_t offset = 0;
+    const auto end = name.data() + name.size();
+    const auto parsed = std::from_chars(name.data() + kMono8.size(), end, offset);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || pixels > bytes ||
+        offset > bytes - pixels ||
+        offset > uint64_t(std::numeric_limits<std::streamoff>::max()))
+      throw std::runtime_error("Invalid mono8 byte range: " + name);
+    offsets.push_back(static_cast<std::streamoff>(offset));
+  }
+  return offsets;
+}
 }  // namespace
 StereoImageMode DetectEurocImageMode(const std::filesystem::path& directory,
                                      bool monocular) {
@@ -152,6 +180,21 @@ StereoSequence::StereoSequence(const std::filesystem::path& directory,
     auto exposures = raw ? ReadRawExposures(directory / "cam0/exposure.csv",
                                             timestamps_)
                          : std::vector<double>{};
+    if (names.front().compare(0, kMono8.size(), kMono8) == 0) {
+      const auto file = directory / "cam0/data.mono8";
+      loader_ = [file, size = calibration.size,
+                 offsets = Mono8Offsets(file, calibration.size, names),
+                 exposures = std::move(exposures)](int index) {
+        std::ifstream input(file, std::ios::binary);
+        cv::Mat pixels(size, CV_8UC1);
+        if (!input.seekg(offsets.at(index)).read(
+                reinterpret_cast<char*>(pixels.data), pixels.total()))
+          throw std::runtime_error("Cannot read mono8 frame from " + file.string());
+        return StereoImages{std::move(pixels), {},
+                            exposures.empty() ? 0 : exposures.at(index), 0};
+      };
+      return;
+    }
     loader_ = [directory, raw, size = calibration.size, names = std::move(names),
                exposures = std::move(exposures)](int index) {
       const auto path = directory / "cam0/data" / names.at(index);

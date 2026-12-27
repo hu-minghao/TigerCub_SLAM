@@ -351,7 +351,9 @@ void TrajectoryView::AppendImu(const std::vector<ImuOdometrySample>& samples,
 void TrajectoryView::SetSnapshot(
     std::shared_ptr<const RuntimeSnapshot> snapshot) {
   const bool entering_enu = ground_ && snapshot && snapshot->global_pose && !GlobalScene();
-  const bool reset = !snapshot || !snapshot_ || entering_enu ||
+  const bool entering_vi = snapshot && snapshot->live_vi_map &&
+                           (!snapshot_ || !snapshot_->live_vi_map);
+  const bool reset = !snapshot || !snapshot_ || entering_enu || entering_vi ||
                      snapshot->generation != snapshot_->generation;
   const bool keep_view = !reset && snapshot->final && !snapshot_->trajectory.empty() &&
                          !snapshot->trajectory.empty() && !GlobalScene();
@@ -771,6 +773,10 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
         // Apply the correction published with this visual anchor, never
         // the most recent transform to an entire historical IMU stream.
         map_from_body = Compose(track[aligned].enu_from_odom, point.odom_from_body);
+      } else if (snapshot_->vi_global_metrics) {
+        // The graph shares the initial metric gauge of the continuous
+        // odometer. Reattaching its samples would hide the loop correction.
+        map_from_body = point.odom_from_body;
       } else {
         while (anchor != snapshot_->trajectory.end() && anchor->frame < point.reference) ++anchor;
         if (anchor == snapshot_->trajectory.end()) break;
@@ -859,7 +865,8 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
   if (show_before)
     legend.push_back({"精化前", QColor("#ff9f43"), Qt::DashLine});
   if (!geo && show_after)
-    legend.push_back({ground_ ? "局部跟踪" : snapshot_->final ? "精化后" : "估计",
+    legend.push_back({ground_ ? "局部跟踪" : snapshot_->live_vi_map ? "VI 全局地图" :
+                       snapshot_->final ? "精化后" : "估计",
                       QColor("#2ee6df")});
   if (keyframes_visible_ && show_after)
     legend.push_back({"关键帧", QColor("#f0c665"), Qt::DotLine});

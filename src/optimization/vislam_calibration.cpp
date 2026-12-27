@@ -4,6 +4,8 @@
 #include <Eigen/SVD>
 #include <algorithm>
 
+#include "vislam_rig.h"
+
 namespace keyframe::inertial {
 namespace {
 Vector3 LogRotation(const Matrix3& r) {
@@ -80,22 +82,31 @@ void FitStationary(const std::vector<StereoFrame>& poses,
   cal.gravity_local = -first_body.rotation * accel;
 }
 
-void FitGyroBias(const std::vector<StereoFrame>& poses,
-                 const ImuData& imu, const StereoConfig& config,
-                 Calibration& cal, bool short_window) {
+void FitGyroBias(const std::vector<StereoFrame>& poses, const ImuData& imu,
+                 StereoConfig& config, Calibration& cal, bool short_window) {
   const auto integrate = *config.online_vislam == PreintegrationMethod::kTangent
                              ? TangentPreintegrate
                              : Preintegrate;
   const int pairs = static_cast<int>(poses.size()) - 1;
   Eigen::MatrixXd j(3 * pairs, 3);
   Eigen::VectorXd e(3 * pairs);
+  const bool check_rig = config.vehicle_motion &&
+      (config.EstimateRotation() || config.EstimateTranslation() || config.estimate_time_offset);
+  RigSchedule motion;
+  RigState rig;
+  rig.nominal_ns = cal.offset_ns;
+  bool rotation = false, translation = false, clock = false;
   for (int i = 1; i <= pairs; ++i) {
     const auto& previous = poses[i - 1];
     const auto& current = poses[i];
-    const auto delta = integrate(
-        imu.Between(previous.timestamp + cal.offset_ns,
-                    current.timestamp + cal.offset_ns),
-        imu.noise(), cal.bias);
+    const auto packets = imu.Between(previous.timestamp + cal.offset_ns,
+                                     current.timestamp + cal.offset_ns);
+    const auto delta = integrate(packets, imu.noise(), cal.bias);
+    if (check_rig && motion.Observe(config, delta, packets, rig)) {
+      rotation |= rig.rotation;
+      translation |= rig.translation;
+      clock |= rig.clock;
+    }
     const Matrix3 visual =
         previous.pose.rotation * current.pose.rotation.transpose();
     const Matrix3 bc = cal.body_from_camera.rotation;
@@ -119,6 +130,14 @@ void FitGyroBias(const std::vector<StereoFrame>& poses,
   const Matrix3 system = j.transpose() * j + regularization * Matrix3::Identity();
   const Vector3 bias = system.ldlt().solve(-j.transpose() * e);
   if (bias.allFinite() && bias.norm() < .3) cal.bias.head<3>() += bias;
+  if (check_rig) {
+    // These switches belong only to this startup fit. Normal joint
+    // calibration can unlock them later during a supported manoeuvre.
+    config.estimate_imu_extrinsics = false;
+    config.estimate_extrinsic_rotation = rotation;
+    config.estimate_extrinsic_translation = translation;
+    config.estimate_time_offset = clock;
+  }
 }
 
 void FitRotation(const std::vector<StereoFrame>& poses, const ImuData& imu,
@@ -191,7 +210,10 @@ void FitRotation(const std::vector<StereoFrame>& poses, const ImuData& imu,
     if (cal.rotation_observable)
       cal.body_from_camera.rotation = ExpRotation(dx.segment<3>(3)) * bc;
     if (cal.offset_observable) cal.offset_ns += std::llround(dx[6] * 1e9);
-    if (std::abs(cal.offset_ns - nominal) > 10000000) {
+    if (std::abs(cal.offset_ns - nominal) > 10000000 ||
+        (cal.offset_observable &&
+         !imu.CoversInterval(poses.front().timestamp + cal.offset_ns,
+                             poses.back().timestamp + cal.offset_ns))) {
       cal.offset_ns = nominal;
       cal.offset_observable = false;
     }
@@ -384,7 +406,7 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
   // known gravity magnitude. Fit that component alone and keep the other
   // two frozen. Scale must still be observable without the bias prior.
   const bool vertical_only = small_turn && !rank && time > 0. &&
-                             std::abs(dv.norm() / time - 9.81) < .4;
+                             std::abs(dv.norm() / time - config.gravity_magnitude) < .4;
   if (vertical_only) {
     const Vector3 up = first.rotation.transpose() * dv.normalized();
     active = up * up.transpose();
@@ -436,14 +458,14 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
   Eigen::VectorXd x = a.colPivHouseholderQr().solve(y);
   // Constrain gravity during the joint fit, before committing scale and
   // bias. Each iteration solves for absolute parameters in a tangent plane.
-  if ((rank || mono) && std::abs(x.segment<3>(3).norm() - 9.81) < 1.5) {
+  if ((rank || mono) && std::abs(x.segment<3>(3).norm() - config.gravity_magnitude) < 1.5) {
     const Eigen::MatrixXd gravity_columns = a.middleCols(3, 3);
     for (int k = 0; k < 4; ++k) {
       Eigen::MatrixXd system = a;
       const Vector3 down = x.segment<3>(3).normalized();
       const Matrix3 horizontal = Matrix3::Identity() - down * down.transpose();
       system.middleCols(3, 3) = gravity_columns * horizontal;
-      Eigen::VectorXd rhs = y - gravity_columns * (9.81 * down);
+      Eigen::VectorXd rhs = y - gravity_columns * (config.gravity_magnitude * down);
       if (refinement || mono) {
         // A bad map position contaminates several differenced accelerations.
         // Use a single Cauchy weight for all three axes of each observation,
@@ -466,7 +488,7 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
         }
       }
       x = system.colPivHouseholderQr().solve(rhs);
-      x.segment<3>(3) = (9.81 * down + horizontal * x.segment<3>(3)).eval();
+      x.segment<3>(3) = (config.gravity_magnitude * down + horizontal * x.segment<3>(3)).eval();
     }
   }
   if (refinement) {
@@ -477,14 +499,14 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
         Eigen::Map<const Eigen::Matrix3Xd>(error.data(), 3, n / 3)
             .colwise() + x.segment<3>(3);
     if (!x.allFinite() || residual.squaredNorm() > n * .05 * .05 ||
-        std::abs(x.segment<3>(3).norm() - 9.81) > .01 ||
+        std::abs(x.segment<3>(3).norm() - config.gravity_magnitude) > .01 ||
         x.segment<3>(6).norm() > .5)
       return std::nullopt;
     if (holdout) {
       const auto& h = *holdout;
       const Vector3 innovation = h.leftCols<6>() * x.segment<6>(3) +
                                  h.col(6) * scale_delta - h.col(7);
-      const Vector3 previous = h.leftCols<3>() * Vector3(0, 0, 9.81) - h.col(7);
+      const Vector3 previous = h.leftCols<3>() * Vector3(0, 0, config.gravity_magnitude) - h.col(7);
       // Include model mismatch (0.03 m/s²) as well as differenced pixel noise.
       const double sigma = std::hypot(.03, acceleration_sigma);
       if (!innovation.allFinite() || innovation.norm() > 4 * sigma ||
@@ -525,7 +547,7 @@ std::optional<Vector3> FitAcceleration(const std::vector<StereoFrame>& poses,
       *diagnostics = {scale, rms, sensitivity / root_count, required,
                       x.segment<3>(3).norm(), x.segment<3>(6).norm(), rank};
     cal.scale_observable = cal.scale_observable && x.allFinite() &&
-        scale > 0 && std::abs(x.segment<3>(3).norm() - 9.81) < .1 &&
+        scale > 0 && std::abs(x.segment<3>(3).norm() - config.gravity_magnitude) < .1 &&
         x.segment<3>(6).norm() < .8 && rms < .04 &&
         sensitivity > required * root_count;
     if (cal.scale_observable) {
@@ -571,11 +593,12 @@ std::optional<Calibration> Calibrate(const std::vector<StereoFrame>& poses,
   // Stereo baseline fixes the metric scale. Start from a linear gyro bias
   // solve, then refine it together with mounting and clock only if observable.
   const bool short_window = mode == CalibrationMode::kMonocularShort;
-  FitGyroBias(poses, imu, config, cal, short_window);
-  if (!short_window) FitRotation(poses, imu, config, cal);
+  auto startup = config;
+  FitGyroBias(poses, imu, startup, cal, short_window);
+  if (!short_window) FitRotation(poses, imu, startup, cal);
   if (!cal.bias.allFinite() || cal.bias.head<3>().norm() > .3)
     return std::nullopt;
-  FitAcceleration(poses, imu, config, cal, stereo, false, diagnostics,
+  FitAcceleration(poses, imu, startup, cal, stereo, false, diagnostics,
                   Matrix3::Identity(), short_window);
   return cal;
 }

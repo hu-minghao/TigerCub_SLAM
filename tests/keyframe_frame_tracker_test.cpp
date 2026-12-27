@@ -94,6 +94,15 @@ void LocalReseedBudget() {
 }
 
 void StereoMotionEvidence() {
+  StereoConfig cfg;
+  cfg.online_vislam = PreintegrationMethod::kTangent;
+  cfg.rolling_shutter = false;
+  cfg.track_outliers = true;
+  Check(!UseViMotionChecks(cfg), "indoor rectified tracking changed");
+  cfg.vehicle_motion = true;
+  Check(UseViMotionChecks(cfg), "rectified vehicle could not verify motion");
+  cfg.track_outliers = false;
+  Check(!UseViMotionChecks(cfg), "vehicle cannot disable motion filtering");
   const Camera camera{200, 200, 160, 120, .1};
   StereoModelContext model(camera, 320, 240);
   cv::Mat image(240, 320, CV_8UC1), previous(image.size(), image.type());
@@ -169,12 +178,14 @@ void IndependentMotionSupport() {
   }
   const auto project = [&](int i) { return std::optional<cv::Point2f>(predicted[i]); };
   auto tracked = all;
-  Check(ScreenPredictedFlow(tracked, {640, 480}, project) == 64 &&
+  bool support = false;
+  Check(ScreenPredictedFlow(tracked, {640, 480}, project, &support) == 64 && support &&
             tracked.size() == 32 && tracked.front().point == 0 &&
             tracked.back().point == 31, "Moving majority hid distributed map support");
   tracked = all;
   for (auto& o : tracked) o.pixel.y += 18;
-  Check(!ScreenPredictedFlow(tracked, {640, 480}, project) && tracked.size() == 96,
+  Check(!ScreenPredictedFlow(tracked, {640, 480}, project, &support) && !support &&
+            tracked.size() == 96,
         "A wrong inertial prediction must not erase optical flow");
   tracked = all;
   for (int i = 0; i < 32; ++i) tracked[i].pixel = predicted[i] = {40.f + i, 42.f};
@@ -656,12 +667,53 @@ void Sequence(const std::filesystem::path& root, StereoImageMode mode) {
   parallel_tracker.RememberMapPatches(images.left, history.back());
   const auto recovery_map = Snapshot(tracker, history, points, *factory, config);
   StereoFrame serial_recovery, parallel_recovery;
-  tracker.RecoverMapObservations(serial_recovery, *recovery_map, images.left);
+  TrackingWorkStatistics patches;
+  tracker.RecoverMapObservations(serial_recovery, *recovery_map, images.left,
+                                 0, 1., {}, false, &patches);
   parallel_tracker.RecoverMapObservations(parallel_recovery, *recovery_map,
                                           images.left);
   Check(serial_recovery.observations.size() >= 16 &&
             serial_recovery.observations.size() == parallel_recovery.observations.size(),
         "Parallel patch evaluation must retain the serial recovery cohort");
+  Check(patches.map_patch_attempts >= serial_recovery.observations.size() &&
+            patches.map_patch_matches == serial_recovery.observations.size(),
+        "pre-pose patch attempts and admitted measurements must be counted");
+  {
+    // After a map merge a patch may still be keyed by the old landmark ID.
+    // A temporal observation of the canonical landmark owns this exposure,
+    // even if the patch would pass the pixel-distance duplicate check.
+    StereoConfig mono;
+    mono.image_mode = mode;
+    mono.monocular = true;
+    mono.online_vislam = PreintegrationMethod::kTangent;
+    mono.mono_map_matching = true;
+    FrameTracker active(reader.camera(), mono, nullptr,
+                        mode == StereoImageMode::kRawModel ? reader.model() : nullptr, factory);
+    active.RememberMapPatches(images.left, initial);
+    auto selected = recovery_map->points();
+    const auto& match = serial_recovery.observations.front();
+    const int canonical = static_cast<int>(points.size());
+    auto merged = *recovery_map->FindPoint(match.point);
+    merged.id = merged.canonical_id = canonical;
+    for (auto& p : selected)
+      if (p.id == match.point) p.canonical_id = canonical;
+    selected.push_back(merged);
+    auto compact = LocalMapSnapshot::Create(recovery_map->token(), recovery_map->frames(),
+                                             std::move(selected), {});
+    StereoFrame temporal;
+    temporal.observations.push_back({canonical, match.pixel + cv::Point2f(6, 0), -1, -1});
+    active.RecoverMapObservations(temporal, *compact, images.left);
+    Check(std::count_if(temporal.observations.begin(), temporal.observations.end(),
+                        [&](const Observation& o) {
+                          return compact->CanonicalPoint(o.point) == canonical;
+                        }) == 1, "a merged landmark entered the pose fit twice");
+    StereoFrame missing;
+    active.RecoverMapObservations(missing, *compact, images.left);
+    Check(std::count_if(missing.observations.begin(), missing.observations.end(),
+                        [&](const Observation& o) {
+                          return o.point == canonical && o.pixel == match.pixel;
+                        }) == 1, "the cached pixel did not follow its merged landmark");
+  }
   for (size_t i = 0; i < serial_recovery.observations.size(); ++i) {
     const auto& serial = serial_recovery.observations[i];
     const auto& parallel = parallel_recovery.observations[i];

@@ -43,6 +43,38 @@ with TemporaryDirectory() as tmp:
     assert result["frames"] == 3 and result["over_500_ms"] == 1
     assert result["frontend_90pct_within_50_ms"] is False
     assert "gnss" not in result and "runtime_global_evaluation" not in result
+    assert "tracking_snapshot" not in result
+    save(root, "frontend_waits", [["frame", "snapshot_ms"], [4, 1], [5, 2], [6, 3]])
+    save(root, "tracking_snapshots", [
+        ["frame", "retry", "keyframes", "points", "copied_observations",
+         "retained_observations", "frame_ids"],
+        [4, 0, 1, 45, 63, 74, "2 3 1"], [4, 1, 1, 45, 74, 74, "2 3 1"],
+        [5, 0, 2, 55, 61, 96, "3 4 2 1"], [6, 0, 2, 57, 62, 99, "4 5 3 2"]])
+    snapshot = report(root)["tracking_snapshot"]
+    assert snapshot["initial_wait_ms"]["p50"] == 2.
+    assert snapshot["requests"] == 3 and snapshot["retries"] == 1
+    assert snapshot["frames"]["max"] == 4 and snapshot["points"]["max"] == 57
+    assert snapshot["copied_observations"]["max"] == 63
+    assert snapshot["retained_observations"]["max"] == 99
+    assert "mono_map_matching" not in report(root)
+    save(root, "tracking_budget", [
+        ["frame", "flow_tracked", "map_patch_attempts", "map_patch_matches",
+         "map_patch_inliers", "mature_candidates", "mature_attempts", "mature_matches",
+         "mature_inliers", "anchor_attempts", "anchor_aligned", "anchor_inliers"],
+        [4, 75, 11, 4, 2, 55, 30, 3, 2, 48, 17, 16],
+        [5, 24, 5, 3, 0, 2, 2, 1, 1, 0, 0, 0],
+        [6, 65, 3, 2, 1, 0, 0, 0, 0, 45, 20, 20]])
+    matches = report(root)["mono_map_matching"]
+    assert matches["mature_inliers"] == 3 and matches["mature_inlier_frames"] == 2
+    assert matches["mature_inliers_flow_ge_60"] == 2 and matches["map_patch_inliers"] == 3
+    assert matches["anchor_inliers"] == 36 and matches["anchor_aligned"] == 37
+    assert "anchor_current_pixels" not in matches
+    save(root, "vislam", [
+        ["status", "anchor_current_pixels", "mature_current_pixels"],
+        ["fused", 7, 1], ["solver_rejected", 2, 1], ["fused", 6, 0]])
+    used = report(root)["mono_map_matching"]
+    assert used["anchor_current_pixels"] == 13 and used["mature_current_pixels"] == 1
+    assert used["fused_frames"] == 2
     (root / "gnss_summary.json").write_text(json.dumps(
         dict(mode="fix", aligned=True, poses=2, coasting=1, origin_lla=[1., 2., 3.])))
     (root / "runtime_evaluation.json").write_text(json.dumps(
@@ -51,6 +83,19 @@ with TemporaryDirectory() as tmp:
     assert status["runtime_evaluation"]["ate_cm"] == 300.
     assert status["runtime_global_evaluation"]["ate_cm"] == 40.
     assert status["gnss"] == dict(mode="fix", aligned=True, poses=2, coasting=1)
+    (root / "runtime_evaluation.json").write_text(json.dumps(
+        dict(online_body={"ate_cm": 81.}, vi_global_body={"ate_cm": 65.},
+             rtk_position_reference=True, live_vi_map=False, ate_cm=39.)))
+    (root / "run.json").write_text(json.dumps(
+        dict(vi_final_policy="auto", vi_final_executed=True,
+             vi_final_ground_height_m=.98, vi_revisits=False)))
+    vi = report(root)
+    assert vi["runtime_vi_global_evaluation"]["ate_cm"] == 65.
+    assert vi["runtime_evaluation"]["ate_cm"] == 81.
+    assert "runtime_global_evaluation" not in vi
+    assert vi["rtk_position_reference"] and vi["runtime_map_ate_cm"] == 39.
+    assert vi["vi_final_policy"] == "auto" and vi["vi_final_executed"]
+    assert vi["vi_final_ground_height_m"] == .98 and not vi["vi_revisits"]
     assert result["publish_interval_ms"]["max"] == 520
     assert result["frontend_ms"]["max"] == 501
     assert "imu" not in result and "wide_revisit" not in result
@@ -75,6 +120,35 @@ with TemporaryDirectory() as tmp:
     stats = report(root)
     assert stats["imu"]["mean_hz"] == 200.
     assert stats["loops"]["accepted"] == 1 and stats["loops"]["refit"] == 1
+    save(root, "metric_loop_updates", [
+        ["frame", "source", "kind", "latency_ms", "shift_m"],
+        [11, 10, "loop", 80, 5.4], [15, 12, "refit", 240, 5.1]])
+    body = ["timestamp_ns", "odom_from_body_tx", "odom_from_body_ty", "odom_from_body_tz"]
+    save(root, "metric_loop_raw", [body, [100, 1, 0, 0], [110, 2, 0, 0], [150, 3, 0, 0]])
+    save(root, "online_poses", [
+        ["frame", *body], [9, 90, 9, 9, 9], [10, 100, 1, 0, 0],
+        [11, 110, 2, 0, .02], [15, 150, 3, .3, .4]])
+    loop = report(root)["loops"]
+    assert loop["applied"] == 2 and loop["applied_by_kind"] == {"loop": 1, "refit": 1}
+    assert loop["loop_latency_ms"]["p50"] == 80
+    shift = loop["online_correction"]
+    assert shift["matched"] == 3 and shift["first_changed_frame"] == 11
+    assert shift["first_shift_m"] == .02 and shift["last_shift_m"] == .5
+    assert "first_loop" not in shift
+    # Rotate the 2 m IMU centre around z by 180 degrees and translate it
+    # by 1 m. Neither the transform translation nor shift_m is the target.
+    save(root, "metric_loop_updates", [
+        ["frame", "timestamp_ns", "source", "reference", "kind", "latency_ms", "shift_m",
+         "tx", "ty", "tz", "qx", "qy", "qz", "qw"],
+        [11, 110, 10, 2, "loop", 80, 5.4, 1, 0, 0, 0, 0, 1, 0],
+        [15, 150, 12, 2, "refit", 240, 5.1, 0, 0, 0, 0, 0, 0, 1]])
+    (root / "run.json").write_text('{"mode":"monocular"}')
+    first = report(root)["loops"]["online_correction"]["first_loop"]
+    assert first["source"] == 10 and first["reference"] == 2 and first["frame"] == 11
+    assert first["constraint_shift_m"] == 5.4 and first["target_shift_m"] == 3.
+    assert first["published_shift_m"] == .02
+    (root / "run.json").write_text('{"mode":"stereo","multiview_odometry":false}')
+    assert "first_loop" not in report(root)["loops"]["online_correction"]
     # Signed clock delta matters. Include releases between IMU packets,
     # use the time offset, never interpolate across segment boundaries.
     save(root, "frontend_timeline", [
@@ -92,7 +166,10 @@ with TemporaryDirectory() as tmp:
         [5000000, 0, 1, 1000000000, 1000000010, 1000000020, 1000000030],
         [10000000, 0, 1, 1005000000, 1005000010, 1005000020, 1005000030],
         [25000000, 25000000, 2, 1020000000, 1020000010, 1020000020, 1020000030]])
-    latency = report(root)["exposure_timing"]
+    measured = report(root)
+    assert measured["measured_periods"] == 2 and measured["within_camera_period"] == 0
+    assert measured["camera_period_ms"]["p50"] == 5.
+    latency = measured["exposure_timing"]
     assert latency["matched"] == 2 and latency["frames"] == 3
     assert latency["scheduled_to_publish_ms"]["max"] == 547.5
     assert latency["over_500_ms"] == 1
@@ -119,6 +196,24 @@ with TemporaryDirectory() as tmp:
         assert "loop edges" in str(error)
     else:
         raise AssertionError("A refit inserted a duplicate pair of edges")
+
+    # A missing IMU interval can start a new segment in the same visual map.
+    # Only an actual map restart discards the accumulated closure edges.
+    (root / "run.json").write_text(json.dumps(dict(vehicle_motion=True)))
+    save(root, "metric_loops", [
+        ["segment", "status", "nodes", "edges", "graph_ms", "work_ms", "queue_ms"],
+        [1, "no_candidate", 1, 0, 0, 5, 1], [1, "accepted", 2, 3, 9, 12, 0],
+        [2, "no_candidate", 3, 4, 0, 5, 1], [2, "accepted", 4, 7, 9, 12, 0],
+        [2, "refit", 5, 8, 8, 11, 1], [3, "no_candidate", 1, 0, 0, 6, 0]])
+    assert report(root)["loops"]["accepted"] == 2
+    with (root / "metric_loops.csv").open("a") as f:
+        f.write("3,refit,2,3,8,10,1\n")
+    try:
+        report(root)
+    except ValueError as error:
+        assert "loop edges" in str(error)
+    else:
+        raise AssertionError("A new map inherited closure edges")
 
 # Test the exact count as well as the interpolated percentile. Nine frames
 # meet the inclusive bound even if interpolation yields a P90 above 50.

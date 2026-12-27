@@ -100,7 +100,7 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
           key == "cross_keyframe_landmarks" || key == "stereo_depth_filter" ||
           key == "rolling_shutter" || key == "track_ray_check" ||
           key == "track_outliers" || key == "image_rate_hz" ||
-          key == "weak_depth_rescue") {
+          key == "mono_map_matching" || key == "weak_depth_rescue") {
         if (!mapping_keys.insert(key).second)
           throw std::invalid_argument("Duplicate mapping key " + key);
         continue;
@@ -109,9 +109,11 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
           key == "gyro_walk_scale" || key == "accel_walk_scale" ||
           key == "online_calibration" || key == "estimate_time_offset" ||
           key == "gravity_aligned_odometry" || key == "gnss_joint_viba" ||
-          key == "deterministic_vi_replay" ||
+          key == "deterministic_vi_replay" || key == "vehicle_motion" ||
+          key == "vehicle_velocity" || key == "vehicle_ground" ||
           key == "stereo_pitch_calibration" || key == "multiview_odometry" ||
           key == "async_history" || key == "mono_scale_window_s" ||
+          key == "mono_stationary_start" || key == "gravity_magnitude" ||
           key == "multiview_history_noise" || key == "multiview_weak_history_noise" ||
           key == "multiview_refinement_noise" ||
           key == "multiview_gyro_rotation_sigma_rad" ||
@@ -171,7 +173,10 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
     mapping("cross_keyframe_landmarks", requested.cross_keyframe_landmarks);
     mapping("stereo_depth_filter", requested.stereo_depth_filter);
     mapping("weak_depth_rescue", requested.weak_depth_rescue);
+    mapping("mono_map_matching", requested.mono_map_matching);
     requested.mono_fast_init = boolean("mono_fast_init", requested.mono_fast_init);
+    requested.mono_stationary_start =
+        boolean("mono_stationary_start", requested.mono_stationary_start);
     if (!has_switch || !yaml["use_imu"].IsScalar())
       throw std::invalid_argument("Expected use_imu: true or false");
     const auto enabled = yaml["use_imu"].Scalar();
@@ -226,6 +231,28 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
         boolean("gnss_joint_viba", requested.gnss_joint_viba);
     requested.deterministic_vi_replay =
         boolean("deterministic_vi_replay", requested.deterministic_vi_replay);
+    requested.vehicle_motion = boolean("vehicle_motion", requested.vehicle_motion);
+    requested.vehicle_ground = boolean("vehicle_ground", requested.vehicle_ground);
+    if (const auto mount = yaml["vehicle_velocity"]) {
+      if (!mount.IsMap())
+        throw std::invalid_argument("vehicle_velocity must be a mapping");
+      auto& model = requested.vehicle_velocity.emplace();
+      std::unordered_set<std::string> seen;
+      for (const auto& entry : mount) {
+        const auto key = entry.first.as<std::string>();
+        if (!seen.insert(key).second)
+          throw std::invalid_argument("Duplicate vehicle_velocity." + key);
+        if (key == "sigma_mps") {
+          model.sigma_mps = entry.second.as<double>(NAN);
+        } else {
+          if ((key != "forward_imu" && key != "axle_imu_m") ||
+              !entry.second.IsSequence() || entry.second.size() != 3)
+            throw std::invalid_argument("Invalid vehicle_velocity." + key);
+          auto& x = key == "forward_imu" ? model.forward_imu : model.axle_imu_m;
+          for (int i = 0; i < 3; ++i) x[i] = entry.second[i].as<double>(NAN);
+        }
+      }
+    }
     requested.async_history = boolean("async_history", requested.async_history);
     requested.multiview_odometry =
         boolean("multiview_odometry", requested.multiview_odometry);
@@ -247,6 +274,7 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
     };
     requested.mono_scale_window_s =
         number("mono_scale_window_s", requested.mono_scale_window_s);
+    requested.gravity_magnitude = number("gravity_magnitude", requested.gravity_magnitude);
     requested.gyro_noise_scale =
         number("gyro_noise_scale", requested.gyro_noise_scale);
     requested.imu_noise_scale =
@@ -344,6 +372,22 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   }
   if (config.async_history && !config.multiview_odometry)
     throw std::invalid_argument("async_history requires multiview_odometry");
+  if (config.vehicle_motion && !config.online_vislam)
+    throw std::invalid_argument("vehicle_motion requires online VISLAM");
+  if (config.vehicle_ground &&
+      (!config.vehicle_motion || !config.monocular || !config.multiview_odometry))
+    throw std::invalid_argument("vehicle_ground requires monocular vehicle VI with history");
+  if (config.vehicle_velocity) {
+    auto& v = *config.vehicle_velocity;
+    if (!config.vehicle_motion ||
+        !v.forward_imu.allFinite() || !v.axle_imu_m.allFinite() ||
+        !std::isfinite(v.forward_imu.norm()) || v.forward_imu.norm() < 1.e-6 ||
+        !(v.sigma_mps > 0.) || !std::isfinite(v.sigma_mps))
+      throw std::invalid_argument(
+          "vehicle_velocity requires vehicle_motion, a nonzero "
+          "forward_imu vector, a finite axle_imu_m and positive sigma_mps");
+    v.forward_imu.normalize();
+  }
   config.ba_iterations = EffectiveLocalBaIterations(config);
   if (config.temporal_orb_max_hamming < 0 ||
       config.temporal_orb_max_hamming > kTemporalOrbDescriptorBits)
@@ -456,6 +500,12 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
         "mono_scale_window_s requires monocular VI and a duration of 2 to 12 seconds");
   if (config.mono_fast_init && (!config.monocular || !config.online_vislam))
     throw std::invalid_argument("mono_fast_init requires monocular VI");
+  if (config.mono_map_matching.value_or(false) && (!config.monocular || !config.online_vislam))
+    throw std::invalid_argument("mono_map_matching requires monocular VI");
+  if (config.mono_stationary_start && (!config.monocular || !config.online_vislam))
+    throw std::invalid_argument("mono_stationary_start requires monocular VI");
+  if (!(config.gravity_magnitude >= 9.7 && config.gravity_magnitude <= 9.9))
+    throw std::invalid_argument("Invalid gravity_magnitude in m/s^2");
   if (config.monocular) {
     if (config.online_vislam && config.historical_ba)
       throw std::invalid_argument("Monocular VI requires a single VI window");

@@ -44,7 +44,7 @@ bool Covered(const ImuData& imu, int64_t begin, int64_t end) {
       packets.begin(), packets.end(), begin,
       [](int64_t t, const ImuSample& p) { return t < p.timestamp; });
   for (; it != packets.end() && (it - 1)->timestamp < end; ++it)
-    if (it->timestamp - (it - 1)->timestamp > 20000000) return false;
+    if (!it->Follows((it - 1)->timestamp)) return false;
   return true;
 }
 

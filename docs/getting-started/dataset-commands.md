@@ -1,4 +1,4 @@
-# MH、KITTI 与原始鱼眼数据集运行命令
+# MH、KITTI、苏州录包与原始鱼眼数据集运行命令
 
 ISuit-V3 单目和双目滚动快门数据的时间戳配对、掩码、逐行校正和启动命令见 [WorldCode 数据指南](worldcode.md)。
 
@@ -27,7 +27,8 @@ cmake --build build-headless --target tiger_vslam -j2
 |---|---:|---:|---|---|
 | EuRoC MH_01_easy | 3682 | 3682 | 矫正针孔 | 视觉或视觉惯性 |
 | EuRoC MH_04_difficult | 2033 | 2032 | 矫正针孔 | 视觉或视觉惯性 |
-| KITTI 00 | 4541 | 4541 | 矫正针孔 | 纯视觉、单目或双目 VIO，可加 GNSS |
+| 苏州 vins / vins2 | 4901 / 4173 | — | 针孔 mono8 | 单目 VI，ROS 1 bag |
+| KITTI 00 | 4541 | 4541 | 矫正针孔 | 纯视觉、完整车载 VISLAM、单目或双目 VIO，可加 GNSS |
 | TUM VI Corridor4 | 1927 | 1927 | 原始 KB4 鱼眼 | 视觉或视觉惯性 |
 | TUM VI Room1 | 2821 | 2821 | 原始 KB4 鱼眼 | 视觉或视觉惯性 |
 | EuRoC V2_01_easy | 2280 | 2280 | 矫正针孔 | 视觉或视觉惯性 |
@@ -110,9 +111,62 @@ Room1 和 V2_01 的本机路径位于 `/tmp`，临时目录清理后要重新准
 ./build-headless/extras/tiger_vslam --euroc-dir "$HOME/data/MH_04_difficult/mav0" --config config/visual.yaml --image-mode rectified --stereo-cycle --no-gui --output results/mh04-visual-stereo-full
 ```
 
+## 苏州单目 VI
+
+在工程根目录的 Bash 终端中运行。需要 ROS 1 Noetic 的 Python 模块、NumPy 和 PyYAML。读取本地文件无需启动 roscore 或 rosbag play。两行启动命令各跑一包，关闭第一个窗口后再运行第二个。
+
+```bash
+source /opt/ros/noetic/setup.bash
+cfg="$HOME/vslam/catkin_vins_fusion_ws/yuanxiang/yuanxiang_mono_imu_config.yaml"
+
+./scripts/run_vislam_accuracy.sh --vins-mono "$cfg" --vehicle-ground --gui \
+  "$HOME/data/suzhou_vins_image.bag" "results/suzhou-1-$(date +%Y%m%d-%H%M%S)"
+
+./scripts/run_vislam_accuracy.sh --vins-mono "$cfg" --vehicle-ground --gui \
+  "$HOME/data/suzhou_vins2_image.bag" "results/suzhou-2-$(date +%Y%m%d-%H%M%S)"
+```
+
+- `--vins-mono` 读取主 YAML 和相对路径 `cam0_calib`，自动选择针孔单目 VI。支持未压缩的 ROS 1 v2.0 录包、紧密排列的 `sensor_msgs/Image` 单通道 `mono8` 和 `sensor_msgs/Imu`。话题名取自 YAML。首次运行在 `results/datasets/vins-mono` 建立小索引，后续按字节范围读原包。可设置 `TIGER_VINS_CACHE_DIR` 改变索引位置。保留原包及其路径。
+- 这两段适合加 `--vehicle-ground`。从静止起步，路面和相机高度相对稳定。手持、楼梯、相机高度频繁变化或无可见地面时去掉此项。程序先检查静止 IMU 和静止图像，失败时保留普通单目 VI 初始化。
+- 以上两条命令默认启用成熟地图点重匹配。加 `--no-mono-map-matching` 可单独关闭长轨迹重测和漏跟点搜索，保留地面标定、原有图块搜索和回环。其他单目 VI 配置可加 `--mono-map-matching` 试用。参见[两包在线与终局的实测对照](../benchmarks/suzhou-mono-vi-2026-12-27/frontend.md)。
+- YAML 中的 `freq: 15` 选择约 15 Hz 图像，保留全部 100 Hz IMU。加 `--image-rate-hz 0` 可使用所有约 30 Hz 图像。外参优化及时间估计分别跟随 `estimate_extrinsic`、`estimate_td`。固定时差可加 `--fixed-imu-offset`，用 `--imu-offset-s` 指定秒数。时间约定为 `t_imu = t_cam + td`。
+- 默认使用异步历史图和重力对齐的 4DoF 在线回环。去掉 `--gui` 可无界面运行。`--loop-model off` 关闭位姿图回环，再加 `--no-revisits` 可关闭独立的跨时段重访。局部地图、短窗 VIBA 和多视图历史图仍在工作。
+- `--vins-mono` 配合 `--vehicle-ground` 默认使用 `--final-policy auto`。有确认的回环或有效的全程地面尺度标定才执行终局求解。`--final-policy on-loop` 仅在有确认回环时求解，`--final-policy always` 强制求解。`--online-only` 跳过终局求解，可单独与任一回环模型组合。
+- 外部 RTK 仅供位置评价。命令中加 `--rtk-reference "$HOME/vslam/catkin_vins_fusion_ws/output/rtk_trj.txt"` 对应第一包，`--rtk-reference "$HOME/vslam/catkin_vins_fusion_ws/output/rtk_trj_2"` 对应第二包。评测需要 SciPy，结果写入输出目录的 `rtk_evaluation.json`。GUI 在三维轨迹的“参考”图层叠加轨迹，不启用 GNSS 融合。
+- 查看[外部 RTK 对照与复现命令](../benchmarks/suzhou-mono-vi-2026-12-27/rtk.md)、[局部地图和快照选帧](../design/mono-vi-local-map.md)、[起步标定](../benchmarks/suzhou-mono-vi-2026-12-27/report.md)和[在线回环核对方法](../design/vislam-online-loops.md#如何核对在线回环)。
+
 ## KITTI 00
 
-### 单目 VIO
+### 单目 VISLAM 全流程
+
+[准备原始 IMU 和左图](../../data/README.md#kitti-00-单目-vio)后，在仓库根目录执行。图像只读 `cam0`，不启用 GNSS。默认按 IMU 时钟回放，在线运行短窗、异步多视图历史图和重力对齐的 4DoF 回环。播放结束后执行分段多视图视觉惯性联合优化。
+
+```bash
+MAV0=results/datasets/kitti00-vio/mav0
+OUT="results/kitti00-vislam-$(date +%Y%m%d-%H%M%S)"
+./scripts/run_vislam_accuracy.sh --kitti00-vislam --monocular --gui --exit-on-finish \
+  "$MAV0" "$OUT"
+python3 scripts/compare_vislam_repeats.py "$MAV0" --kitti --include-pre-loop \
+  --include-imu --tiger "$OUT" --csv "$OUT/metrics.csv"
+```
+
+无界面时同时去掉 `--gui` 和 `--exit-on-finish`。需要加速回放时用 `--offline-imu --history-mode async`。只加 `--offline-imu` 会切换到同步历史图。分开查看 `native` 中的在线机体位姿、回环前位姿、IMU 包里程计和终局结果，`common` 使用它们共同覆盖的时间戳。[全序列实测与断流检查](../benchmarks/vehicle-vi-2026-12-26/report.md)列出各自的统计范围。
+
+| 选项 | 行为 |
+|---|---|
+| `--online-only` | 关闭终局优化，在线历史图与回环仍可用 |
+| `--ba-window N` | 设置短窗活动关键帧上限，至少 2。最近普通帧单独保留，不改变异步历史图容量 |
+| `--loop-model off` 或 `--loop-model se3` | 关闭在线回环或改用六自由度约束 |
+| `--no-vehicle-ground` | 不使用路面观测估计相机高度，适合路面不可见或支架高度可变的场景 |
+| `--no-track-outliers` | 关闭额外的运动一致性检查 |
+| `--calibrate-camera-imu` | 按运动激励分别放开相机外参和时差，配合 `--fixed-imu-offset` 可固定时差 |
+| `--vehicle-vi` | 其他车载设备用它替换 `--kitti00-vislam`。默认时差为零，用 `--imu-offset-s` 指定本机值 |
+
+KITTI 00 默认为固定时差 `t_imu = t_cam0 + 0.055 s`，相机外参取标定文件。[单目车载配置](../../config/vislam-vehicle-mono.yaml)的噪声倍数是本次实验的工程参数。其他设备应配置各自的 IMU 噪声和时钟，按安装情况决定是否使用路面和车轴速度约束。
+
+单目车载模式在 IMU 断流时保持视觉跟踪和局部 BA。若断流前的相机位移与历史图深度给出一致的尺度，程序会在最长 2 秒内按该尺度换算新增的视觉位移。失去连续跟踪、重新定位或恢复惯性测量都会结束这次接续。`visual_gap.csv` 记录初始化后缺少 IMU 时的曝光时间、跟踪标记和位移倍率，倍率为 1 表示沿用原始视觉位移。这段时间内没有实测 IMU 包就不发布逐包里程计。
+
+### 单目 VIO（原有轻量模式）
 
 首次运行请先[准备 KITTI 00 原始 IMU 和左图](../../data/README.md#kitti-00-单目-vio)。`--kitti00-vio` 已指定单目、仅在线、关闭回环。选择下面任意一条运行命令。桌面窗口可用空格暂停，另加 `--exit-on-finish` 会在回放结束后自动退出。
 

@@ -2,6 +2,7 @@
 #define TIGER_VSLAM_MONO_VI_SEED_H_
 #include <deque>
 #include <optional>
+#include "../optimization/vislam_rest_start.h"
 #include "tiger_vslam/imu.h"
 #include "tiger_vslam/mono_initializer.h"
 #include "tiger_vslam/stereo_image_prefetch.h"
@@ -32,6 +33,7 @@ struct GyroSeed {
   MonoInitialization initialization;
   int anchor = 0, second = 0;
   std::optional<Vector3> gyro_bias;
+  std::optional<inertial::MonoRestStart> rest{};
 };
 using SeedCheck =
     std::function<bool(const MonoInitialization&, const StereoImages&, int)>;

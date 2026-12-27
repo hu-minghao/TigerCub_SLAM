@@ -1,5 +1,7 @@
 # ISuit-V3 的启动、失跟与离线补轨
 
+**测试日期 2026-12-26**　·　[2026-12-26 测试总报告](../vislam-2026-12-26/report.md)
+
 [返回合并报告](report.md) · [46 次原始记录摘要](metrics/field.csv) · [输入与标定假设](metrics/field-input.json) · [复现步骤](method.md)
 
 本页的 `main` 指首次合并提交 `a217b27`。后续开启 `--track-outliers` 的单目和双目复测见[移动前景专项](foreground.md)，两批记录分开统计。

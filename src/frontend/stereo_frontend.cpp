@@ -13,6 +13,7 @@
 #include "tiger_vslam/observation_contract.h"
 #include "tiger_vslam/feature_parallel.h"
 #include "tiger_vslam/raw_stereo_frontend.h"
+#include "tiger_vslam/stereo_model_context.h"
 #include "tiger_vslam/stereo_photometric.h"
 
 namespace keyframe {
@@ -543,9 +544,12 @@ void StereoFrontend::RefillTemporalCandidates(
     if (corners.size() < static_cast<size_t>(std::min(needed / 2, 100)))
       detect(.0025);
   }
+  // A full balanced pool already contains weak corners from across the
+  // image. Keep the CLAHE rescue for lost tracks or a genuine shortage.
+  const bool full = corners.size() == static_cast<size_t>(needed);
+  const bool distributed = balance_candidates && !raw_context_ && mono_candidates_.size() >= 64;
   if (mapped.size() < kWeakTrackingObservations &&
-      !(raw_context_ && raw_context_->rollingShutter() &&
-        corners.size() == static_cast<size_t>(needed))) {
+      !(full && (distributed || (raw_context_ && raw_context_->rollingShutter())))) {
     StereoFrame reserved;
     reserved.observations = mapped;
     for (const auto& candidate : mono_candidates_)
@@ -604,6 +608,13 @@ std::vector<StereoSeed> StereoFrontend::PrepareSeeds(
                         (feature.pixel.y - camera_.cy) * depth / camera_.fy,
                         depth);
     seeds.push_back({feature, local});
+  }
+  if (stereo_flow.seed_reference_) {
+    const auto& reference = *stereo_flow.seed_reference_;
+    const StereoModelContext working(camera_, images.left.cols, images.left.rows);
+    VerifyStereoMotion(working.rig(), reference.previous_from_current,
+                       reference.previous, images.left, reference.mask,
+                       frame.observations.size(), seeds);
   }
   return seeds;
 }

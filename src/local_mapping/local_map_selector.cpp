@@ -71,6 +71,7 @@ class Selector {
   }
   Selection Build(const SnapshotRequirements& r) {
     copy_history_ = !trusted_owner_ || r.copy_history_observations;
+    summarize_ = r.summarize_keyframes;
     if (token_.reference_frame >= 0) {
       const auto& reference = Frame(token_.reference_frame);
       if (reference.timestamp != token_.reference_timestamp)
@@ -97,6 +98,15 @@ class Selector {
     const size_t hosts = std::min(r.host_frames.size(), FrameCap());
     if (hosts < r.host_frames.size()) stats_.truncated = true;
     for (size_t i = 0; i < hosts; ++i) AddOptionalFrame(r.host_frames[i]);
+    // Mandatory references and explicit hosts take precedence. Reuse the
+    // covisible baseline that survived VI marginalization before filling
+    // the remaining slots by recency. Feedback may already have retired it.
+    if (summarize_) {
+      for (const int id : {r.baseline_frame, r.baseline_partner})
+        if (frames_.size() < FrameCap() && id >= 0 && id <= token_.reference_frame &&
+            static_cast<size_t>(id) < map_.frames.size() && map_.frames[id].keyframe)
+          AddOptionalFrame(id);
+    }
     const size_t recent = std::min(map_.keyframes.size(), FrameCap());
     // History outside the recent window is normal selection, not lost work.
     for (size_t i = 0; i < recent && frames_.size() < FrameCap(); ++i)
@@ -112,10 +122,27 @@ class Selector {
     return selected_points_.empty() ? point_ids_.count(id) : selected_points_[id];
   }
   void RecordPoint(int id) {
+    // One-based slots allow a keyframe to update the canonical point
+    // without a second pass over the (possibly elided) measurements.
+    const auto slot = static_cast<unsigned>(points_.size());
     if (selected_points_.empty())
-      point_ids_.insert(id);
+      point_ids_.emplace(id, slot);
     else
-      selected_points_[id] = 1;
+      selected_points_[id] = slot;
+  }
+  SnapshotPoint& Selected(int id) {
+    return points_[(selected_points_.empty() ? point_ids_.at(id) : selected_points_[id]) - 1];
+  }
+  void Summarize(int frame, const Observation& o) {
+    auto& p = Selected(Selected(o.point).canonical_id);
+    if (p.first_keyframe < 0 || frame < p.first_keyframe) {
+      p.first_keyframe = frame;
+      p.first_pixel = o.pixel;
+    }
+    if (frame > p.last_keyframe) {
+      p.last_keyframe = frame;
+      p.last_pixel = o.pixel;
+    }
   }
   const StereoFrame& Frame(int id) const {
     if (id < 0 || static_cast<size_t>(id) >= map_.frames.size() ||
@@ -263,7 +290,9 @@ class Selector {
     // Once all point slots are assigned, a host with metadata only needs the
     // number of its observations that refer to those slots. Cell order can
     // affect which observations are kept, but cannot change this count.
-    const bool count_only = !copy_observations && points_.size() == PointCap();
+    const bool summarize = summarize_ && source.keyframe &&
+                           source.status != "imu_bridge" && source.status != "imu_supported";
+    const bool count_only = !copy_observations && !summarize && points_.size() == PointCap();
     size_t retained = 0;
     auto& cells = cells_;
     for (auto& cell : cells) cell.clear();
@@ -325,6 +354,7 @@ class Selector {
         ++visited;
         const auto& o = source.observations[cell[round]];
         if (!AddPoint(o.point)) continue;
+        if (summarize) Summarize(id, o);
         ++retained;
         if (copy_observations) frame.observations.push_back(o);
         if (retained == cap) break;
@@ -346,10 +376,12 @@ class Selector {
   std::vector<SnapshotPoint> points_;
   std::vector<size_t> observation_counts_;
   std::array<std::vector<size_t>, 16> cells_;
-  std::unordered_set<int> frame_ids_, point_ids_;
-  std::vector<uint8_t> selected_points_;
+  std::unordered_set<int> frame_ids_;
+  std::unordered_map<int, unsigned> point_ids_;
+  std::vector<unsigned> selected_points_;
   SnapshotStatistics stats_;
   bool copy_history_ = true;
+  bool summarize_ = false;
   bool trusted_owner_;
   const std::vector<uint8_t>* retired_;
   const std::vector<uint8_t>* retired_keyframes_;

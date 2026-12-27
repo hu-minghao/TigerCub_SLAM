@@ -5,15 +5,32 @@
 
 namespace keyframe {
 void RecentMapTracker::Remember(const cv::Mat& image,
-                                const StereoFrame& frame) {
-  for (auto it = images_.begin(); it != images_.end();)
-    if (frame.timestamp - it->second.timestamp > 4000000000LL)
-      it = images_.erase(it);
-    else
-      ++it;
+                                const StereoFrame& frame, bool retain_keyframes) {
+  recovery_cutoff_ = frame.timestamp - 4000000000LL;
+  if (!retain_keyframes) {
+    for (auto it = images_.begin(); it != images_.end();)
+      if (it->second.timestamp < recovery_cutoff_)
+        it = images_.erase(it);
+      else
+        ++it;
+  }
   if (frame.keyframe) images_[frame.id] = {frame.timestamp, image.clone(), {}};
   while (images_.size() > static_cast<size_t>(budget_.max_frames))
     images_.erase(images_.begin());
+  if (!retain_keyframes) return;
+  // Keep the original weak-tracking cache. Spend only the remaining image
+  // budget on older keyframes; these need no LK derivatives or pyramids.
+  size_t bytes = 0;
+  for (auto it = images_.rbegin(); it != images_.rend(); ++it) {
+    auto& host = it->second;
+    bytes += host.image.total() * host.image.elemSize();
+    if (host.timestamp >= recovery_cutoff_) continue;
+    if (bytes > (48u << 20)) {
+      images_.erase(images_.begin(), it.base());
+      break;
+    }
+    host.pyramid.clear();
+  }
 }
 int RecentMapTracker::Refine(const StereoImages& images, StereoFrame& current,
                              const std::vector<StereoFrame>& history,

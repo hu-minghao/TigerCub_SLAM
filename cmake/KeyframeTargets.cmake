@@ -46,6 +46,8 @@ add_library(tiger_vslam_stereo STATIC
   include/tiger_vslam/local_bundle_budget.h
   src/local_mapping/local_mapping_feedback.cpp
   src/local_mapping/local_projection.cpp
+  src/local_mapping/mature_projection.cpp
+  src/frontend/photometric_patch.h
   src/frontend/snapshot_relocalization.cpp
   src/local_mapping/local_map_snapshot.cpp
   src/local_mapping/local_map_selector.cpp
@@ -144,6 +146,7 @@ add_library(tiger_vslam_stereo STATIC
   src/map/canonical_observations.cpp
   src/loop/loop_fusion_matches.cpp
   src/loop/metric_loop.cpp
+  src/loop/vi_map.cpp
   src/loop/metric_loop_geometry.cpp
   src/loop/async_loop_worker.cpp
   src/loop/async_loop_correction.cpp
@@ -177,6 +180,9 @@ add_library(tiger_vslam_stereo STATIC
   src/optimization/vislam_selection.cpp
   src/optimization/vislam_marginalization.cpp
   src/optimization/vislam_calibration.cpp
+  src/optimization/vislam_rest_start.cpp
+  src/optimization/vislam_ground_flow.cpp
+  src/optimization/vislam_ground_calibration.cpp
   src/optimization/imu_stationary.cpp
   src/optimization/inertial_initializer.cpp
   src/optimization/stereo_inertial.cpp

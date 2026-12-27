@@ -3,6 +3,8 @@
 
 #include "tiger_vslam/euroc.h"
 #include "tiger_vslam/loop_event.h"
+#include "tiger_vslam/stereo_pose_graph.h"
+#include "tiger_vslam/vi_map.h"
 
 namespace keyframe {
 namespace inertial {
@@ -43,8 +45,11 @@ std::optional<MetricLoopFit> FitMetricLoop(
     const inertial::ViewProjection& camera, const CameraPose& initial,
     const std::vector<Landmark>& points, const std::vector<Observation>& matches);
 
+// A vehicle supplies travel in the uncorrected odometry frame since the
+// preceding publication. A zero distance holds a pending correction.
 void AdvanceMetricCorrection(const CameraPose& target, const Vector3& center,
-                             double dt, CameraPose& applied);
+                             double dt, CameraPose& applied,
+                             std::optional<double> travel_m = {});
 
 struct MetricLoopStats {
   size_t submitted = 0, processed = 0, dropped = 0;
@@ -61,13 +66,18 @@ class MetricLoopSession {
                     const std::filesystem::path& output);
   ~MetricLoopSession();
   // Only a restart anchored to an already published reference can keep
-  // its current transform. Pending work is invalidated in both cases.
-  void Reset(bool retain_origin = false);
+  // its current transform. Vehicle mode can retain the place graph across
+  // a window rebuild in the same map. Pending work is always invalidated.
+  void Reset(bool retain_origin = false, bool same_map = false);
   void Stop();
+  // Populated by Stop after the asynchronous worker has drained. Edges
+  // use exposure IDs and map target IMU coordinates into the host IMU.
+  const std::vector<StereoPoseGraphEdge>& VerifiedLoops() const;
   void Observe(const StereoFrame& frame, const CameraPose& world_from_body,
                const CameraPose& body_from_camera, const PointLookup& point_in_camera,
-               const std::vector<MetricRefit>* refits = nullptr);
+               const std::vector<MetricRefit>* refits = nullptr, bool bootstrap = false);
   const CameraPose& Correction() const;
+  ViMapUpdate MapUpdate() const;
   const CameraPose& Alternative() const;
   const MetricLoopStats& Statistics() const;
   std::optional<LoopEvent> TakeEvent();

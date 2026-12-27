@@ -4,6 +4,7 @@
 
 #include "tiger_vslam/imu.h"
 #include "tiger_vslam/imu_stationary.h"
+#include "tiger_vslam/stereo_pose_graph.h"
 namespace keyframe {
 namespace inertial {
 struct Calibration;
@@ -63,7 +64,8 @@ inertial::Solution SolveInertialBatch(
     std::vector<Landmark>& points, const StereoConfig& config,
     const std::vector<StationaryWindow>& stationary,
     const std::function<void()>& checkpoint,
-    const inertial::Calibration* calibrated = nullptr);
+    const inertial::Calibration* calibrated = nullptr,
+    const std::vector<StereoPoseGraphEdge>& loops = {});
 void WriteInertialSolution(const std::filesystem::path& path,
                            const std::vector<StereoFrame>& frames,
                            const inertial::Solution& solution,

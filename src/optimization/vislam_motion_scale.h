@@ -49,13 +49,21 @@ std::optional<double> FitMotionScale(
 
 class MotionScaleGate {
  public:
+  // A metric-map refit only moves centres newer than its anchor. Compare
+  // archived displacements in the same units without moving the old map.
+  void Rebase(int anchor, double ratio);
+  double BaselineScale(int end) const;
+  static std::optional<double> RoadFallback(std::optional<double> motion,
+                                            std::optional<double> road);
   std::optional<double> Confirm(int64_t timestamp, std::optional<double> ratio,
-                                double current_scale, double window_s);
+                                double current_scale, double window_s,
+                                std::optional<double> road = {});
 
  private:
   std::optional<std::pair<int64_t, double>> pending_;
   std::optional<int64_t> applied_;
   std::deque<std::pair<int64_t, double>> fits_;
+  std::deque<std::pair<int, double>> refits_;
 };
 
 // The two states describe the same exposure, in different world frames.
@@ -64,6 +72,27 @@ struct ScaleView {
   int64_t timestamp;
   const State& local;
   const State& metric;
+};
+
+// Preserve the local-to-metric scale only while a continuous monocular
+// track bridges an IMU outage. Both inputs precede any loop correction.
+class VehicleGapScale {
+ public:
+  static constexpr int64_t kLookbackNs = 750000000;
+  void Observe(int64_t time, const CameraPose& visual, const CameraPose& metric,
+               std::optional<double> depth_scale);
+  double Continue(int64_t time);
+
+ private:
+  struct Pair {
+    int64_t time;
+    Vector3 visual, metric;
+  };
+  std::deque<Pair> pairs_;
+  Matrix3 metric_from_visual_ = Matrix3::Identity();
+  std::optional<double> depth_scale_;
+  int64_t last_time_ = 0;
+  double scale_ = 1.;
 };
 
 // Check the monocular scale when too few mature depths survive a fast

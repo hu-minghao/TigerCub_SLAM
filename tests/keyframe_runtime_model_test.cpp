@@ -224,6 +224,26 @@ void Metrics(const std::filesystem::path& directory) {
       moving, false, false, RuntimeEvaluator::Target::kBody);
   Check(kit.pairs == 26 && kit.translation_cm < 1.e-6,
         "KITTI GUI should use the nearest exposure within half a camera period");
+  // A position-only reference must not fabricate IMU attitude errors or
+  // align different sides of a recording gap independently.
+  const auto reference = directory / "rtk_trj.txt";
+  {
+    std::ofstream rtk(reference);
+    rtk.precision(18);
+    for (int i = 0; i < 45; ++i) {
+      if (i >= 15 && i < 24) continue;
+      rtk << (1. + i * .1036) << ' ' << (i < 24 ? i : i + 2)
+          << " 0 0 0 0 0 1\n";
+    }
+  }
+  RuntimeEvaluator rtk(drive, reference);
+  const auto report = rtk.Evaluate(moving, true, true, RuntimeEvaluator::Target::kBody);
+  Check(report.covered == 36 && report.truth_segment_starts.size() == 2 &&
+            report.ate_cm > 90 && report.pairs == 0 &&
+            report.truth_status.find("SE3") != std::string::npos &&
+            (report.truth.back() - report.truth.front()).norm() > 45.9,
+        "RTK is position only, with one metric alignment and no gap interpolation");
+  Check(!rtk.Evaluate(moving).ate_valid, "camera scored against RTK antenna");
 }
 RuntimePose PoseAt(double seconds, const Vector3& center,
                    const Matrix3& rotation) {
@@ -548,6 +568,81 @@ void RawImageSnapshot(const std::filesystem::path& directory) {
         "Runtime snapshot must consume the commit correction value");
   Check(snapshot->image_mode == StereoImageMode::kRawModel,
         "Recorder must publish selected sensor image mode");
+  {
+    RuntimeRecorder live(directory, true);
+    live.Start(reader, 2);
+    auto a = frame, b = frame;
+    a.pose = {};
+    a.observations.clear();
+    b.id = 1;
+    b.timestamp += 50000000;
+    b.pose = {};
+    b.pose.translation.x() = -2.;
+    auto solution = std::make_shared<ViMapSolution>();
+    const CameraPose update{Matrix3::Identity(), {0., 1., 0.}};
+    solution->knots = {{a.timestamp, {}}, {b.timestamp, update}};
+    const auto origin = std::make_shared<ViMapUpdate>();
+    const auto revision = std::make_shared<ViMapUpdate>(
+        ViMapUpdate{0, {}, {}, update, solution});
+    const CameraPose rig{Matrix3::Identity(), {.2, 0., 0.}};
+    live.RecordOdometry(a.timestamp, {}, 0, {}, rig, .5, origin);
+    live.RecordOdometry(b.timestamp, {Matrix3::Identity(), {1., 0., 0.}}, 1, {}, rig, .5,
+                        revision);
+    FrameDiagnostics d;
+    d.online_pose.emplace().vi_map = revision;
+    auto vi = live.Frame(images, {a, b}, {}, {0}, d,
+        {{1, {0., 0., 4.}, {}, a.timestamp, {0., 0., 4.}},
+         {2, {2., 0., 4.}, {}, b.timestamp, {0., 0., 4.}}});
+    Check(vi->live_vi_map && !vi->relative_scale &&
+              vi->trajectory.back().pose.Center().isApprox(Vector3(1.2, 1., 0.)) &&
+              vi->map[0].position.isApprox(Vector3(.2, 0., 2.)) &&
+              vi->map[1].position.isApprox(Vector3(1.2, 1., 2.)),
+          "VI global display must use the host exposure and metric camera lever");
+    RuntimeBaseline baseline;
+    baseline.transform.keep_live_vi = true;
+    const auto end = live.Finish({a, b}, {}, {0}, {}, baseline);
+    Check(end->live_vi_map && end->before_refinement.empty() &&
+              end->trajectory.back().pose.Center().isApprox(Vector3(1.2, 1., 0.)),
+          "an online-only finish switched to an unrelated local map");
+  }
+  {
+    // Nonzero, varying td, a rotating lever and an exact time support
+    // boundary distinguish camera poses from sensor-clock body positions.
+    const auto ref = directory / "body-reference.txt";
+    std::ofstream file(ref);
+    file.precision(21);
+    std::vector<StereoFrame> frames;
+    for (int i = 0; i < 6; ++i) {
+      auto& f = frames.emplace_back();
+      f.id = i;
+      f.timestamp = frame.timestamp + i * 50000000LL;
+      file << (f.timestamp + 12000000 + i * 1000000) * 1.e-9L << ' '
+           << i << ' ' << i * i << " 0\n";
+    }
+    file.close();
+    RuntimeRecorder live(directory, true, ref);
+    live.Start(reader, 6);
+    const CameraPose rig{Matrix3::Identity(), {.4, -.1, 0.}};
+    FrameDiagnostics diagnostics;
+    for (auto& f : frames) {
+      const int i = f.id;
+      const CameraPose body{Eigen::AngleAxisd(.35 * i, Vector3::UnitZ()).toRotationMatrix(),
+                            Vector3(i, i * i, 0.)};
+      f.pose = Inverse(Compose(body, rig));
+      auto update = std::make_shared<ViMapUpdate>();
+      update->camera_offset_ns = 12000000 + i * 1000000;
+      live.RecordOdometry(f.timestamp, body, i, {}, rig, 1., update);
+      diagnostics.online_pose.emplace().vi_map = update;
+    }
+    const auto view = live.Frame(images, frames, {}, {}, diagnostics, {});
+    Check(view->metrics.covered == 6 && view->metrics.ate_cm < 1.e-6 &&
+              view->vi_global_metrics && view->vi_global_metrics->covered == 6 &&
+              view->vi_global_metrics->ate_cm < 1.e-6,
+          "RTK overlay omitted camera time offset or used camera centre");
+    const auto end = live.Finish(frames, {}, {}, {}, {});
+    Check(end->metrics.covered == 6 && end->metrics.ate_cm < 1.e-6,
+          "RTK terminal score uses a different lever or clock");
+  }
   Check(snapshot->images.left_exposure_seconds == .012 &&
             snapshot->images.right_exposure_seconds == .018,
         "Raw snapshot must preserve both camera exposure values");

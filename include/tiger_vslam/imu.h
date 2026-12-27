@@ -6,6 +6,12 @@ struct ImuSample {
   int64_t timestamp = 0;
   Vector3 gyro = Vector3::Zero(), acceleration = Vector3::Zero();
   bool interpolated = false;
+  // Maximum interval ending at this packet. Carries the source's clock
+  // tolerance through interpolation, preintegration and IMU playback.
+  int32_t max_interval_ns = 20000000;
+  bool Follows(int64_t previous_ns) const {
+    return timestamp > previous_ns && timestamp - previous_ns <= max_interval_ns;
+  }
 };
 struct ImuNoise {
   double gyro = 0, acceleration = 0, gyro_walk = 0, acceleration_walk = 0;
@@ -14,6 +20,8 @@ class ImuData {
  public:
   explicit ImuData(const std::filesystem::path& dataset);
   std::vector<ImuSample> Between(int64_t begin, int64_t end) const;
+  // Both interpolation brackets and every intervening packet must be usable.
+  bool CoversInterval(int64_t begin, int64_t end) const;
   const std::vector<ImuSample>& packets() const { return samples_; }
   ImuSample At(int64_t timestamp) const { return Interpolate(timestamp); }
   // Scale the accelerometer white-noise density; gyro noise and bias walks

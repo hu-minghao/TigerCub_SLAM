@@ -67,7 +67,7 @@ std::vector<ImuSample> SeedInterval(const ImuData& imu, int64_t a, int64_t b) {
     return {};
   }
   for (size_t k = 1; k < samples.size(); ++k)
-    if (samples[k].timestamp - samples[k - 1].timestamp > 20000000) return {};
+    if (!samples[k].Follows(samples[k - 1].timestamp)) return {};
   return samples;
 }
 
@@ -317,23 +317,129 @@ struct SeedTracks {
   }
 };
 
-std::optional<GyroSeed> FindFlowSeed(
-    MonoSeedImages& images, const ImuData& imu, int count, int64_t offset,
-    const StereoFrontend& frontend, const std::function<void()>& check,
-    const SeedCheck& verify, const SeedPreview& preview, bool short_start) {
+// Fit rotational flow plus a nuisance radial expansion for startup calibration.
+// A local median of raw flow would confound forward translation with yaw.
+std::optional<Vector3> ImageRotation(const SeedTracks& tracks, const Camera& cam,
+                                     const Matrix3* distant_bc = nullptr) {
+  if (tracks.live.size() < 60) return {};
+  Eigen::Vector4d motion = Eigen::Vector4d::Zero();
+  for (int pass = 0; pass < 4; ++pass) {
+    Eigen::Matrix4d H = Eigen::Matrix4d::Zero();
+    Eigen::Vector4d rhs = Eigen::Vector4d::Zero();
+    size_t support = 0;
+    for (const auto& o : tracks.live) {
+      const auto p = tracks.corners.at(o.point), q = o.pixel;
+      const double x = (.5 * (p.x + q.x) - cam.cx) / cam.fx;
+      const double y = (.5 * (p.y + q.y) - cam.cy) / cam.fy;
+      // At departure, nearby ground features have large, depth-dependent
+      // translational flow. Only use rays near or above the horizon for tilt.
+      if (distant_bc && distant_bc->row(2).dot(Vector3(x, y, 1.)) < -.08) continue;
+      ++support;
+      const Eigen::Vector2d flow((q.x - p.x) / cam.fx, (q.y - p.y) / cam.fy);
+      Eigen::Matrix<double, 2, 4> J;
+      J << x * y, -1. - x * x, y, x, 1. + y * y, -x * y, -x, y;
+      const double w = pass ? 1. / (1. + (J * motion - flow).squaredNorm() / 1.e-6) : 1.;
+      H.noalias() += w * J.transpose() * J;
+      rhs.noalias() += w * J.transpose() * flow;
+    }
+    if (support < 60) return {};
+    const auto solve = H.ldlt();
+    if (!solve.isPositive() || solve.vectorD().minCoeff() < .01) return {};
+    motion = solve.solve(rhs);
+  }
+  return motion.head<3>();
+}
+
+struct Departure {
+  inertial::MonoRestStart rest;
+  int first = 0, ready = 0;
+};
+
+std::optional<Departure> CheckDeparture(
+    MonoSeedImages& images, const ImuData& imu, const StereoConfig& config,
+    int count, int64_t offset, const StereoFrontend& frontend,
+    const std::function<void()>& check) {
   const auto& reader = images.sequence();
   const auto& ts = reader.timestamps();
   const inertial::ViewProjection camera(reader);
-  if (!camera.raw()) return {};
-  const Matrix3 body_from_camera = reader.body_from_camera().topLeftCorner<3, 3>() *
-                                   reader.rectification().transpose();
+  if (camera.raw()) return {};
+  auto rest = inertial::StationaryPrefix(imu, ts.front(), ts[count - 1], offset,
+                                         config.gravity_magnitude);
+  if (!rest) return {};
+  const auto at = [&](int64_t t) {
+    return int(std::lower_bound(ts.begin(), ts.begin() + count, t - offset) - ts.begin());
+  };
+  const int first = at(rest->begin_ns), stopped = at(rest->end_ns - 80000000) - 1;
+  if (stopped <= first || ts[stopped] - ts[first] < 140000000) return {};
+  // IMU measurements alone cannot distinguish rest from uniform travel.
+  SeedTracks tracks;
+  const auto base = images.Read(first);
+  tracks.Detect(base);
+  tracks.Follow(frontend, camera, base, images.Read(stopped), {});
+  size_t quiet = 0;
+  for (const auto& o : tracks.live)
+    if (cv::norm(o.pixel - tracks.corners[o.point]) < 1.5) ++quiet;
+  if (quiet < 60 || quiet * 4 < 3 * tracks.corners.size()) return {};
+
+  int ready = at(rest->end_ns);
+  const bool estimate_tilt = config.vehicle_ground && config.EstimateRotation();
+  if (config.estimate_time_offset || estimate_tilt) {
+    const int begin = at(rest->end_ns - 180000000);
+    const int end = at(rest->end_ns + 2000000000LL);
+    if (end >= count) return {};
+    const Matrix3 bc = reader.body_from_camera().topLeftCorner<3, 3>() *
+                       reader.rectification().transpose();
+    std::vector<inertial::ImageRate> rates, distant;
+    auto previous = images.Read(begin);
+    for (int i = begin + 1; i <= end; ++i) {
+      if (check) check();
+      auto current = images.Read(i);
+      tracks.Detect(previous);
+      tracks.Follow(frontend, camera, previous, current, {});
+      const double dt = (ts[i] - ts[i - 1]) * 1e-9;
+      if (config.estimate_time_offset) {
+        auto angle = ImageRotation(tracks, camera.nominal());
+        if (!angle) break;
+        rates.push_back({ts[i - 1], ts[i], bc * *angle / dt});
+      }
+      if (estimate_tilt) {
+        if (auto angle = ImageRotation(tracks, camera.nominal(), &bc))
+          distant.push_back({ts[i - 1], ts[i], bc * *angle / dt});
+      }
+      previous = std::move(current);
+    }
+    if (auto clock = inertial::StartupClock(imu, rates, offset)) {
+      rest->offset_ns = *clock;
+      rest->clock_observed = true;
+    }
+    if (estimate_tilt)
+      rest->mounting_tilt = inertial::StartupTilt(imu, distant, rest->offset_ns, rest->gyro);
+    // Do not initialize before the final IMU sample used by the search.
+    ready = at(ts[end] + offset + 80000000);
+  }
+  if (ready >= count) return {};
+  const int anchor = std::max(at(rest->end_ns + 80000000), at(ts[ready] + offset - 700000000));
+  return Departure{*rest, anchor, ready};
+}
+
+std::optional<GyroSeed> FindFlowSeed(
+    MonoSeedImages& images, const ImuData& imu, int count, int64_t offset,
+    const StereoFrontend& frontend, const std::function<void()>& check,
+    const SeedCheck& verify, const SeedPreview& preview, bool short_start,
+    const Departure* departure = nullptr) {
+  const auto& reader = images.sequence();
+  const auto& ts = reader.timestamps();
+  const inertial::ViewProjection camera(reader);
+  if (!camera.raw() && !departure) return {};
+  inertial::Bias bias = inertial::Bias::Zero();
+  if (departure) bias.head<3>() = departure->rest.gyro;
+  Matrix3 body_from_camera = reader.body_from_camera().topLeftCorner<3, 3>() *
+                             reader.rectification().transpose();
+  if (departure) body_from_camera = departure->rest.CorrectRotation(body_from_camera);
   const auto rotation = [&](int from, int to) -> std::optional<Matrix3> {
     const auto samples = SeedInterval(imu, ts[from] + offset, ts[to] + offset);
     if (samples.empty()) return {};
-    // No stationary gyro bias has been observed. Bound this hypothesis
-    // in time and leave bias estimation to the regular VI initializer.
-    const auto edge = TangentPreintegrate(
-        samples, imu.noise(), Eigen::Matrix<double, 6, 1>::Zero());
+    const auto edge = TangentPreintegrate(samples, imu.noise(), bias);
     return body_from_camera.transpose() * edge.rotation.toRotationMatrix().transpose() *
            body_from_camera;
   };
@@ -375,7 +481,8 @@ std::optional<GyroSeed> FindFlowSeed(
   std::optional<GyroSeed> fallback;
   size_t preferred_points = 0;
   int anchor = -1;
-  for (int i = 0; i < std::min(count, 145) && ts[i] - ts.front() <= 7500000000LL; ++i) {
+  const int first = departure ? departure->first : 0;
+  for (int i = first; i < std::min(count, first + 145) && ts[i] - ts[first] <= 7500000000LL; ++i) {
     if (check) check();
     if (fallback && ts[i] - ts[fallback->second] > 1000000000) break;
     if (ts[i] + offset < imu.packets().front().timestamp) continue;
@@ -385,7 +492,15 @@ std::optional<GyroSeed> FindFlowSeed(
     if (anchor >= 0) {
       tracks.Follow(frontend, camera, previous, image, rotation(i - 1, i));
       const auto age = ts[i] - ts[anchor];
-      if (live.size() >= 85 && age >= 90000000 && age <= 800000000) {
+      if (departure && i >= departure->ready && live.size() >= 85 && age >= 250000000) {
+        if (const auto R = rotation(anchor, i)) {
+          const auto pairs = BearingPairs(tracks.corners, live, camera, *R, false, .009);
+          auto seed = FitTranslation(pairs, static_cast<int>(live.size()), *R, camera, 1., 130.);
+          seed.model = "gyro_rest";
+          if (seed.success && seed.points3d.size() * 5 >= live.size() && verify(seed, image, i))
+            return GyroSeed{std::move(seed), anchor, i, departure->rest.gyro, departure->rest};
+        }
+      } else if (!departure && live.size() >= 85 && age >= 90000000 && age <= 800000000) {
         if (const auto R = rotation(anchor, i)) {
           const auto pairs = BearingPairs(tracks.corners, live, camera, *R, false);
           // When most rays barely move after gyro compensation, a
@@ -434,7 +549,8 @@ std::optional<GyroSeed> FindFlowSeed(
         }
       }
     }
-    if (anchor < 0 || live.size() < 125 || ts[i] - ts[anchor] >= 700000000) {
+    if (anchor < 0 || live.size() < 125 ||
+        ts[i] - ts[anchor] >= (departure ? 1500000000 : 700000000)) {
       tracks.Detect(image);
       anchor = i;
     }
@@ -521,6 +637,13 @@ std::optional<GyroSeed> FindGyroSeed(MonoSeedImages& images,
   const auto& reader = images.sequence();
   const auto& ts = reader.timestamps();
   const int64_t offset = std::llround(config.camera_imu_offset_s * 1.e9);
+  if (config.mono_stationary_start) {
+    if (auto departure = CheckDeparture(images, imu, config, count, offset, frontend, check)) {
+      auto seed = FindFlowSeed(images, imu, count, departure->rest.offset_ns, frontend,
+                               check, verify, preview, false, &*departure);
+      if (seed) return seed;
+    }
+  }
   if (config.rolling_shutter.value_or(false) && config.async_history &&
       config.multiview_odometry && config.mono_fast_init && !imu.packets().empty()) {
     auto seed = FindFlowSeed(images, imu, count, offset, frontend, check, verify,

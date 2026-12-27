@@ -14,7 +14,9 @@
 #include <unordered_set>
 
 #include "tiger_vslam/image_geometry.h"
+#include "tiger_vslam/imu_stationary.h"
 #include "tiger_vslam/online_worker.h"
+#include "vislam_ground.h"
 #include "vislam_history_tracking.h"
 #include "vislam_motion_scale.h"
 #include "vislam_projection.h"
@@ -47,6 +49,9 @@ struct Exposure {
   std::optional<CameraPose> published;
   Vector3 origin = Vector3::Zero();
   std::vector<Landmark> camera_points;
+  std::optional<double> road_height;
+  std::optional<double> motion_height;
+  std::optional<double> entry_speed;
   // Extra observations use the original landmark ids. Keep them distinct
   // from the matched depths supplied by the local BA.
   std::vector<Observation> recovered;
@@ -215,16 +220,24 @@ bool RejectAccelSeed(const Bias& bias) {
   return bias.tail<3>().norm() > 4. * kMonoAccelSigma;
 }
 
-HistorySchedule HistorySchedule::ForStartup(bool monocular, const Bias& bias) {
+HistorySchedule HistorySchedule::ForStartup(bool monocular, const Bias& bias, bool vehicle) {
   // A rejected monocular bias seed leaves tilt and depth coupled. Keep
   // more excitation and let all but one boundary state move. Choose once
   // per continuous segment so an update cannot change the retained prior.
-  if (monocular && RejectAccelSeed(bias)) return {64, 1, 300000000, true};
-  return {};
+  HistorySchedule schedule;
+  if (monocular && RejectAccelSeed(bias)) schedule = {64, 1, 300000000, true};
+  if (vehicle) {
+    // Three fixed car poses span several metres and can freeze a poor
+    // speed through a long straight. With forward monocular flow keep
+    // more temporal overlap before the nearby road leaves the image.
+    schedule.fixed = 1;
+    if (monocular) schedule.min_spacing_ns = 150000000;
+  }
+  return schedule;
 }
 
 double CorrectOdometryPosition(const Vector3& prediction, double dt,
-                               State& output) {
+                               State& output, bool vehicle) {
   const Vector3 error = output.Position() - prediction;
   const double norm = error.norm();
   if (dt <= 0. || !std::isfinite(norm))
@@ -232,12 +245,54 @@ double CorrectOdometryPosition(const Vector3& prediction, double dt,
   // Only constrain a change of origin due to a new visual posterior.
   // Repeated corrections converge to the metric map. Do not release an
   // accumulated correction in one step when vision returns after a gap.
-  const double limit = 2. * PositionSigma(std::min(.05, dt));
+  // At road speeds the graph can revise several metres of travel. Allow
+  // up to 6% of the current displacement as a continuous correction, with
+  // a separate cap for a missing exposure and a small floor at rest.
+  const double limit = vehicle
+      ? std::min(.125, dt) * std::clamp(.06 * output.Velocity().norm(), .1, 1.)
+      : 2. * PositionSigma(std::min(.05, dt));
   if (norm > limit) {
     Eigen::Map<Vector3> position(output.pose.data() + 3);
     position = prediction + (limit / norm) * error;
   }
   return std::min(norm, limit);
+}
+
+double CorrectVehicleAttitude(const Matrix3& prediction, double dt,
+                              const std::pair<double, double>& bias_variance,
+                              double gyro_density, State& output) {
+  // Predict up to this very exposure, then release only the correction
+  // from the long graph. On straight roads its tilt can change considerably
+  // as a turn enters or leaves the graph. Choose the time constant where
+  // integrated gyro variance (density^2 t + bias variance t^2) reaches
+  // the tilt uncertainty of the measured accelerometer bias.
+  const double tilt_var = bias_variance.second / VislamWindow::Gravity().squaredNorm();
+  const double rate = gyro_density * gyro_density;
+  const double tau = std::clamp(2. * tilt_var /
+      (rate + std::hypot(rate, 2. * std::sqrt(bias_variance.first * tilt_var))), .1, 6.);
+  const Matrix3 graph = output.Rotation();
+  const Eigen::AngleAxisd error(graph * prediction.transpose());
+  const double step = -std::expm1(-dt / tau) * error.angle();
+  const Matrix3 corrected = Eigen::AngleAxisd(step, error.axis()) * prediction;
+  output.SetPose(corrected, output.Position());
+  output.Velocity() = (corrected * graph.transpose() * output.Velocity()).eval();
+  return step;
+}
+
+bool GroundStopAnchor::Update(const StereoFrame& frame, bool stationary, State& output) {
+  if (!stationary || frame.status != "tracking" || !frame.ground_velocity ||
+      !StillGround(*frame.ground_velocity)) {
+    position_.reset();
+    return false;
+  }
+  // Match the interval limit in StationaryEvidence. Reacquire the
+  // position after a gap even if the first new exposure looks stationary.
+  if (!position_ || frame.timestamp <= timestamp_ || frame.timestamp - timestamp_ > 100000000)
+    position_ = output.Position();
+  timestamp_ = frame.timestamp;
+  Eigen::Map<Vector3>(output.pose.data() + 3) = *position_;
+  output.Velocity().setZero();
+  return true;
 }
 
 struct MetricHistory::Impl {
@@ -247,17 +302,23 @@ struct MetricHistory::Impl {
   HistoryPatches patches;
   WideHistory wide;
   HistorySchedule schedule;
+  std::optional<MovingBiasSeed> moving_bias;
+  RoadCalibration road_calibration, motion_calibration;
+  std::optional<double> pending_height;
+  RoadScaleCheck road_check;
   GyroRotationCalibration gyro_calibration;
   std::deque<Exposure> history;
   Positions known, tracking;
   TrackingPairs pairs;
   std::optional<CameraPose> camera_from_metric;
+  CameraPose published_from_metric;
   using Revision = std::vector<std::pair<int64_t, CameraPose>>;
   std::vector<MetricRefit> refits;
   std::optional<State> current;
   std::optional<State> joint;
   int64_t joint_time = 0;
   std::optional<int64_t> last_output;
+  GroundStopAnchor ground_stop;
   // One translation between the first accepted asynchronous graph and
   // the live odometry frame. Revisit offsets evolve independently.
   Vector3 startup_origin = Vector3::Zero();
@@ -270,6 +331,7 @@ struct MetricHistory::Impl {
   ScaleFeedback feedback;
   bool shifted = false;
   std::ofstream log;
+  std::ofstream ground;
   HistoryFit fit;
   size_t recovered = 0;
   double shift = 0., turn = 0.;
@@ -281,6 +343,12 @@ struct MetricHistory::Impl {
         config(config),
         patches(reader, config) {
     if (output.empty()) return;
+    if (config.vehicle_ground) {
+      ground.open(output / "vehicle_ground.csv");
+      if (!ground) throw std::runtime_error("Cannot write vehicle ground diagnostics");
+      ground << "frame,timestamp_ns,speed_mps,support,height_m,scatter_m,depth_scale,"
+                "history_height_m,history_points,motion_height_m,calibration_m\n";
+    }
     log.open(output / "metric_history.csv");
     if (!log)
       throw std::runtime_error("Cannot write metric history diagnostics");
@@ -293,11 +361,17 @@ struct MetricHistory::Impl {
            "rz,revisits,revisit_support,origin_x,origin_y,origin_z,origin_"
            "pending_m,motion_scale,scale_proposal,scale_source,depth_age_s,"
            "joint_age_s,worker_dropped,solve_frame,worker_ms,tracking_mode,"
-           "tracking_inliers,tracking_points,trial_rx,trial_ry,trial_rz,proposal_frame,pair_inliers,gyro_applied\n"
+           "tracking_inliers,tracking_points,trial_rx,trial_ry,trial_rz,proposal_frame,pair_inliers,gyro_applied,"
+           "attitude_innovation_rad,attitude_correction_rad\n"
         << std::setprecision(16);
   }
 
   void Reset() {
+    // The active graph is about to retire as a whole. Keep the physical
+    // measurements from completed, observable intervals, never the
+    // tentative scale votes, navigation states or motion across the cut.
+    for (const auto& old : history)
+      if (old.motion_height) motion_calibration.Retire(old.frame.timestamp, *old.motion_height);
     history.clear();
     wide = {};
     gyro_calibration = {};
@@ -306,10 +380,16 @@ struct MetricHistory::Impl {
     tracking.clear();
     pairs.clear();
     camera_from_metric.reset();
+    published_from_metric = {};
     refits.clear();
     current.reset();
     joint.reset();
+    // The calibrated sensor is the same after a packet gap. Keep its
+    // independent seed and inflate its variance to the new boundary.
+    road_check.Clear();
+    pending_height.reset();
     last_output.reset();
+    ground_stop = {};
     startup_origin.setZero();
     pending = updates = 0;
     depth_scale = 1.;
@@ -360,9 +440,16 @@ struct MetricHistory::Impl {
       s.SetPose(r, change * camera - r * arm);
       s.Velocity() = (change.scale * change.rotation * s.Velocity()).eval();
       for (auto& p : e.camera_points) p.position *= change.scale;
+      // Before the first usable joint fit the two trajectories are the
+      // same. Scaling only one would invalidate every reprojection seed.
+      if (config.vehicle_motion && !joint) e.metric = s;
     }
     if (!history.empty()) displacement.Refit(history.back().frame.timestamp);
-    depth_scale /= change.scale;
+    if (config.vehicle_motion && !joint)
+      depth_scale = 1.;
+    else
+      depth_scale /= change.scale;
+    road_check.Rebase(change.scale);
     ratios.clear();
     correction.reset();
     feedback = {};
@@ -395,19 +482,30 @@ struct MetricHistory::Impl {
                   samples, imu.noise(), joint->BiasValues(),
                   *config.online_vislam, gyro_calibration.Response())
             : integrate(samples, imu.noise(), joint->BiasValues());
-    const auto prior = Propagate(*joint, delta, VislamWindow::Gravity());
+    const auto prior = Propagate(*joint, delta, VislamWindow::Gravity(config.gravity_magnitude));
     return TrackMetric(ViewProjection(reader), prior, delta, bc, tracking,
                        frame, transfer, report, &pairs,
                        config.rolling_shutter.value_or(false) ? .5 : 1.5);
   }
 
+  std::optional<double> RoadHeight(double* sigma = nullptr) const {
+    // A changing acceleration or a turn can calibrate the physical
+    // length independently of the drifting short-window scale. Prefer
+    // these retired intervals once enough are available.
+    if (const auto h = motion_calibration.Height(
+            sigma, std::max(1., config.mono_scale_window_s))) return h;
+    return road_calibration.Height(sigma);
+  }
+
   void Append(const StereoFrame& frame, const State& local, const State& metric,
-              const CameraPose& bc, const Lookup& lookup, bool stationary) {
+              const CameraPose& bc, const Lookup& lookup, bool stationary,
+              std::optional<double> entry_speed) {
     auto& sample = history.emplace_back();
     sample.frame = frame;
     sample.local = local;
     sample.metric = metric;
     sample.stationary = stationary;
+    if (!stationary) sample.entry_speed = entry_speed;
     const auto camera = Inverse(Compose(Body(local), bc));
     sample.camera_points.reserve(frame.observations.size());
     for (auto& o : sample.frame.observations) {
@@ -415,6 +513,20 @@ struct MetricHistory::Impl {
       auto point = lookup(o.point);
       point.position = camera.Transform(point.position);
       sample.camera_points.push_back(point);
+    }
+    if (config.vehicle_ground && !stationary) {
+      sample.motion_height = std::exchange(pending_height, std::nullopt);
+      const auto road = MeasureRoad(local, bc.rotation, sample.camera_points);
+      if (road) {
+        sample.road_height = road->height;
+        road_check.Observe(frame.timestamp, road->height);
+      }
+      if (ground.is_open())
+        ground << frame.id << ',' << frame.timestamp << ',' << local.Velocity().norm() << ','
+               << (road ? road->support.size() : 0) << ',' << (road ? road->height : 0.) << ','
+               << (road ? road->scatter : 0.) << ',' << depth_scale << ','
+               << fit.road_height << ',' << fit.road_points << ','
+               << sample.motion_height.value_or(0.) << ',' << RoadHeight().value_or(0.) << '\n';
     }
     Compact();
   }
@@ -447,6 +559,9 @@ struct MetricHistory::Impl {
         }
         history.erase(history.begin() + drop);
       } else {
+        const auto& old = history.front();
+        if (old.road_height) road_calibration.Retire(old.frame.timestamp, *old.road_height);
+        if (old.motion_height) motion_calibration.Retire(old.frame.timestamp, *old.motion_height);
         history.pop_front();
       }
       shifted = true;
@@ -454,7 +569,7 @@ struct MetricHistory::Impl {
   }
 
   size_t Revisit(const Calibration& calibration, const Check& check) {
-    if (!shifted || config.online_calibration) return 0;
+    if (!shifted || config.online_calibration || !config.vi_revisits) return 0;
     auto& added = history.back();
     added.frame.pose =
         Inverse(Compose(Body(added.metric), calibration.body_from_camera));
@@ -486,7 +601,7 @@ struct MetricHistory::Impl {
     std::vector<StationaryWindow> stationary;
     std::vector<HistoryEdge*> intervals;
     Solution seed;
-    seed.gravity = VislamWindow::Gravity();
+    seed.gravity = VislamWindow::Gravity(config.gravity_magnitude);
     size_t first = history.size();
     for (auto& e : history) {
       intervals.push_back(&e.edge);
@@ -531,7 +646,7 @@ struct MetricHistory::Impl {
     for (size_t i = 0; i < views.size(); ++i)
       BindActiveSightings(slots, i >= first, views[i].observations,
                           history[i].edge.sightings);
-    patches.Align(views, points, first, !config.online_calibration, check);
+    patches.Align(views, points, first, !config.online_calibration && config.vi_revisits, check);
     // Realign only the original pixel slots. Never modify map associations
     // or let extra matches participate in the depth feedback as local depths.
     for (size_t i = first; i < views.size(); ++i) {
@@ -566,7 +681,10 @@ struct MetricHistory::Impl {
     HistoryFitOptions options{schedule.Noise(config),
                               shifted ? schedule.fixed : 0, updates == 0,
                               updates % 2 == 0};
+    options.moving_bias = moving_bias;
+    options.entry_speed = history.front().entry_speed;
     options.gyro_response = GyroResponseAt(views.back().timestamp);
+    if (config.vehicle_ground) options.road_height = RoadHeight(&options.road_sigma);
     // A rotation probe runs a separate graph. In steady state alternate
     // it with the inlier pass, so one exposure never pays for three solves.
     if ((!config.async_history || !options.fixed || !options.polish) &&
@@ -583,10 +701,17 @@ struct MetricHistory::Impl {
     turn = Eigen::AngleAxisd(state.Rotation() *
                              latest.metric.Rotation().transpose())
                .angle();
+    double shift_limit = updates ? .5 : 2.;
+    if (config.vehicle_motion) {
+      double travel = 0.;
+      for (size_t i = 1; i < history.size(); ++i)
+        travel += (history[i].metric.Position() - history[i - 1].metric.Position()).norm();
+      shift_limit += std::min(4., .05 * travel);
+    }
     if (!Eigen::Map<const Eigen::Matrix<double, 15, 1>>(state.pose.data())
              .allFinite() ||
         state.BiasValues().tail<3>().norm() >= 1. || turn > .2 ||
-        shift > (updates ? .5 : 2.))
+        shift > shift_limit)
       return false;
     std::vector<size_t> support(points.size());
     known.clear();
@@ -626,7 +751,8 @@ struct MetricHistory::Impl {
       patches.RememberRecent(views, points, ids, support,
                              config.tracking_budget.max_local_candidates);
     const bool archive =
-        history.size() == schedule.capacity && !config.online_calibration;
+        history.size() == schedule.capacity && !config.online_calibration &&
+        config.vi_revisits;
     if (archive) {
       patches.Remember(views, points, ids);
       const ViewProjection camera(reader);
@@ -699,6 +825,7 @@ struct MetricHistory::Async {
     Exposure view;
     Calibration calibration;
     HistorySchedule schedule;
+    std::optional<MovingBiasSeed> moving_bias;
     bool solve;
     uint64_t revision;
     Sim3 gauge;
@@ -778,11 +905,12 @@ struct MetricHistory::Async {
         worker(8, [this](Request request, uint64_t generation) {
           return Process(std::move(request), generation);
         }) {
-    if (ViewProjection(reader).raw() && !config.online_calibration)
+    if (ViewProjection(reader).raw() && !config.online_calibration && config.vi_revisits)
       revisits = std::make_unique<RevisitWorker>(reader, config, output);
     if (!log) throw std::runtime_error("Cannot write history solver diagnostics");
     log << "frame,timestamp_ns,segment,states,pixels,status,queue_ms,solve_ms,"
-           "ceres_ms,linear_ms,steps,revisit_ms,align_ms,fit_ms,archive_ms\n";
+           "ceres_ms,linear_ms,steps,revisit_ms,align_ms,fit_ms,archive_ms,"
+           "road_points,road_height_m,shift_m,turn_rad,entry_speed_mps\n";
   }
 
   void Reset() {
@@ -800,9 +928,12 @@ struct MetricHistory::Async {
     view.frame = last.frame;
     view.local = last.local;
     view.stationary = last.stationary;
+    view.road_height = last.road_height;
+    view.motion_height = last.motion_height;
+    view.entry_speed = last.entry_speed;
     view.camera_points = std::move(last.camera_points);
     if (solve) latest_request = last.frame.timestamp;
-    worker.Submit({std::move(view), calibration, h.schedule, solve,
+    worker.Submit({std::move(view), calibration, h.schedule, h.moving_bias, solve,
                    revision, gauge, Clock::now()});
     if (solve) {
       submitted = true;
@@ -820,6 +951,7 @@ struct MetricHistory::Async {
       h.Reset();
     }
     h.schedule = job.schedule;
+    h.moving_bias = job.moving_bias;
     const auto stamp = job.view.frame.timestamp;
     if (job.revision != solver_revision) {
       // The visual map was rescaled at an exposure boundary. Depth votes
@@ -845,6 +977,7 @@ struct MetricHistory::Async {
     h.recovered = 0;
     const bool overdue = work == HistorySchedule::Work::kCoalesce;
     h.fit = {};
+    h.shift = h.turn = 0.;
     RevisitBatch revisit;
     const bool ok = !overdue && h.Solve(job.calibration, {}, timing,
                                         revisits ? &revisit : nullptr);
@@ -855,7 +988,10 @@ struct MetricHistory::Async {
         << std::chrono::duration<double, std::milli>(start - job.queued).count()
         << ',' << ms << ',' << h.fit.ceres_ms << ',' << h.fit.linear_ms << ','
         << h.fit.steps << ',' << timing.revisit << ',' << timing.align << ','
-        << timing.fit << ',' << timing.archive << '\n';
+        << timing.fit << ',' << timing.archive << ',' << h.fit.road_points << ','
+        << h.fit.road_height << ',' << h.shift << ',' << h.turn << ',';
+    if (h.history.front().entry_speed) log << *h.history.front().entry_speed;
+    log << '\n';
     if (!ok) return {};
     Exposure anchor;
     anchor.frame.id = h.history.back().frame.id;
@@ -926,6 +1062,9 @@ MetricHistory::MetricHistory(const StereoSequence& reader, const ImuData& imu,
     async_ = std::make_unique<Async>(reader, imu, config, output);
 }
 MetricHistory::~MetricHistory() = default;
+void MetricHistory::SetMovingBias(const MovingBiasSeed& seed) {
+  impl_->moving_bias = seed;
+}
 void MetricHistory::Reset() {
   if (async_) async_->Reset();
   impl_->Reset();
@@ -949,13 +1088,23 @@ bool MetricHistory::RecentJointFit(int64_t camera_ns) const {
   return h.joint && camera_ns >= h.joint_time &&
          camera_ns - h.joint_time <= 1500000000;
 }
+bool MetricHistory::CoversClock(int64_t camera_ns, int64_t offset_ns) const {
+  const auto& h = *impl_;
+  if (h.history.empty()) return true;
+  auto first = h.history.front().frame.timestamp;
+  if (RecentJointFit(camera_ns)) first = std::min(first, h.joint_time);
+  return h.imu.CoversInterval(first + offset_ns, camera_ns + offset_ns);
+}
 std::vector<Observation> MetricHistory::TrackRecent(
     int id, int64_t timestamp, const CameraPose& camera_from_metric) {
   if (!RecentJointFit(timestamp)) return {};
   // Prediction is in the published frame, recent landmarks are local.
   CameraPose local = camera_from_metric;
-  local.translation += local.rotation *
-      (impl_->startup_origin + impl_->wide.registration.Applied());
+  if (impl_->config.vehicle_motion && impl_->config.monocular)
+    local = Compose(local, impl_->published_from_metric);
+  else
+    local.translation += local.rotation *
+        (impl_->startup_origin + impl_->wide.registration.Applied());
   return impl_->patches.TrackRecent(id, timestamp, local);
 }
 std::optional<Vector3> MetricHistory::CameraPoint(int id) const {
@@ -965,6 +1114,28 @@ std::optional<Vector3> MetricHistory::CameraPoint(int id) const {
   return h.camera_from_metric->Transform(point->second);
 }
 double MetricHistory::DepthScale() const { return impl_->depth_scale; }
+std::optional<double> MetricHistory::RecentDepthScale(int64_t time) const {
+  const auto& h = *impl_;
+  if (h.ratios.empty() || time < h.ratios.back().first ||
+      time - h.ratios.back().first >= VehicleGapScale::kLookbackNs)
+    return {};
+  return h.depth_scale;
+}
+void MetricHistory::ObserveMotionScale(int64_t begin, int64_t end, double scale) {
+  // Associate the independent measurement with the next selected image.
+  // It stays out of the active likelihood until the whole interval retires.
+  impl_->pending_height = impl_->road_check.MotionHeight(begin, end, scale);
+}
+std::optional<double> MetricHistory::RoadScale(int64_t time) const {
+  const auto& h = *impl_;
+  const auto& estimates = h.ratios;
+  std::optional<double> depth;
+  if (estimates.size() == 3 && estimates.back().first <= time &&
+      time - estimates.back().first < 750000000)
+    depth = StableDepthRatio({estimates[0].second, estimates[1].second,
+                              estimates[2].second}, h.history.size(), h.tracking.size(), false);
+  return h.road_check.Ratio(time, h.RoadHeight(), depth);
+}
 const std::vector<MetricRefit>& MetricHistory::Refits() const { return impl_->refits; }
 
 std::optional<MetricHistory::ScaleCorrection> MetricHistory::ConfirmedScale()
@@ -984,7 +1155,8 @@ void MetricHistory::Observe(const StereoFrame& frame, const State& state,
                             const Calibration& calibration,
                             const Lookup& lookup, bool stationary,
                             bool bootstrap, const Check& check,
-                            const CameraPose* predicted_body) {
+                            const CameraPose* predicted_body,
+                            std::optional<double> entry_speed) {
   auto& h = *impl_;
   const auto start = std::chrono::steady_clock::now();
   if (!h.history.empty() &&
@@ -995,8 +1167,8 @@ void MetricHistory::Observe(const StereoFrame& frame, const State& state,
   const bool adaptive_stereo =
       !h.config.monocular && ViewProjection(h.reader).raw();
   if (h.history.empty()) {
-    h.schedule =
-        HistorySchedule::ForStartup(h.config.monocular, state.BiasValues());
+    h.schedule = HistorySchedule::ForStartup(h.config.monocular, state.BiasValues(),
+                                             h.config.vehicle_motion);
     // Leave additional slots for short intervals through a low-overlap
     // section. Stationary compaction still protects the older baseline.
     if (adaptive_stereo) h.schedule.capacity = 72;
@@ -1032,7 +1204,7 @@ void MetricHistory::Observe(const StereoFrame& frame, const State& state,
              h.config.monocular,
              async_ ? h.depth_scale : 1., calibration.body_from_camera.translation)) {
     h.Append(frame, state, *h.current, calibration.body_from_camera, lookup,
-             stationary);
+             stationary, entry_speed);
     if (!installed) status = "selected";
     const size_t minimum = h.config.monocular ? 8 : 6;
     const bool solve = !bootstrap && h.history.size() >= minimum && h.pending >= 2;
@@ -1062,6 +1234,7 @@ void MetricHistory::Observe(const StereoFrame& frame, const State& state,
     h.camera_from_metric = Inverse(Compose(Body(*h.current), calibration.body_from_camera));
   // The raw pose and all landmarks were already installed in history.
   // Both the image sink and the IMU propagator consume this same anchor.
+  const auto raw_body = Body(*h.current);
   auto& registration = h.wide.registration;
   if (h.last_output && registration.Confirmations()) {
     registration.Advance((frame.timestamp - *h.last_output) * 1.e-9);
@@ -1069,12 +1242,29 @@ void MetricHistory::Observe(const StereoFrame& frame, const State& state,
   Eigen::Map<Vector3>(h.current->pose.data() + 3) +=
       h.startup_origin + registration.Applied();
   double innovation = 0., correction = 0.;
+  double angle = 0., applied_angle = 0.;
   if (predicted_body && h.last_output && frame.timestamp > *h.last_output) {
+    const double dt = (frame.timestamp - *h.last_output) * 1.e-9;
     innovation = (h.current->Position() - predicted_body->translation).norm();
     correction = CorrectOdometryPosition(
-        predicted_body->translation, (frame.timestamp - *h.last_output) * 1.e-9,
-        *h.current);
+        predicted_body->translation, dt, *h.current, h.config.vehicle_motion);
+    if (h.config.vehicle_motion && h.config.monocular && h.moving_bias) {
+      const auto& noise = h.imu.noise();
+      angle = Eigen::AngleAxisd(raw_body.rotation * predicted_body->rotation.transpose()).angle();
+      applied_angle = CorrectVehicleAttitude(predicted_body->rotation, dt,
+          h.moving_bias->Variance(frame.timestamp, noise), noise.gyro, *h.current);
+    }
   }
+  // The conditional estimate between joint solves can still move at
+  // rest. Apply the short window's verified zero velocity here, before
+  // updating the transform used to project landmarks on the next frame.
+  if (h.config.vehicle_ground && h.config.mono_stationary_start &&
+      h.ground_stop.Update(frame, stationary, *h.current) && predicted_body)
+    correction = (h.current->Position() - predicted_body->translation).norm();
+  // Recent landmark matching needs the inverse change of coordinates,
+  // including rotation about the moving IMU centre.
+  if (h.config.vehicle_motion && h.config.monocular)
+    h.published_from_metric = Compose(Body(*h.current), Inverse(raw_body));
   h.last_output = frame.timestamp;
   auto& last = h.history.back();
   if (last.frame.timestamp == frame.timestamp) {
@@ -1119,6 +1309,6 @@ void MetricHistory::Observe(const StereoFrame& frame, const State& state,
   h.log << ',' << (h.correction ? h.correction->frame : -1)
         << ',' << tracking.pair_inliers << ','
         << h.gyro_calibration.ActiveAt(frame.timestamp, h.config.async_history)
-        << '\n';
+        << ',' << angle << ',' << applied_angle << '\n';
 }
 }  // namespace keyframe::inertial

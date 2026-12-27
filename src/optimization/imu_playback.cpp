@@ -104,8 +104,9 @@ void ImuPlayback::Correct(int64_t time_ns, const inertial::State& state,
                           const std::optional<CameraPose>& rebase,
                           const ImuDisplayAnchor& display,
                           const Matrix3& gyro_response,
-                          const CameraPose& loop_correction) {
-  ImuPropagation candidate{imu_.At(time_ns), state, gyro_response};
+                          const CameraPose& loop_correction,
+                          double gravity_magnitude) {
+  ImuPropagation candidate{imu_.At(time_ns), state, gyro_response, gravity_magnitude};
   if (!candidate.Valid()) throw std::logic_error("Invalid IMU playback state");
   size_t cursor = std::upper_bound(
       packets_.begin(), packets_.end(), time_ns,
@@ -264,7 +265,7 @@ void ImuPlayback::Run() {
       }
       // A file gap is known before sleeping. Do not wait out a missing
       // interval, especially when the next valid packet is minutes away.
-      if (packet.timestamp - clock_ns_ > 20000000) {
+      if (!packet.Follows(clock_ns_)) {
         ResetLocked();
         continue;
       }

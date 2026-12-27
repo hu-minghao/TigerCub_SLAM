@@ -4,6 +4,7 @@
 #include <chrono>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <string_view>
@@ -12,6 +13,8 @@
 #include <unordered_set>
 
 #include "../frontend/vi_translation_recovery.h"
+#include "vislam_rest_start.h"
+#include "vislam_ground_flow.h"
 #include "tiger_vslam/local_map_snapshot.h"
 #include "tiger_vslam/imu_odometry.h"
 #include "tiger_vslam/imu_playback.h"
@@ -71,6 +74,8 @@ struct OnlineVislam::Impl {
     LocalMapToken token;
     std::optional<double> metric_scale;
     double scale_update = 1.;
+    bool road_refit = false;
+    std::optional<double> entry_speed;
     Vector3 scale_pivot = Vector3::Zero();
     std::unordered_map<int, StereoFrame> frames;
     std::unordered_map<int, Point> points;
@@ -95,11 +100,13 @@ struct OnlineVislam::Impl {
     }
 
     void ScaleActive(double ratio) {
-      for (auto& [id, f] : frames) {
+      const auto scale_pose = [&](StereoFrame& f) {
         const Vector3 center =
             scale_pivot + ratio * (f.pose.Center() - scale_pivot);
         f.pose.translation = -f.pose.rotation * center;
-      }
+      };
+      for (auto& [id, f] : frames) scale_pose(f);
+      for (auto& f : fixed) scale_pose(f);
       for (auto& [id, point] : points)
         point.position = scale_pivot + ratio * (point.position - scale_pivot);
     }
@@ -138,9 +145,11 @@ struct OnlineVislam::Impl {
   GnssJointFit receiver_fit;
   int gnss_added = 0;
   inertial::GnssScaleGate gnss_scale;
-  std::optional<double> pending_imu_scale;
+  struct VehicleScale { double ratio; bool road; };
+  std::optional<VehicleScale> pending_vehicle_scale;
   double applied_scale = 1.;
   double applied_imu_scale = 1.;
+  double applied_road_scale = 1.;
   double gnss_hold_s = 0.;
   ImuData imu;
   std::shared_ptr<const StereoFactorFactory> factory;
@@ -164,6 +173,11 @@ struct OnlineVislam::Impl {
     return loops ? loops->Correction() : CameraPose{};
   }
   inertial::VisualFallback visual_fallback;
+  inertial::VehicleGapScale gap_scale;
+  std::ofstream gap_log;
+  bool TransferGapScale() const {
+    return config.vehicle_motion && config.monocular && config.gnss_mode == GnssMode::kOff;
+  }
   std::optional<CameraPose> metric_body;
   int64_t metric_time = 0;
   // The same installed, bias-independent rotation is used for all live
@@ -189,20 +203,21 @@ struct OnlineVislam::Impl {
         metric_body && frame.timestamp == metric_time ? &*metric_body : nullptr;
     if (metric_history) {
       metric_history->Observe(frame, state, calibration, lookup, stationary,
-                              bootstrap, checkpoint, prediction);
+                              bootstrap, checkpoint, prediction, map.entry_speed);
       const State& output = OutputAnchor(state);
       metric_body = CameraPose{output.Rotation(), output.Position()};
       metric_time = frame.timestamp;
     }
-    if (loops && !bootstrap) {
-      const auto& output = OutputAnchor(state);
+    if (loops && (!bootstrap || config.vehicle_motion)) {
+      const auto& output = bootstrap ? state : OutputAnchor(state);
       const auto camera = CameraFromLocal(state, body_from_camera);
-      const double scale = metric_history ? metric_history->DepthScale() : 1.;
+      const bool revised = metric_history && !bootstrap;
+      const double scale = revised ? metric_history->DepthScale() : 1.;
       loops->Observe(frame, {output.Rotation(), output.Position()},
                      body_from_camera, [&](int id) -> MetricLoopPoints {
         return {scale * camera.Transform(lookup(id).position),
-                metric_history ? metric_history->CameraPoint(id) : std::nullopt};
-      }, metric_history ? &metric_history->Refits() : nullptr);
+                revised ? metric_history->CameraPoint(id) : std::nullopt};
+      }, revised ? &metric_history->Refits() : nullptr, bootstrap);
     }
   }
   OdometryFrame output_frame;
@@ -211,6 +226,10 @@ struct OnlineVislam::Impl {
   bool catch_up = false;
   bool realtime_fisheye = false;
   inertial::MonoAlignmentGate mono_alignment, recent_alignment, short_alignment;
+  std::optional<inertial::MonoRestStart> rest_start;
+  std::optional<inertial::GroundFlow> ground_flow;
+  std::ofstream flow_log;
+  inertial::MonoAlignmentGate rest_alignment, recent_rest_alignment;
   inertial::FisheyeLoad load;
   std::optional<CameraPose> short_prediction;
   bool translation_recovered = false;
@@ -226,9 +245,15 @@ struct OnlineVislam::Impl {
   bool camera_gap = false;
   int last_gap_frame = -1;
   inertial::MotionScaleGate scale_gate;
+  // Private change of coordinates for the fixed pixel hosts. The archived
+  // map and its published poses stay untouched. Store the displacement in
+  // each camera so a rigid map update also transports this correction.
+  std::unordered_map<int, Vector3> boundary_offsets;
   std::optional<inertial::MovingBiasSeed> moving_bias;
+  bool imu_gap = false;
   std::optional<int64_t> last_scale_check;
   bool bridge_rebuild = false;
+  bool same_visual_map = false;
   bool bridge_output = false;
   int rejections = 0;
   bool weak_rejection = false;
@@ -287,7 +312,10 @@ struct OnlineVislam::Impl {
   bool gyro_restored = false;
   bool joint_retry = false;
   bool MetricMonocular() const {
-    return config.monocular && config.gnss_joint_viba;
+    return config.monocular && (config.gnss_joint_viba || config.vehicle_motion);
+  }
+  bool CheckVehicleScale() const {
+    return config.mono_scale_window_s > 0. && (!metric_history || config.vehicle_motion);
   }
   bool RecentReceiver() const {
     return window.gnss &&
@@ -304,6 +332,8 @@ struct OnlineVislam::Impl {
   inertial::ImuEdgeCache prediction;
   size_t promoted_points = 0;
   uint64_t observation_hash = 0;
+  std::vector<uint64_t> anchor_groups, mature_groups;
+  size_t anchor_current_pixels = 0, mature_current_pixels = 0;
   inertial::VislamWindow::SolveStats solve_stats;
   int64_t timestamp = 0;
   size_t optimized_points = 0, pixel_factors = 0;
@@ -324,6 +354,12 @@ struct OnlineVislam::Impl {
         odometry(output / "imu_odometry.csv"),
         callback(std::move(publish)) {
     imu.ScaleNoise(config);
+    if (config.mono_stationary_start && config.vehicle_ground) {
+      flow_log.open(output / "ground_motion.csv");
+      if (!flow_log) throw std::runtime_error("Cannot write ground flow diagnostics");
+      flow_log << "frame,timestamp_ns,support,scatter_per_s,height_m,velocity_valid,"
+                  "vx_body_mps,vy_body_mps,sigma_mps,batch_height_m\n" << std::setprecision(12);
+    }
     if (reader && ResolveLoopModel(config) != LoopModel::kOff) {
       loops = std::make_unique<MetricLoopSession>(*reader, config, output);
       if (settings.record_online_odometry) {
@@ -343,6 +379,11 @@ struct OnlineVislam::Impl {
       if (!reader) throw std::invalid_argument("Multiview odometry needs a sequence");
       metric_history = std::make_unique<inertial::MetricHistory>(
           *reader, imu, config, output);
+      if (TransferGapScale() && settings.record_online_odometry) {
+        gap_log.open(output / "visual_gap.csv");
+        if (!gap_log) throw std::runtime_error("Cannot write visual gap diagnostics");
+        gap_log << "timestamp_ns,tracked,increment_scale\n" << std::setprecision(12);
+      }
       if (config.monocular) {
         alignment_log.open(output / "mono_alignment.csv");
         if (!alignment_log)
@@ -413,7 +454,9 @@ struct OnlineVislam::Impl {
            "retry_checked,retry_removed,retry_reanchored,"
            "gnss_added,gnss_live,gnss_retired,gnss_scale_ratio,gnss_scale_"
            "sigma,"
-           "gnss_scale_applied,imu_scale_applied\n";
+           "gnss_scale_applied,imu_scale_applied,vehicle_velocity_factors,road_scale_applied";
+    if (config.MonoMapMatching()) log << ",anchor_current_pixels,mature_current_pixels";
+    log << '\n';
     if (!log) throw std::runtime_error("Cannot write VISLAM diagnostics");
   }
   void Record(const char* status, const LocalMapToken& token) {
@@ -423,7 +466,7 @@ struct OnlineVislam::Impl {
         window.frames.empty() ? inertial::Bias::Zero().eval()
                               : window.frames.back().state.BiasValues().eval();
     for (double v :
-         {bias[0], bias[1], bias[2], bias[3], bias[4], bias[5], 0., 0., 9.81})
+         {bias[0], bias[1], bias[2], bias[3], bias[4], bias[5], 0., 0., config.gravity_magnitude})
       log << ',' << v;
     log << ',' << (!bridging && !window.frames.empty() && window.frames.back().stationary)
         << ',' << calibration.offset_ns << ',' << calibration.offset_observable
@@ -478,7 +521,14 @@ struct OnlineVislam::Impl {
         << (window.gnss ? window.gnss->rows.size() : 0) << ','
         << (window.gnss ? window.gnss->retired : 0) << ',' << gnss_scale.ratio()
         << ',' << gnss_scale.sigma() << ',' << applied_scale << ','
-        << applied_imu_scale << '\n';
+        << applied_imu_scale << ',' << solve_stats.vehicle_factors << ','
+        << applied_road_scale;
+    if (config.MonoMapMatching()) {
+      const bool accepted = std::string_view(status) == "fused";
+      log << ',' << (accepted ? anchor_current_pixels : 0)
+          << ',' << (accepted ? mature_current_pixels : 0);
+    }
+    log << '\n';
     if (!log) throw std::runtime_error("Cannot write VISLAM diagnostics");
   }
   // Predictions are produced only for physical IMU packets. The interpolated
@@ -486,7 +536,8 @@ struct OnlineVislam::Impl {
   void Publish(const State& anchor) {
     if (velocity_ready && !rejections && !bridging &&
         !propagator.Correct(samples.front(), OutputAnchor(anchor), segment,
-                            bridge_output ? &output_frame : nullptr, GyroResponse()))
+                            bridge_output ? &output_frame : nullptr, GyroResponse(),
+                            config.gravity_magnitude))
       throw std::logic_error("Invalid IMU correction time");
     bridge_output = bridge_rebuild && !metric_history;
     for (size_t i = 1; i < samples.size(); ++i) {
@@ -564,7 +615,7 @@ struct OnlineVislam::Impl {
     playback->Correct(timestamp + calibration.offset_ns, output, segment,
                       last_camera_ns + calibration.offset_ns, rebase,
                       {latest.id, camera_from_gravity, calibration.scale},
-                      GyroResponse(), LoopCorrection());
+                      GyroResponse(), LoopCorrection(), config.gravity_magnitude);
     rebase.reset();
   }
   inertial::WindowGeometry Geometry(
@@ -572,6 +623,8 @@ struct OnlineVislam::Impl {
       std::unordered_map<int, size_t>& slots) const {
     inertial::WindowGeometry geometry;
     geometry.factory = factory.get();
+    if (moving_bias)
+      geometry.rest_bias = moving_bias->Limits(timestamp, imu.noise());
     geometry.body_from_camera = body_from_camera;
     geometry.scale = calibration.scale;
     // Newest tracks get priority under a limited pixel budget. Restore
@@ -620,15 +673,20 @@ struct OnlineVislam::Impl {
   // Each span confirms its own previous fit. Never trim the retained
   // history or change the map until two solutions agree.
   std::optional<inertial::Calibration> TryMonoAlignment(
-      size_t first, inertial::MonoAlignmentGate& gate, bool short_window = false) {
+      size_t first, inertial::MonoAlignmentGate& gate, bool short_window = false,
+      bool from_rest = false) {
     std::vector<StereoFrame> subset;
     if (first) subset.assign(startup.begin() + first, startup.end());
     inertial::ScaleDiagnostics fit;
-    auto solution = inertial::Calibrate(
-        first ? subset : startup, imu, config, body_from_camera,
-        short_window ? inertial::CalibrationMode::kMonocularShort
-                     : inertial::CalibrationMode::kMonocular, &fit);
+    const auto& poses = first ? subset : startup;
+    auto solution = from_rest
+        ? inertial::AlignFromRest(poses, imu, config, body_from_camera, *rest_start, fit)
+        : inertial::Calibrate(poses, imu, config, body_from_camera,
+                              short_window ? inertial::CalibrationMode::kMonocularShort
+                                           : inertial::CalibrationMode::kMonocular, &fit);
     if (solution && (first || short_window) && inertial::RejectAccelSeed(solution->bias))
+      solution.reset();
+    if (from_rest && first && fit.residual_m > .1 * fit.excitation_m)
       solution.reset();
     // The short fit has less evidence to separate bias and gravity.
     // In addition to the scale excitation test limit
@@ -646,7 +704,8 @@ struct OnlineVislam::Impl {
                     << fit.gravity_norm << ',' << fit.accel_bias_norm << ','
                     << fit.accel_rank << ',' << (solution && solution->scale_observable)
                     << ',' << consistent << ','
-                    << (short_window ? "short" : first ? "recent" : "standard") << '\n';
+                    << (from_rest ? (first ? "recent_rest" : "rest") :
+                        short_window ? "short" : first ? "recent" : "standard") << '\n';
       if (!alignment_log)
         throw std::runtime_error("Cannot record monocular alignment");
     }
@@ -660,6 +719,7 @@ struct OnlineVislam::Impl {
     StereoFrame camera;
     camera.id = frame.id;
     camera.timestamp = frame.timestamp;
+    camera.ground_velocity = frame.ground_velocity;
     camera.pose = Compose(frame.pose, Inverse(local_from_map));
     startup.push_back(camera);
     window.frames.back().state = BodyState(camera.pose, body_from_camera);
@@ -690,20 +750,31 @@ struct OnlineVislam::Impl {
               frame.timestamp - startup.front().timestamp >= required_ns
         : startup.size() >= inertial::kStereoStartupFrames;
     const auto short_start = inertial::ShortMonoStart(startup, config);
+    const bool from_rest = rest_start && startup.size() >= 16 &&
+        startup.size() % 3 == 1 &&
+        frame.timestamp - startup.front().timestamp >= 1000000000 &&
+        frame.timestamp + rest_start->offset_ns - rest_start->end_ns <= 12000000000LL;
     const size_t short_index = short_start.value_or(0);
     if (!short_start && frame.id % 2 == 0) short_alignment = {};
-    if (!ready && !short_start) {
+    if (!ready && !short_start && !from_rest) {
       Record("initializing", map.token);
       return;
     }
     // Calibrate all poses in one map revision, including any loop correction.
-    for (size_t i = ready ? 0 : short_index; i < startup.size(); ++i) {
+    for (size_t i = (ready || from_rest) ? 0 : short_index; i < startup.size(); ++i) {
       auto& f = startup[i];
       f.pose = Compose(map.frames.at(f.id).pose, Inverse(local_from_map));
     }
     std::optional<inertial::Calibration> solution;
     if (config.monocular) {
-      if (ready) solution = TryMonoAlignment(0, mono_alignment);
+      if (from_rest) solution = TryMonoAlignment(0, rest_alignment, false, true);
+      if (from_rest && !solution && ground_flow) {
+        if (auto first = inertial::RecentRestStart(startup))
+          solution = TryMonoAlignment(*first, recent_rest_alignment, false, true);
+        else
+          recent_rest_alignment = {};
+      }
+      if (ready && !solution) solution = TryMonoAlignment(0, mono_alignment);
       if (ready && !solution && !moving_start && config.async_history &&
           config.rolling_shutter.value_or(false)) {
         // Keep the standard fit first. An older unscaled map can drift
@@ -731,9 +802,11 @@ struct OnlineVislam::Impl {
     // Re-slice every interval after estimating the offset. None of the
     // pre-calibration states or factors become part of the marginal prior.
     inertial::VislamWindow batch;
+    batch.gravity_magnitude = config.gravity_magnitude;
     for (size_t i = 0; i < startup.size(); ++i) {
       auto& f = batch.frames.emplace_back();
       f.id = startup[i].id;
+      f.ground_velocity = startup[i].ground_velocity;
       f.keyframe = map.frames.at(f.id).keyframe;
       f.state = BodyState(Scaled(startup[i].pose, solution->scale),
                           solution->body_from_camera);
@@ -745,8 +818,9 @@ struct OnlineVislam::Impl {
                         startup[i].timestamp + solution->offset_ns);
     }
     const auto alignment =
-        solution->stationary
-            ? batch.AlignGravity(imu.noise(), method, solution->gravity_local)
+        (solution->stationary || solution->initial_velocity)
+            ? batch.AlignGravity(imu.noise(), method, solution->gravity_local,
+                                 solution->initial_velocity)
             : batch.AlignGravity(imu.noise(), method);
     if (!alignment) {
       Reset("gravity_unavailable");
@@ -772,6 +846,16 @@ struct OnlineVislam::Impl {
         config.monocular && startup.size() == inertial::kShortMonoPoses;
     if (config.inertial_adjustment)
       batch_seed.emplace().calibration = *solution;
+    if (CheckVehicleScale()) {
+      moving_bias = inertial::MovingBiasSeed{timestamp, solution->bias,
+          (timestamp - startup.front().timestamp) * 1.e-9};
+      if (rest_start && solution->initial_velocity)
+        moving_bias->stationary_gyro_variance = rest_start->gyro_mean_variance;
+      if (config.vehicle_motion && config.monocular) {
+        if (solution->acceleration_observable) moving_bias->UseObservedAcceleration(imu.noise());
+        if (metric_history) metric_history->SetMovingBias(*moving_bias);
+      }
+    }
     if (metric_history || loops)
       for (const auto& f : batch.frames)
         UpdateHistory(map, map.frames.at(f.id), f.state, f.stationary,
@@ -779,6 +863,7 @@ struct OnlineVislam::Impl {
     // No prior exists yet. Retain startup baselines even if motion stops
     // immediately after calibration, and re-slice the retained intervals.
     batch.keyframe_capacity = window.keyframe_capacity;
+    batch.vehicle_velocity = config.vehicle_velocity;
     batch.recent_full_states = window.recent_full_states;
     batch.fixed_capacity = window.fixed_capacity;
     batch.bias_center = solution->bias;
@@ -791,11 +876,7 @@ struct OnlineVislam::Impl {
       covariance.diagonal().tail<3>().setConstant(kMonoAccelSigma * kMonoAccelSigma);
     }
     batch.accel_reference = solution->bias.tail<3>();
-    if (moving_start && !metric_history) {
-      moving_bias = inertial::MovingBiasSeed{timestamp, solution->bias,
-          (timestamp - startup.front().timestamp) * 1.e-9};
-      moving_bias->Restore(batch, timestamp, imu.noise());
-    }
+    if (moving_bias) moving_bias->Restore(batch, timestamp, imu.noise());
     batch.frames.erase(std::remove_if(batch.frames.begin(), batch.frames.end(),
                                       [&](const auto& f) {
                                         return !f.keyframe &&
@@ -842,11 +923,10 @@ struct OnlineVislam::Impl {
   int RefitBegin(int end) const {
     // With a metric map, use the inertial baseline only when coasting or
     // before alignment. Never let two overlapping scale tests race.
-    if (MetricMonocular() && (RecentReceiver() || receiver || metric_history ||
-                              config.mono_scale_window_s <= 0.))
+    if (MetricMonocular() && (RecentReceiver() || receiver || !CheckVehicleScale()))
       return -1;
     const int span = end - refinement_start;
-    if (config.mono_scale_window_s > 0. && !metric_history) {
+    if (CheckVehicleScale()) {
       if (refinement_start < 0 || span < 15 ||
           (last_scale_check && timestamp - *last_scale_check < 450000000))
         return -1;
@@ -860,20 +940,21 @@ struct OnlineVislam::Impl {
     if (refined_at >= 0 && end - refined_at < kMinRefitIntervals) return -1;
     return std::max({refinement_start, last_gap_frame, end - 240});
   }
-  // Monocular odometry without a second metric graph. Test the current
+  // Independent long-baseline scale test. Test the current
   // map units against raw IMU motion over several overlapping baselines.
   // All camera poses come from one post-commit revision. No historical
   // pixel or preintegration is added to the active likelihood a second time.
-  void CheckMotionScale(const Input& map, int begin, int end) {
+  std::optional<double> MeasureMotionScale(const Input& map, int begin, int end) {
     last_scale_check = timestamp;
-    if (window.frames.size() < 4 || map.Latest().observations.size() < 30) return;
+    if (window.frames.size() < 4 || map.Latest().observations.size() < 30) return std::nullopt;
     const double horizon = config.mono_scale_window_s;
     const int64_t limit = timestamp - std::llround(1.5e9 * horizon);
     while (begin < end && map.frames.at(begin + 1).timestamp < limit) ++begin;
-    if (timestamp - map.frames.at(begin).timestamp < .83e9 * horizon) return;
+    if (timestamp - map.frames.at(begin).timestamp < .83e9 * horizon) return std::nullopt;
     const auto shift = calibration.offset_ns;
     const auto first = map.frames.at(begin).timestamp;
     ImuPropagation motion{imu.At(first + shift), {}};
+    motion.gravity_magnitude = config.gravity_magnitude;
     motion.state.BiasValues() = calibration.bias;
     // The tilt/bias nullspace of a planar traverse can absorb a scale
     // error. Use the bias at the segment anchor for this independent fit.
@@ -888,39 +969,64 @@ struct OnlineVislam::Impl {
       const auto& old = map.frames.at(i - 1);
       const auto& next = map.frames.at(i);
       if (next.status == "imu_supported" || next.status == "imu_bridge" ||
-          next.status == "relocalized") return;
+          next.status == "relocalized") return std::nullopt;
       // Rotate camera increments into the gyro frame, keeping the
       // calibrated camera-to-body translation in metres at each endpoint.
+      const double units = calibration.scale * scale_gate.BaselineScale(i);
       center += motion.state.Rotation() * body_from_camera.rotation *
-          old.pose.rotation * (calibration.scale * (next.pose.Center() - old.pose.Center()));
+          old.pose.rotation * (units * (next.pose.Center() - old.pose.Center()));
       const auto packets = imu.Between(old.timestamp + shift, next.timestamp + shift);
       for (size_t k = 1; k < packets.size(); ++k) {
         auto packet = packets[k];
         packet.interpolated = false;  // Private boundary, never published.
-        if (!motion.Advance(packet)) return;
+        if (!motion.Advance(packet)) return std::nullopt;
       }
       samples.push_back({(next.timestamp - first) * 1.e-9, center,
           motion.state.Position() + motion.state.Rotation() * body_from_camera.translation});
     }
-    const auto step = scale_gate.Confirm(timestamp, inertial::FitMotionScale(samples, horizon),
-                                         calibration.scale, horizon);
-    if (!step) return;
-    if (MetricMonocular()) {
-      // This is a post-commit check. Apply the proposal transactionally
-      // at the next image, leaving archived coordinates in metres.
-      pending_imu_scale = *step;
-      return;
-    }
-    auto updated = calibration;
-    updated.scale *= *step;
-    RebuildWindow(map, updated, Matrix3::Identity(), false);
+    const auto fit = inertial::FitMotionScale(samples, horizon);
+    if (fit && config.vehicle_ground && metric_history)
+      metric_history->ObserveMotionScale(first, timestamp, *fit);
+    return fit;
   }
   void RefineWindow(const Input& map) {
     const int end = map.Latest().id;
     const int begin = RefitBegin(end);
     if (begin < 0) return;
-    if (config.mono_scale_window_s > 0. && !metric_history) {
-      CheckMotionScale(map, begin, end);
+    if (CheckVehicleScale()) {
+      if (ground_flow && ground_flow->height() > 0. && MetricMonocular() &&
+          window.frames.size() >= 6 && map.Latest().observations.size() >= 24) {
+        // Use only post-refit baselines. The ground pixels have already
+        // supplied a velocity factor. Never add a second scale residual.
+        const auto ratio = inertial::GroundScale(map.frames, std::max(begin, refined_at),
+                                                 end, body_from_camera);
+        if (ratio) {
+          last_scale_check = timestamp;
+          if (std::abs(std::log(*ratio)) > .07)
+            pending_vehicle_scale = VehicleScale{
+                std::clamp(std::pow(*ratio, .65), .88, 1.14), true};
+          return;
+        }
+      }
+      std::optional<double> road;
+      if (config.vehicle_ground && metric_history && map.Latest().observations.size() >= 30 &&
+          window.frames.size() >= 6)
+        road = metric_history->RoadScale(timestamp);
+      const auto fit = MeasureMotionScale(map, begin, end);
+      const auto step = scale_gate.Confirm(timestamp, fit, calibration.scale,
+                                           config.mono_scale_window_s, road);
+      if (MetricMonocular()) {
+        // Apply a single proposal transactionally at the next exposure.
+        // Archived coordinates and the physical camera arm stay in metres.
+        if (step)
+          pending_vehicle_scale = VehicleScale{*step, false};
+        else if (const auto fallback = scale_gate.RoadFallback(fit, road))
+          pending_vehicle_scale = VehicleScale{*fallback, true};
+      } else if (step) {
+        auto updated = calibration;
+        updated.scale *= *step;
+        RebuildWindow(map, updated, Matrix3::Identity(), false);
+      }
       return;
     }
     std::vector<StereoFrame> poses;
@@ -953,7 +1059,7 @@ struct OnlineVislam::Impl {
     const auto g =
         inertial::RefineGravity(poses, imu, config, updated, GyroResponse());
     if (!g) return;
-    const Matrix3 r = Eigen::Quaterniond::FromTwoVectors(*g, window.Gravity())
+    const Matrix3 r = Eigen::Quaterniond::FromTwoVectors(*g, window.LocalGravity())
                           .toRotationMatrix();
     const Vector3 delta_bias =
         updated.bias.tail<3>() - calibration.bias.tail<3>();
@@ -965,7 +1071,7 @@ struct OnlineVislam::Impl {
       // Require agreement in magnitude and direction before invalidating QR.
       const Vector3 expected =
           window.frames.back().state.Rotation().transpose() *
-          (*g - window.Gravity());
+          (*g - window.LocalGravity());
       // A scale correction alone can justify rebuilding the window, but it
       // cannot justify an inconsistent tilt/bias jump. Allow a small absolute
       // modelling error for a scale-only fit with nearly zero bias change.
@@ -1014,7 +1120,7 @@ struct OnlineVislam::Impl {
     const auto& metric = proposal->metric;
     const auto& local = proposal->local;
     const auto baseline = local.BiasValues();
-    const auto& g = window.Gravity();
+    const auto& g = window.LocalGravity();
     const Vector3 gravity = local.Rotation() * metric.Rotation().transpose() * g;
     const Matrix3 r = Eigen::Quaterniond::FromTwoVectors(gravity, g)
                           .toRotationMatrix();
@@ -1063,7 +1169,7 @@ struct OnlineVislam::Impl {
   // constraints cannot be transported across a physical scale change. Keep
   // the previous publication fixed and re-slice the original IMU intervals.
   bool TryMetricRefit(std::optional<double> ratio) {
-    if (rejections || bridging || !input.fixed.empty() ||
+    if (rejections || bridging || (!config.vehicle_motion && !input.fixed.empty()) ||
         window.frames.size() < 6)
       return false;
     if (!ratio) {
@@ -1130,6 +1236,9 @@ struct OnlineVislam::Impl {
       s.Velocity() += (*ratio - 1.) * s.Rotation() *
                       omega.cross(body_from_camera.translation);
     }
+    if (config.vehicle_motion && moving_bias && !receiver)
+      moving_bias->Restore(rebuilt, input.frames.at(rebuilt.frames.front().id).timestamp,
+                           imu.noise());
     input.scale_pivot = Inverse(local_from_map).Transform(pivot);
     input.scale_update = *ratio;
     input.ScaleActive(*ratio);
@@ -1244,11 +1353,15 @@ struct OnlineVislam::Impl {
     if (frame.status == "imu_supported") return false;
     auto& sample = history.emplace_back();
     sample.timestamp = frame.timestamp + calibration.offset_ns;
+    sample.ground_velocity = frame.ground_velocity;
+    // The joint detector also needs 150 IMU packets. At 100 Hz, keeping
+    // only the last second makes a confirmed stop impossible.
+    const int64_t horizon = rest_start ? 1500000000 : 1000000000;
     for (const auto& o : frame.observations)
       sample.observations.push_back({o.point, o.pixel});
     while (history.size() > 64 ||
            (history.size() > 1 &&
-            history.back().timestamp - history[1].timestamp >= 1000000000))
+            history.back().timestamp - history[1].timestamp >= horizon))
       history.pop_front();
     if (history.back().timestamp - history.front().timestamp < 1000000000)
       return false;
@@ -1322,12 +1435,16 @@ struct OnlineVislam::Impl {
     recovering = true;
     last_gap_frame = id;
     scale_gate = {};
-    pending_imu_scale.reset();
+    pending_vehicle_scale.reset();
     pending_scale_frame = -1;
   }
 
   void Reset(const char* status) {
     bridging = false;
+    // A VIBA rejection can discard the local inertial state while a
+    // locally tracked visual reference still owns the same coordinates.
+    same_visual_map = std::string_view(status) == "imu_gap" ||
+                      std::string_view(status) == "visual_rejected";
     // A short-window rejection need not restart the independent metric
     // graph. Keep its gauge only with a live fit and uninterrupted IMU.
     // The rejection deadline controls the local window. An independent
@@ -1339,6 +1456,7 @@ struct OnlineVislam::Impl {
     if (playback && !bridge_rebuild) playback->Invalidate();
     refinement_start = -1;
     window = {};
+    window.gravity_magnitude = config.gravity_magnitude;
     samples.clear();
     startup.clear();
     history.clear();
@@ -1346,9 +1464,11 @@ struct OnlineVislam::Impl {
     rejections = 0;
   }
   void Start(const StereoFrame& reference) {
+    if (!same_visual_map || reference.status != "tracking") gap_scale = {};
     anchors.clear();
+    boundary_offsets.clear();
     gnss_scale = {};
-    pending_imu_scale.reset();
+    pending_vehicle_scale.reset();
     last_gap_frame = -1;
     last_scale_check.reset();
     scale_gate = {};
@@ -1359,18 +1479,21 @@ struct OnlineVislam::Impl {
     weak_rejection = false;
     bias_epoch_ns = anchor_ns = reference.timestamp;
     window = {};
+    window.gravity_magnitude = config.gravity_magnitude;
     cadence = {};
     load = {};
     mono_alignment = {};
+    rest_alignment = {};
+    recent_rest_alignment = {};
     recent_alignment = {};
     short_alignment = {};
     gyro_history = {};
     schedule = {};
     window.rig = committed_rig;
+    window.vehicle_velocity = config.vehicle_velocity;
     window.keyframe_capacity = config.ba_window;
-    window.fixed_capacity =
-        MetricMonocular() ? 0
-                          : std::max(0, config.local_ba_budget.fixed_frames);
+    window.fixed_capacity = config.monocular && config.gnss_joint_viba
+                                ? 0 : std::max(0, config.local_ba_budget.fixed_frames);
     refined_at = pending_scale_frame = -1;
     short_bootstrap = false;
     if (initial_alignment) refinement_start = reference.id;
@@ -1388,8 +1511,10 @@ struct OnlineVislam::Impl {
             reference.timestamp, Scaled(reference.pose, calibration.scale));
       output_frame = {};
       if (metric_history) metric_history->Reset();
-      if (loops) loops->Reset(origin.has_value());
+      if (loops) loops->Reset(origin.has_value(),
+                              same_visual_map && reference.status != "relocalized");
     }
+    same_visual_map = false;
     metric_body.reset();
     rebase.reset();
     if (playback && !bridge_rebuild) playback->Invalidate();
@@ -1495,7 +1620,30 @@ void OnlineVislam::WaitForImage(int64_t camera_ns, int64_t next_camera_ns) {
 void OnlineVislam::StopPlayback() {
   if (impl_->playback) impl_->playback->Stop();
   if (impl_->metric_history) impl_->metric_history->Stop();
-  if (impl_->loops) impl_->loops->Stop();
+  if (impl_->loops) {
+    impl_->loops->Stop();
+    if (impl_->batch_seed) impl_->batch_seed->loops = impl_->loops->VerifiedLoops();
+  }
+  if (impl_->batch_seed) {
+    // Check the graph after draining it. A retrieval or pending geometric
+    // match cannot authorize the final solve. A vehicle graph may also
+    // have discarded all edges following a change of map.
+    const bool confirmed = impl_->config.vehicle_motion
+        ? !impl_->batch_seed->loops.empty()
+        : impl_->loops && impl_->loops->Statistics().accepted > 0;
+    auto& height = impl_->batch_seed->calibration.batch_ground_height;
+    if (impl_->config.inertial_solver == "multiview" && impl_->ground_flow &&
+        impl_->ground_flow->batch_height() > 0.)
+      height = impl_->ground_flow->batch_height();
+    if (!impl_->config.ShouldRunViFinal(confirmed, height.has_value())) {
+      impl_->batch_seed.reset();
+      std::cout << "Skipping terminal VI optimization under "
+                << impl_->config.ViFinalPolicy() << " policy." << std::endl;
+    } else if (height) {
+      std::cout << "Terminal ground height " << *height << " m, confirmed loop "
+                << (confirmed ? "yes" : "no") << std::endl;
+    }
+  }
 }
 MetricLoopSession* OnlineVislam::Loops() const { return impl_->loops.get(); }
 bool OnlineVislam::RealtimeFisheye() const { return impl_->realtime_fisheye; }
@@ -1505,19 +1653,65 @@ const inertial::BatchSeed* OnlineVislam::FinalSeed() const {
   return impl_->batch_seed ? &*impl_->batch_seed : nullptr;
 }
 const ImuData& OnlineVislam::Measurements() const { return impl_->imu; }
+void OnlineVislam::ObserveGround(const StereoFrame& last, const cv::Mat& previous,
+                                 const cv::Mat& image, StereoFrame& frame) {
+  auto& v = *impl_;
+  if (!v.ground_flow) return;
+  auto& flow = *v.ground_flow;
+  const auto& camera = v.factory->geometry()->workingModel()->rig().left();
+  const auto& observation = frame.ground_velocity =
+      flow.Observe(v.imu, camera, last, previous, image, frame.timestamp);
+  v.flow_log << frame.id << ',' << frame.timestamp << ',' << flow.support() << ','
+             << flow.scatter() << ',' << flow.height() << ',' << bool(observation);
+  if (observation)
+    v.flow_log << ',' << observation->metres_per_second.x() << ','
+               << observation->metres_per_second.y() << ',' << observation->sigma;
+  else
+    v.flow_log << ",,,";
+  v.flow_log << ',';
+  if (flow.batch_height() > 0.) v.flow_log << flow.batch_height();
+  v.flow_log << '\n';
+}
+
+void OnlineVislam::SetMonoRestStart(const inertial::MonoRestStart& rest) {
+  auto& v = *impl_;
+  if (!v.config.mono_stationary_start || !v.window.frames.empty() || v.initial_alignment)
+    throw std::logic_error("Unexpected monocular rest initialization");
+  v.rest_start = rest;
+  v.body_from_camera.rotation = rest.CorrectRotation(v.body_from_camera.rotation);
+  v.calibration.body_from_camera = v.body_from_camera;
+  v.calibration.bias.head<3>() = rest.gyro;
+  v.calibration.offset_ns = rest.offset_ns;
+  v.config.camera_imu_offset_s = rest.offset_ns * 1e-9;
+  if (v.config.vehicle_ground) v.ground_flow.emplace(rest, v.body_from_camera, v.config);
+}
 double OnlineVislam::Scale() const { return impl_->calibration.scale; }
+int64_t OnlineVislam::CameraOffsetNs() const { return impl_->calibration.offset_ns; }
 CameraPose OnlineVislam::BodyFromCamera() const {
   return impl_->body_from_camera;
 }
 CameraPose OnlineVislam::PublishCameraOdometry(
-    int64_t camera_ns, const CameraPose& camera_from_visual) {
+    int64_t camera_ns, const CameraPose& camera_from_visual, bool tracked) {
   auto& v = *impl_;
   CameraPose camera = camera_from_visual;
   if (v.metric_history) {
     std::optional<CameraPose> metric;
     if (v.metric_body && camera_ns == v.metric_time)
       metric = Inverse(Compose(*v.metric_body, v.body_from_camera));
-    camera = v.visual_fallback.Publish(camera_ns, camera_from_visual, metric);
+    double scale = 1.;
+    if (v.TransferGapScale()) {
+      if (tracked && metric && !v.rejections && !v.bridging) {
+        v.gap_scale.Observe(camera_ns, camera_from_visual, *metric,
+                            v.metric_history->RecentDepthScale(camera_ns));
+      } else if (tracked && !metric && v.imu_gap) {
+        scale = v.gap_scale.Continue(camera_ns);
+      } else {
+        v.gap_scale = {};
+      }
+      if (v.imu_gap && v.gap_log.is_open())
+        v.gap_log << camera_ns << ',' << tracked << ',' << scale << '\n';
+    }
+    camera = v.visual_fallback.Publish(camera_ns, camera_from_visual, metric, scale);
   }
   if (!v.loops) return camera;
   auto in_odometry = [&](const CameraPose& correction) {
@@ -1547,6 +1741,31 @@ std::optional<CameraPose> OnlineVislam::GravityFromMap() const {
   return Scaled(*impl_->initial_alignment, 1. / Scale());
 }
 
+std::pair<int, int> OnlineVislam::TrackingBaseline() const {
+  const auto& v = *impl_;
+  if (!v.initial_alignment || v.imu_gap) return {-1, -1};
+  const auto active = [&](int id) {
+    for (const auto& f : v.window.frames)
+      if (f.id == id && f.keyframe) return id;
+    return -1;
+  };
+  return {active(v.window.protected_id), active(v.window.partner_id)};
+}
+
+void OnlineVislam::RecordMapMatches(std::vector<uint64_t> aligned,
+                                    std::vector<uint64_t> recovered) {
+  std::sort(aligned.begin(), aligned.end());
+  std::sort(recovered.begin(), recovered.end());
+  impl_->anchor_groups = std::move(aligned);
+  impl_->mature_groups = std::move(recovered);
+}
+
+bool OnlineVislam::NeedsVisualBundle() const {
+  const auto& v = *impl_;
+  return v.config.monocular &&
+         (!v.initial_alignment || (v.config.vehicle_motion && v.imu_gap));
+}
+
 std::optional<CameraPose> OnlineVislam::Predict(
     const StereoFrame& reference, int64_t timestamp,
     const CameraPose& constant_motion) {
@@ -1555,6 +1774,11 @@ std::optional<CameraPose> OnlineVislam::Predict(
     throw std::logic_error("Previous VI update still pending");
   v.applied_scale = 1.;
   v.applied_imu_scale = 1.;
+  v.applied_road_scale = 1.;
+  v.anchor_groups.clear();
+  v.mature_groups.clear();
+  v.anchor_current_pixels = v.mature_current_pixels = 0;
+  v.imu_gap = false;
   if (v.window.frames.empty() || reference.timestamp != v.timestamp)
     v.Start(reference);
   // A missing image has no status entry. Compare with the recent camera
@@ -1631,6 +1855,7 @@ std::optional<CameraPose> OnlineVislam::Predict(
           end + v.calibration.offset_ns);
     }
   } catch (const std::runtime_error&) {
+    v.imu_gap = true;
     v.SaveRestart();
     v.Reset("imu_gap");
     return std::nullopt;
@@ -1639,7 +1864,7 @@ std::optional<CameraPose> OnlineVislam::Predict(
     v.Publish(last);
   }
   v.bridge_rebuild = false;
-  const auto predicted = inertial::Propagate(last, *delta, v.window.Gravity());
+  const auto predicted = inertial::Propagate(last, *delta, v.window.LocalGravity());
   auto pose =
       Compose(CameraFromLocal(predicted, v.body_from_camera), v.local_from_map);
   if (v.metric_history && (v.velocity_ready || carry_metric) &&
@@ -1648,7 +1873,7 @@ std::optional<CameraPose> OnlineVislam::Predict(
     // Replay at the metric bias. The tracking preintegration above is
     // linearized at the local window's bias and cannot be applied verbatim.
     const auto& packets = carry_metric ? replay_span : v.samples;
-    ImuPropagation replay{packets.front(), metric, v.GyroResponse()};
+    ImuPropagation replay{packets.front(), metric, v.GyroResponse(), v.config.gravity_magnitude};
     for (size_t i = 1; i < packets.size(); ++i) {
       auto packet = packets[i];
       // Interpolated endpoints are private to this prediction.
@@ -1739,7 +1964,7 @@ bool OnlineVislam::Impl::BridgeCovered(bool check_motion) {
         timestamp - anchor_ns > 80000000 || input.Latest().timestamp != timestamp)
       return false;
     const auto& last = window.frames.back().state;
-    const auto predicted = inertial::Propagate(last, edge, window.Gravity());
+    const auto predicted = inertial::Propagate(last, edge, window.LocalGravity());
     const auto expected =
         Compose(CameraFromLocal(predicted, body_from_camera), local_from_map);
     const auto& measured = input.Latest().pose;
@@ -1806,15 +2031,29 @@ void OnlineVislam::RefineTracking(StereoFrame& frame,
                        nullptr, v.GyroResponse());
   // After an IMU gap, a high PnP inlier count alone cannot establish
   // metric translation. Keep the normal joint fit and acceptance gates.
-  const bool conflict = v.MetricMonocular() && v.RecentReceiver() &&
-                        v.short_prediction && !v.translation_recovered &&
-                        DenseViTranslationConflict(frame, *v.short_prediction, Scale());
+  bool conflict = v.MetricMonocular() && v.RecentReceiver() &&
+                  v.short_prediction && !v.translation_recovered &&
+                  DenseViTranslationConflict(frame, *v.short_prediction, Scale());
+  if (v.config.vehicle_motion && !v.translation_recovered && edge.dt <= .15) {
+    // Distant road features admit large translations with almost unchanged
+    // pixel error. Immediately after an outage constant visual motion can
+    // share the PnP error. Compare with the *new* covered interval only.
+    const auto state = inertial::Propagate(last, edge, v.window.LocalGravity());
+    auto prediction = Compose(CameraFromLocal(state, v.body_from_camera), v.local_from_map);
+    prediction.translation /= Scale();
+    conflict |= DenseViTranslationConflict(frame, prediction, Scale());
+    // Weak parallax on the horizon can make a dense PnP fit effectively
+    // blind to translation. The inertial trial still has to retain the
+    // original pixels and the support from mature map points.
+    if (frame.ground_velocity && Scale() * (frame.pose.Center() - prediction.Center()).norm() > .015)
+      conflict = true;
+  }
   if (!conflict && !v.bridging && !v.camera_gap &&
       frame.observations.size() >= (v.config.monocular ? 40u : 30u) &&
       edge.rotation.angularDistance(Eigen::Quaterniond::Identity()) < .10)
     return;
   if (!CanBridge()) return;
-  const auto prior = inertial::TrackingPrior(last, edge, v.window.Gravity());
+  const auto prior = inertial::TrackingPrior(last, edge, v.window.LocalGravity());
   if (!prior) return;
   inertial::WindowGeometry geometry;
   geometry.factory = v.factory.get();
@@ -1846,7 +2085,7 @@ std::optional<ViFlow> OnlineVislam::PredictNextFlow(int target,
     const auto& edge =
         v.prediction.Get(v.samples, v.imu.noise(), v.method, last.BiasValues(),
                          nullptr, v.GyroResponse());
-    auto state = inertial::Propagate(last, edge, v.window.Gravity());
+    auto state = inertial::Propagate(last, edge, v.window.LocalGravity());
     const auto current = BodyState(
         Compose(Scaled(frame.pose, Scale()), Inverse(v.local_from_map)),
         v.body_from_camera);
@@ -1861,7 +2100,7 @@ std::optional<ViFlow> OnlineVislam::PredictNextFlow(int target,
                             : PreintegrateWithGyroResponse(
                                   packets, v.imu.noise(), state.BiasValues(),
                                   v.method, response);
-    const auto next = inertial::Propagate(state, future, v.window.Gravity());
+    const auto next = inertial::Propagate(state, future, v.window.LocalGravity());
     pose = Scaled(Compose(CameraFromLocal(next, v.body_from_camera),
                           v.local_from_map), 1. / Scale());
   } catch (const std::runtime_error&) {
@@ -1932,6 +2171,8 @@ void OnlineVislam::Prepare(LocalMappingBackend& backend) {
   };
   capture(input.token.reference_frame);
   if (input.Latest().status == "imu_bridge") return;
+  if (v.config.vehicle_motion && v.config.monocular && v.initial_alignment)
+    inertial::SeedVisualGap(v.window, map.frames, v.imu, v.calibration.offset_ns);
   for (const auto& f : v.window.frames) capture(f.id);
   for (const auto& f : v.startup) capture(f.id);
   for (const auto& [id, f] : input.frames) {
@@ -1959,6 +2200,8 @@ void OnlineVislam::Prepare(LocalMappingBackend& backend) {
     auto& snapshot = input.fixed.emplace_back();
     snapshot.id = view.id;
     snapshot.pose = f.pose;
+    const auto offset = v.boundary_offsets.find(view.id);
+    if (offset != v.boundary_offsets.end()) snapshot.pose.translation -= offset->second;
     if (!f.keyframe || f.local_ba_retired) continue;
     for (const auto& obs : f.observations)
       if (input.points.count(obs.point) &&
@@ -2032,6 +2275,7 @@ void OnlineVislam::Solve(const std::function<void()>& checkpoint) {
   auto& last = window.frames.back().state;
   auto& current = window.frames.emplace_back();
   current.id = frame.id;
+  current.ground_velocity = frame.ground_velocity;
   current.visual_index = committed.frames.back().VisualIndex() + 1;
   current.keyframe = frame.keyframe;
   current.from_previous = std::move(v.samples);
@@ -2046,8 +2290,8 @@ void OnlineVislam::Solve(const std::function<void()>& checkpoint) {
         nullptr, v.GyroResponse());
     const double span = d.dt;
     if (!v.velocity_ready && !window.restart_velocity)
-      last.Velocity() = window.InitialVelocity(last, current.state, d);
-    const auto prediction = inertial::Propagate(last, d, window.Gravity());
+      last.Velocity() = window.InitialVelocity(last, current.state, d, window.gravity_magnitude);
+    const auto prediction = inertial::Propagate(last, d, window.LocalGravity());
     current.state.Velocity() = prediction.Velocity();
     const Vector3 predicted_speed = current.state.Velocity();
     current.state.BiasValues() = last.BiasValues();
@@ -2059,6 +2303,18 @@ void OnlineVislam::Solve(const std::function<void()>& checkpoint) {
     const double prediction_angle =
         Eigen::AngleAxisd(current.state.Rotation() * prediction.Rotation().transpose())
             .angle();
+    // The history starts at the right endpoint of this edge. Its own
+    // preintegrations start strictly later. On the first covered edge
+    // after an IMU cut use the measured two-view motion and that edge's
+    // acceleration. Never carry a speed across the cut.
+    if (v.config.vehicle_motion && v.config.monocular && !v.receiver &&
+        !v.recovering && !v.bridging && !v.rejections && !v.camera_gap &&
+        span <= .2 && predicted_speed.norm() > 1.5 &&
+        (v.velocity_ready ||
+         (!window.restart_velocity && prediction_angle < .01 &&
+          frame.status != "imu_supported" && frame.status != "relocalized" &&
+          map.HasMatureSupport(40))))
+      map.entry_speed = predicted_speed.norm();
     // Fresh two-view points can conceal a sparse set of independent
     // constraints. When PnP also disagrees with the gyro, solve jointly
     // first so the single retry can refit after rejecting outliers.
@@ -2111,25 +2367,31 @@ void OnlineVislam::Solve(const std::function<void()>& checkpoint) {
         (current.state.Position() - prediction.Position()).norm() < .02 &&
         prediction_angle < .01;
     ViRetryLimits retry_limits;
-    if (v.RollingShutterTracking() && v.velocity_ready && !v.translation_recovered &&
+    const bool ground_track = current.ground_velocity && v.velocity_ready &&
+        !v.translation_recovered && span < .201 && prediction_angle < .02 &&
+        (prediction.Position() - current.state.Position()).norm() < .08 &&
+        frame.status == "tracking";
+    if ((v.RollingShutterTracking() || ground_track) && v.velocity_ready && !v.translation_recovered &&
         frame.status != "imu_supported") {
       retry_limits = ViRetryLimits::ForMotion(
           v.config.monocular, span, (current.state.Position() - prediction.Position()).norm(),
           prediction_angle, v.bridging && covered_outage,
-          committed.frames.size() > 1 && (covered_outage || (v.rejections && span < .2)));
+          committed.frames.size() > 1 && (ground_track || covered_outage || (v.rejections && span < .2)));
       if (committed.frames.size() < 2) retry_limits.reanchor = false;
     }
     const bool release_depth = v.ReleaseDepth();
-    auto imu_scale = std::exchange(v.pending_imu_scale, std::nullopt);
-    if (v.receiver || v.RecentReceiver()) imu_scale.reset();
-    const bool scale_trial = !trial && (release_depth || imu_scale);
-    if (trial || !joint || recovery || scale_trial || retry_limits.Eligible())
+    auto vehicle_scale = std::exchange(v.pending_vehicle_scale, std::nullopt);
+    if (v.receiver || v.RecentReceiver()) vehicle_scale.reset();
+    const bool scale_trial = !trial && (release_depth || vehicle_scale);
+    if (trial || !joint || recovery || scale_trial || retry_limits.Eligible() || ground_track)
       retry_frame.emplace(current);
     const auto start = std::chrono::steady_clock::now();
     const double budget = v.config.vislam_solve_budget_ms;
-    const bool refit = scale_trial && v.TryMetricRefit(imu_scale);
+    const bool refit = scale_trial && v.TryMetricRefit(
+        vehicle_scale ? std::optional<double>(vehicle_scale->ratio) : std::nullopt);
+    map.road_refit = refit && vehicle_scale && vehicle_scale->road;
     const char* error = v.SolveCurrent(joint || refit, budget, checkpoint);
-    if (refit && !imu_scale && !error &&
+    if (refit && !vehicle_scale && !error &&
         (!v.gnss_added ||
          window.gnss->through_ns != v.receiver->seed.last_gnss_ns))
       error = "missing_scale_bracket";
@@ -2139,10 +2401,18 @@ void OnlineVislam::Solve(const std::function<void()>& checkpoint) {
         evidence.displacement < .02 && evidence.angle < .01 && evidence.cells >= 2 &&
         votes.remaining >= 15 && votes.mature_inliers >= 15 &&
         3 * votes.mature_inliers >= 2 * votes.checked;
-    const auto retry = v.gate == "inliers" && !v.rejected_tracks.empty()
+    auto retry = v.gate == "inliers" && !v.rejected_tracks.empty()
         ? retry_limits.Decide(votes, evidence.cells, evidence.spread,
                               evidence.displacement, evidence.angle, v.bridging)
         : ViRetry::kNone;
+    // A ground-constrained joint step may shift the whole map relative
+    // to PnP. Allow a single refit on well-supported mature tracks. It
+    // starts at the committed prior and passes the usual gates again.
+    if (ground_track && v.gate == "inliers" && !v.rejected_tracks.empty() &&
+        votes.mature_inliers >= 20 && votes.remaining >= 20 && evidence.cells >= 2 &&
+        3 * votes.mature_inliers >= 2 * votes.checked &&
+        evidence.displacement < .075 && evidence.angle < .012)
+      retry = ViRetry::kRefit;
     if (error && retry_frame &&
         (trial || v.solve_stats.latest_only || reanchor || scale_trial || retry != ViRetry::kNone) &&
         !v.solve_stats.timed_out) {
@@ -2242,11 +2512,19 @@ const char* OnlineVislam::Impl::SolveCurrent(
   optimized_points = pixel_factors = fixed_pixels = rejected_pixels = 0;
   held_out = blocked_points = 0;
   observation_hash = 0;
+  anchor_current_pixels = mature_current_pixels = 0;
   std::vector<int> ids;
   for (const auto& f : window.frames) ids.push_back(f.id);
   std::unordered_map<int, size_t> slots;
   auto geometry = Geometry(map, window, slots);
-  const bool free_depth = ReleaseDepth() && !joint_retry && !rig_retry;
+  // Keep the bootstrap map until its first joint solve has established
+  // a prior. Then release scale-carrying external XYZ only with repeated
+  // independent support for metric motion.
+  const bool moving_ground = frame.ground_velocity && window.prior && window.frames.size() >= 6 &&
+      std::count_if(window.frames.begin(), window.frames.end(), [](const auto& f) {
+        return f.ground_velocity && f.ground_velocity->metres_per_second.norm() > .25;
+      }) >= 4;
+  const bool free_depth = (ReleaseDepth() || moving_ground) && !joint_retry && !rig_retry;
   // External points need actual fixed-pose observations to remain adjustable.
   // Single-view stereo births follow their host and cannot validate its pose.
   std::vector<std::pair<int, size_t>> births;
@@ -2332,13 +2610,23 @@ const char* OnlineVislam::Impl::SolveCurrent(
   const auto mix = [&](uint64_t value) {
     observation_hash = (observation_hash ^ value) * 1099511628211ULL;
   };
+  const bool count_matches = !anchor_groups.empty() || !mature_groups.empty();
   for (const auto& t : geometry.tracks) {
     if (t.observations.empty()) continue;
     mix(t.point);
     mix(t.fixed);
     for (const auto& [i, o] : t.observations) {
       mix(ids.at(i));
-      mix(inertial::MeasurementKey(o));
+      const auto key = inertial::MeasurementKey(o);
+      mix(key);
+      // Count only retained rows at this exposure, once, after any retries.
+      // Earlier observations of the same landmark do not qualify.
+      if (count_matches && ids[i] == frame.id && o.binding) {
+        anchor_current_pixels +=
+            std::binary_search(anchor_groups.begin(), anchor_groups.end(), key);
+        mature_current_pixels +=
+            std::binary_search(mature_groups.begin(), mature_groups.end(), key);
+      }
     }
     if (!t.fixed)
       for (const auto& [i, o] : t.boundary) {
@@ -2415,7 +2703,7 @@ const char* OnlineVislam::Impl::SolveCurrent(
   const auto& model = *factory->geometry()->workingModel();
   ViInlierCoverage coverage(model.width(), model.height());
   rejected_tracks.clear();
-  const bool allow_retry = RollingShutterTracking();
+  const bool allow_retry = RollingShutterTracking() || frame.ground_velocity.has_value();
   ViVisualSupport votes;
   for (const auto& obs : frame.observations) {
     if (new_points.count(obs.point)) continue;
@@ -2445,11 +2733,32 @@ const char* OnlineVislam::Impl::SolveCurrent(
     return ConsistentViMotion(map.frames.at(reference.first).pose, *short_prediction,
                               reference.second, fused, calibration.scale);
   };
-  const double displacement =
+  double displacement =
       calibration.scale * (frame.pose.Center() - fused.Center()).norm();
   const double angle = Eigen::AngleAxisd(frame.pose.rotation *
                                          fused.rotation.transpose()).angle();
   const bool motion_ok = agrees_with_motion();
+  // A ground refit can move the reference together with the current
+  // pose. Compare the two *increments* only after independent gyro,
+  // velocity and mature map support checks. A solitary jumping pose
+  // still has to pass the absolute translation gate.
+  if (motion_ok && frame.ground_velocity && votes.mature_inliers >= 24 &&
+      4 * votes.mature_inliers >= 3 * checked && coverage.cells() >= 3 &&
+      displacement < .25 && angle < .012) {
+    const auto& before = map.frames.at(frame.id - 1);
+    const auto& after = poses[poses.size() - 2].second;
+    const auto& start = geometry.solved.at(geometry.solved.size() - 2);
+    const auto& end = geometry.solved.back();
+    const double dt = (frame.timestamp - before.timestamp) * 1.e-9;
+    const Vector3 step = end.Rotation().transpose() * (end.Position() - start.Position());
+    const auto& ground = *frame.ground_velocity;
+    if (dt > 0. && dt < .15 && (step.head<2>() - dt * ground.metres_per_second).norm() <
+        .012 + 3. * dt * ground.sigma) {
+      const auto pnp = Compose(frame.pose, Inverse(before.pose));
+      const auto optimized = Compose(fused, Inverse(after));
+      displacement = calibration.scale * (pnp.Center() - optimized.Center()).norm();
+    }
+  }
   const bool strong = config.monocular && remaining >= 40 && inliers >= 40 &&
                       inliers * 4 >= checked * 3 &&
                       (displacement < .04 ||
@@ -2494,6 +2803,11 @@ const char* OnlineVislam::Impl::SolveCurrent(
     // Rebuild only live edges. The QR prior carries the clock derivative
     // of retired edges, which must never re-enter as raw IMU factors.
     const auto shift = window.rig->OffsetNs();
+    // Validate the longer graph before committing a new clock. Its
+    // earliest exposure can still border an outage long after the short
+    // window retired that edge. Retry with calibration frozen on failure.
+    if (metric_history && !metric_history->CoversClock(timestamp, shift))
+      return "clock_coverage";
     try {
       imu.At(timestamp + shift);
       for (size_t i = 1; i < window.frames.size(); ++i) {
@@ -2587,6 +2901,15 @@ void OnlineVislam::Commit(LocalMappingBackend& backend,
     return;
   }
   if (odometry && input.scale_update != 1.) {
+    if (v.metric_history) {
+      // Re-express the history's local camera centres and depths about
+      // the last published centre. The posterior and the archived map
+      // are already metric. A delayed fit must still match this revision.
+      const Vector3 pivot = v.local_from_map.Transform(input.scale_pivot);
+      v.metric_history->LocalRefit(
+          {input.scale_update, Matrix3::Identity(), (1. - input.scale_update) * pivot},
+          v.body_from_camera.translation);
+    }
     v.local_from_map.translation -= v.local_from_map.rotation * shift;
     odometry->Rebase({}, {Matrix3::Identity(), -shift});
   }
@@ -2601,6 +2924,24 @@ void OnlineVislam::Commit(LocalMappingBackend& backend,
       [](const auto& p) { return p.promoted_information.has_value(); });
   const auto& window = v.window;
   const auto map = backend.Read();
+  if (v.config.vehicle_motion && !input.fixed.empty()) {
+    // Do this only after the map token has been accepted. A failed trial
+    // or a stale snapshot cannot modify a future boundary measurement.
+    if (input.scale_update != 1.) {
+      for (const auto& f : input.fixed) {
+        const auto& original = map.frames.at(f.id).pose;
+        v.boundary_offsets[f.id] =
+            original.rotation * (f.pose.Center() + shift - original.Center());
+      }
+    }
+    for (auto it = v.boundary_offsets.begin(); it != v.boundary_offsets.end();) {
+      if (std::none_of(window.boundary.begin(), window.boundary.end(),
+                       [&](const auto& f) { return f.id == it->first; }))
+        it = v.boundary_offsets.erase(it);
+      else
+        ++it;
+    }
+  }
   if (v.metric_history || v.loops) {
     // The depth comparison must use the same committed geometry as the
     // pose, including points optimized or promoted in this transaction.
@@ -2624,6 +2965,7 @@ void OnlineVislam::Commit(LocalMappingBackend& backend,
       f.status = map.frames.at(id).status;
       f.pose = map.frames.at(id).pose;
       f.timestamp = map.frames.at(id).timestamp;
+      f.ground_velocity = map.frames.at(id).ground_velocity;
     };
     for (int id = begin; id <= end; ++id) copy_pose(id);
     for (const auto& f : window.frames)
@@ -2690,23 +3032,32 @@ void OnlineVislam::Finish(const std::function<void()>& checkpoint) {
     v.scale_gate = {};
   }
   if (input.scale_update != 1.) {
+    v.gap_scale = {};
     if (v.gnss_added)
       v.applied_scale = input.scale_update;
+    else if (input.road_refit)
+      v.applied_road_scale = input.scale_update;
     else
       v.applied_imu_scale = input.scale_update;
-    v.scale_gate = {};
-    v.refinement_start = v.refined_at = latest.id;
+    if (v.config.vehicle_motion && !v.gnss_added) {
+      v.scale_gate.Rebase(input.solved_poses.front().first, input.scale_update);
+    } else {
+      v.scale_gate = {};
+      v.refinement_start = latest.id;
+    }
+    v.refined_at = latest.id;
     v.bias_epoch_ns = v.timestamp;
   }
   try {
-    if (!v.metric_history || !v.config.monocular) v.RefineWindow(input);
+    if (!v.metric_history || !v.config.monocular || v.CheckVehicleScale())
+      v.RefineWindow(input);
   } catch (const std::runtime_error&) {
     // A missing interval or tangent chart crossing invalidates this refit only.
   }
   const auto& committed = v.window.frames.back();
   v.UpdateHistory(input, input.Latest(), committed.state, committed.stationary,
                   false, checkpoint);
-  if (v.metric_history && v.config.monocular && !v.config.gnss_joint_viba) {
+  if (v.metric_history && v.config.monocular && !v.MetricMonocular()) {
     try {
       v.RefineFromHistory(input);
     } catch (const std::runtime_error&) {
@@ -2749,7 +3100,7 @@ void OnlineVislam::Finish(const std::function<void()>& checkpoint) {
     }
   }
   v.Record("fused", input.token);
-  if (v.MetricMonocular()) {
+  if (v.config.monocular && v.config.gnss_joint_viba) {
     // Keep the triggering ratio in the diagnostic row. Subsequent fits
     // must start with the first camera in the newly solved geometry.
     if (input.scale_update != 1.) v.gnss_scale = {};

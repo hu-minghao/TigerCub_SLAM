@@ -1,6 +1,9 @@
 #ifndef TIGER_VSLAM_ONLINE_VISLAM_H_
 #define TIGER_VSLAM_ONLINE_VISLAM_H_
 
+#include <utility>
+#include <vector>
+
 #include "tiger_vslam/euroc.h"
 
 namespace keyframe {
@@ -10,6 +13,7 @@ class MetricLoopSession;
 class ImuData;
 namespace inertial {
 struct BatchSeed;
+struct MonoRestStart;
 }  // namespace inertial
 struct ImuOdometrySample {
   int64_t timestamp_ns;
@@ -79,12 +83,24 @@ class OnlineVislam {
   std::optional<ViFlow> PredictNextFlow(int target, int64_t timestamp);
   const inertial::BatchSeed* FinalSeed() const;
   const ImuData& Measurements() const;
+  void SetMonoRestStart(const inertial::MonoRestStart& rest);
+  void ObserveGround(const StereoFrame& last, const cv::Mat& previous,
+                     const cv::Mat& image, StereoFrame& frame);
   double Scale() const;
+  int64_t CameraOffsetNs() const;
   CameraPose BodyFromCamera() const;
   // Called once per published exposure. Both camera poses are in metres.
   CameraPose PublishCameraOdometry(int64_t camera_ns,
-                                   const CameraPose& camera_from_visual);
+                                   const CameraPose& camera_from_visual,
+                                   bool tracked = true);
   std::optional<CameraPose> GravityFromMap() const;
+  // Last committed geometric baseline for the next tracking snapshot.
+  std::pair<int, int> TrackingBaseline() const;
+  // Per-exposure diagnostics only, between Predict and Prepare. Match by
+  // observation group so landmark fusion cannot alter the measurement ID.
+  void RecordMapMatches(std::vector<uint64_t> aligned, std::vector<uint64_t> recovered);
+  // Query after Predict, before capturing the map for the current solve.
+  bool NeedsVisualBundle() const;
   std::optional<CameraPose> Predict(const StereoFrame& reference,
                                     int64_t timestamp,
                                     const CameraPose& constant_motion);

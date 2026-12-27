@@ -59,6 +59,7 @@ struct DisplayFrame {
 struct FinalMapTransform {
   CameraPose gravity_from_map;
   double scale = 1.;
+  bool keep_live_vi = false;
 };
 // Callbacks run synchronously at the relevant pipeline boundary, including the
 // mapping worker for some events. References are valid only during the call.

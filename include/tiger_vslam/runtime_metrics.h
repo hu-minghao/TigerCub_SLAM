@@ -10,7 +10,9 @@ inline constexpr int kRuntimeRpeIntervalSeconds = 2;
 class RuntimeEvaluator {
  public:
   enum class Target { kCamera, kBody };
-  explicit RuntimeEvaluator(const std::filesystem::path& dataset);
+  explicit RuntimeEvaluator(const std::filesystem::path& dataset,
+                            const std::filesystem::path& rtk = {});
+  bool PositionOnly() const { return position_only_; }
   RuntimeMetrics Evaluate(const std::vector<RuntimePose>& estimates,
                           bool restrict_to_reference_segments = false,
                           bool scale_align = false,
@@ -23,6 +25,8 @@ class RuntimeEvaluator {
     Eigen::Quaterniond rotation;
   };
   std::optional<TruthPose> Interpolate(int64_t timestamp, Target target) const;
+  void ReadPositions(const std::filesystem::path& file);
+  bool position_only_ = false;
   std::vector<TruthPose> truth_;
   int64_t rpe_tolerance_ns_ = 1000000;
   std::optional<std::vector<std::pair<int64_t, int64_t>>> coverage_;

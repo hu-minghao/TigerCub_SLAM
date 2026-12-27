@@ -12,6 +12,7 @@ struct NavigationAnchor {
   Eigen::Matrix2d weak_tilt;
   double gyro_sigma = .02;
   double accel_sigma = .5;
+  double weak_tilt_weight = 1.e4;
   template <class T>
   bool operator()(const T* state, T* residual) const {
     return (*this)(state, state + 6, residual);
@@ -26,8 +27,8 @@ struct NavigationAnchor {
     ceres::QuaternionToAngleAxis(error, world);
     residual[0] = T(1e4) * world[2];
     for (int k = 0; k < 2; ++k)
-      residual[7 + k] = T(1e4) * (T(weak_tilt(k, 0)) * world[0] +
-                                  T(weak_tilt(k, 1)) * world[1]);
+      residual[7 + k] = T(weak_tilt_weight) * (T(weak_tilt(k, 0)) * world[0] +
+                                               T(weak_tilt(k, 1)) * world[1]);
     for (int i = 9; i < 15; ++i)
       residual[i - 8] =
           (motion[i - 6] - T(initial.pose[i])) / T(i < 12 ? gyro_sigma : accel_sigma);
@@ -42,11 +43,20 @@ struct NavigationAnchor {
 template <class Integrate>
 void SeedMonocularGaps(const std::vector<StereoFrame>& frames,
                        const Integrate& delta, const Vector3& gravity,
-                       std::vector<State>& states) {
+                       std::vector<State>& states,
+                       const std::vector<bool>& connected = {}) {
   for (size_t i = 0; i + 1 < frames.size(); ++i) {
     if (frames[i + 1].status != "placeholder") continue;
     size_t j = i + 1;
     while (j < frames.size() && frames[j].status == "placeholder") ++j;
+    // A placeholder without a continuous IMU bridge has no measurement.
+    // Leave it invalid, including at a camera-only start.
+    if (!connected.empty() &&
+        std::find(connected.begin() + i + 1, connected.begin() + std::min(j + 1, frames.size()),
+                  false) != connected.begin() + std::min(j + 1, frames.size())) {
+      i = j - 1;
+      continue;
+    }
     if (j == frames.size() || frames[i].status == "placeholder")
       throw std::runtime_error("Unbounded monocular bootstrap interval");
     const double duration = (frames[j].timestamp - frames[i].timestamp) * 1e-9;
@@ -77,13 +87,20 @@ void SeedMonocularGaps(const std::vector<StereoFrame>& frames,
 template <class Integrate>
 void ExpandBatchSeed(const std::vector<StereoFrame>& frames,
                      const std::vector<size_t>& indices, const Solution& seed,
-                     const Integrate& delta, std::vector<State>& states) {
+                     const Integrate& delta, std::vector<State>& states,
+                     const std::vector<bool>& connected = {}) {
   for (size_t k = 1; k < indices.size(); ++k) {
     const size_t a = indices[k - 1], b = indices[k];
     const auto& start = seed.states[k - 1];
     const auto& end = seed.states[k];
     const double duration = (frames[b].timestamp - frames[a].timestamp) * 1e-9;
     states[a] = start;
+    if (!connected.empty() && !connected[k]) {
+      // SelectViews keeps every camera on both sides of a missing edge.
+      if (b != a + 1) throw std::logic_error("Skipped visual pose at IMU gap");
+      states[b] = end;
+      continue;
+    }
     for (size_t i = a; i < b; ++i) {
       const auto d = delta(i, start.BiasValues());
       states[i + 1] = Propagate(states[i], d, seed.gravity);
@@ -102,6 +119,7 @@ Solution SolveMultiviewBatch(
     const std::filesystem::path& output, std::vector<StereoFrame>& frames,
     std::vector<Landmark>& points, const StereoConfig& config,
     const std::vector<StationaryWindow>& stationary,
-    const std::function<void()>& checkpoint, const Calibration& calibrated);
+    const std::function<void()>& checkpoint, const Calibration& calibrated,
+    const std::vector<StereoPoseGraphEdge>& loops = {});
 }  // namespace keyframe::inertial
 #endif

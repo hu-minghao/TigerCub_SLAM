@@ -1,5 +1,7 @@
 # WorldCode 鱼眼跟踪与 VI 初始化合入验证
 
+**测试日期 2026-12-26（基准数据采自 2026-12-25 至 26 日）**　·　[2026-12-26 测试总报告](../vislam-2026-12-26/report.md)
+
 [合入前单目基准](../mono-vio-7ed5b27/report.md) · [代码取舍](../../design/worldcode-integration.md) · [逐文件去向](files.csv) · [测试和复现](method.md)
 
 本页的 `main` 指首次合并提交 `a217b27`。后续开启 `--track-outliers` 的单目和双目复测见[移动前景专项](foreground.md)，两批记录分开统计。

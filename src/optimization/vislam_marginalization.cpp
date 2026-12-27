@@ -239,7 +239,7 @@ bool Marginalize(ceres::Problem& problem, VislamWindow& window,
   for (size_t i = compact; i < cut; ++i) {
     if (departing[i]) continue;
     if (!keep_clock.empty()) collect(frames[i].state.pose.data() + 6);
-    for (auto block : {motion[i].stationary, motion[i].from_previous,
+    for (auto block : {motion[i].velocity, motion[i].from_previous,
                        motion[i + 1].from_previous})
       if (block && seen.insert(block).second) blocks.push_back(block);
   }
