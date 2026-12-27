@@ -53,6 +53,8 @@ struct TrackingWorkStatistics {
   size_t map_patch_attempts = 0, map_patch_matches = 0, map_patch_inliers = 0;
   size_t mature_projected = 0, mature_visible = 0, mature_older_matches = 0;
   size_t mature_candidates = 0, mature_attempts = 0, mature_matches = 0, mature_inliers = 0;
+  size_t archive_candidates = 0, archive_attempts = 0;
+  size_t archive_matches = 0, archive_inliers = 0;
   size_t anchor_attempts = 0, anchor_aligned = 0, anchor_inliers = 0;
 };
 struct TrackingResult {

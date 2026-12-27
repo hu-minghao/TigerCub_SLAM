@@ -275,6 +275,233 @@ void ProtectedBaselineAndSupport() {
             tiny->FindPoint(0)->first_keyframe == -1,
         "an optional baseline exceeded the mandatory pair budget");
 }
+// The last hundred views share the same centre. The VI pair and the
+// relocalizer also happen to be inside that cluster.
+void StationarySpatialBaseline() {
+  Fixture f(150);
+  for (auto& frame : f.frames) frame.pose = CameraPose{};
+  f.frames[0].pose.translation.x() = -.6;
+  f.frames[1].pose.translation.x() = .5;
+  f.frames[2].pose.translation.x() = -.599;
+  f.frames[3].pose.translation.x() = 2;
+  f.frames[3].status = "imu_bridge";
+  f.frames[4].pose.translation.x() = -2;
+  f.frames[4].status = "imu_supported";
+  f.frames[5].pose.rotation =
+      Eigen::AngleAxisd(.3, Vector3::UnitY()).toRotationMatrix();
+  TrackingBudget budget;
+  budget.max_frames = 6;
+  SnapshotRequirements r;
+  r.host_frames = {147};
+  r.summarize_keyframes = true;
+  r.spatial_keyframes = true;
+  r.baseline_frame = 146;
+  r.baseline_partner = 147;
+  auto map = BuildLocalMapSnapshot(f.Read(), f.token, r, budget, *f.factory);
+  Check(map->frames().size() == 6 && map->frames()[0].id == 148 &&
+            map->frames()[1].id == 149 && map->FindFrame(147) &&
+            map->FindFrame(146) && map->FindFrame(1) &&
+            (map->FindFrame(0) || map->FindFrame(2)),
+        "repeated parked views displaced both sides of the baseline");
+  Check(map->statistics().fixed_frames == 4 &&
+            map->statistics().baseline_frames == 2 &&
+            map->statistics().outside_recent == 2,
+        "a protected host or a pure rotation claimed a baseline slot");
+  r.spatial_keyframes = false;
+  auto legacy = BuildLocalMapSnapshot(f.Read(), f.token, r, budget, *f.factory);
+  Check(legacy->FindFrame(145) && legacy->FindFrame(144) &&
+            !legacy->statistics().candidate_frames,
+        "spatial opt-out changed baseline protection or scanned old images");
+
+  // Even the expanded recency scan now sees only bridge frames beyond
+  // the fixed prefix. Both recovered old views are outside that scan.
+  for (int id = 2; id < 146; ++id) f.frames[id].status = "imu_bridge";
+  r.spatial_keyframes = true;
+  auto sparse = BuildLocalMapSnapshot(f.Read(), f.token, r, budget, *f.factory);
+  Check(sparse->FindFrame(0) && sparse->FindFrame(1) &&
+            sparse->statistics().outside_recent == 2,
+        "a sparse chronological scan hid recovered baseline views");
+}
+
+void CrowdedTrackingCaches() {
+  Fixture f(120);
+  for (auto& frame : f.frames) frame.pose = {};
+  f.frames[0].pose.translation.x() = -.6;
+  f.frames[1].pose.translation.x() = .6;
+  TrackingBudget budget;
+  budget.max_frames = 32;
+  SnapshotRequirements r;
+  r.baseline_frame = 11;
+  r.baseline_partner = 15;
+  r.spatial_keyframes = true;
+  r.cache_hosts = true;
+  for (int i = 117; i >= 75; --i) r.host_frames.push_back(i);
+  auto view = BuildLocalMapSnapshot(f.Read(), f.token, r, budget, *f.factory);
+  Check(view->frames().size() == 32 && view->FindFrame(118) &&
+            view->FindFrame(119) && view->FindFrame(117) &&
+            view->FindFrame(11) && view->FindFrame(15) &&
+            view->FindFrame(0) && view->FindFrame(1) &&
+            view->statistics().baseline_frames == 2 &&
+            !view->statistics().truncated,
+        "tracker caches consumed the protected pair and baseline quota");
+  r.cache_hosts = false;
+  auto pinned = BuildLocalMapSnapshot(f.Read(), f.token, r, budget, *f.factory);
+  Check(pinned->FindFrame(88) && !pinned->FindFrame(11) &&
+            pinned->statistics().truncated,
+        "optional cache policy displaced an explicit host request");
+  r.cache_hosts = true;
+  r.spatial_keyframes = false;
+  auto original = BuildLocalMapSnapshot(f.Read(), f.token, r, budget, *f.factory);
+  Check(original->FindFrame(88) && !original->FindFrame(11) &&
+            original->statistics().truncated,
+        "cache arbitration changed the opt-out path");
+}
+
+void HistoricalCovisibility() {
+  Fixture f(120, 48);
+  for (auto& frame : f.frames) {
+    frame.pose = CameraPose{};
+    auto& obs = frame.observations;
+    if (frame.id == 7 || frame.id >= 118)
+      obs.resize(24);
+    else if (frame.id == 8)
+      obs.resize(10);
+    else
+      obs.erase(obs.begin(), obs.begin() + 24);
+  }
+  // A repeated measurement or several aliases of one landmark must never
+  // outvote distinct shared landmarks.
+  for (auto& o : f.frames[117].observations) o.point = 0;
+  TrackingBudget budget;
+  budget.max_frames = 3;
+  SnapshotRequirements r;
+  r.summarize_keyframes = true;
+  r.spatial_keyframes = true;
+  const auto canonical = [](int p) { return p >= 24 ? 0 : p; };
+  auto map = BuildLocalMapSnapshot(f.Read(), f.token, r, budget, *f.factory,
+                                   canonical);
+  Check(map->FindFrame(7) && !map->FindFrame(117),
+        "historical covisibility lost to recency or duplicate aliases");
+  Check(map->statistics().covisible_frames == 1 &&
+            !map->statistics().baseline_frames,
+        "rotation about a fixed camera centre cannot provide depth");
+}
+
+void LongStopAndSparseObserver() {
+  Fixture f(653, 24);
+  for (auto& frame : f.frames) {
+    frame.pose = {};
+    if (frame.id != 512 && frame.id < 651) frame.observations.resize(12);
+  }
+  // More than 256 observations per common track. A capped posting must not
+  // discard a short sideways excursion among hundreds of stationary poses.
+  f.frames[317].pose.translation.x() = .6;
+  LocalMappingBackend owner(f.camera, StereoConfig{}, f.session, f.factory);
+  owner.Import(f.frames, f.points, f.keyframes);
+  SnapshotRequirements r;
+  r.spatial_keyframes = true;
+  TrackingBudget budget;
+  budget.max_frames = 6;
+  auto view = owner.CaptureSnapshot(r, budget);
+  Check(view->FindFrame(317) && view->FindFrame(512) &&
+            view->statistics().baseline_frames == 1 &&
+            view->statistics().candidate_frames <= 192 &&
+            view->statistics().candidate_observations <= 192 * 64,
+        "bounded nominations lost the baseline or sparse observer");
+  owner.RetireTrackingKeyframe(317);
+  auto retired = owner.CaptureSnapshot(r, budget);
+  Check(!retired->FindFrame(317) && !retired->statistics().baseline_frames &&
+            retired->FindFrame(512),
+        "a retired baseline was cached across owner revisions");
+}
+
+void ReturnToSameCenter() {
+  Fixture f(45, 24);
+  for (auto& frame : f.frames) frame.pose = {};
+  f.frames[8].pose.translation.x() = .6;
+  f.frames[2].pose.translation.x() = .2;
+  TrackingBudget budget;
+  budget.max_frames = 6;
+  SnapshotRequirements r;
+  r.host_frames = {0};
+  r.summarize_keyframes = r.spatial_keyframes = true;
+  auto selected =
+      BuildLocalMapSnapshot(f.Read(), f.token, r, budget, *f.factory);
+  const auto* p = selected->FindPoint(0);
+  Check(p && p->first_keyframe == 0 && p->last_keyframe == 44 &&
+            p->baseline_keyframe == 8 &&
+            p->baseline_pixel == f.frames[8].observations[0].pixel,
+        "returning to the origin erased the intermediate baseline");
+}
+
+void SpatialRevisitAndCompactRetry() {
+  Fixture f(14, 48);
+  for (auto& frame : f.frames) {
+    frame.pose = CameraPose{};
+    auto& obs = frame.observations;
+    if (frame.id >= 12) {
+      obs.erase(obs.begin(), obs.begin() + 24);
+    } else if (frame.id < 2) {
+      frame.pose.translation.x() = frame.id ? .25 : -.25;
+      obs.resize(24);
+      for (auto& o : obs) {
+        const auto x = frame.pose.Transform(f.points[o.point].position);
+        o.pixel = {float(320 + 200 * x.x() / x.z()), 240};
+        o.right = o.pixel.x - 8;
+        o.right_y = o.pixel.y;
+      }
+    } else {
+      // Same camera centre but no reliable reprojection support.
+      obs.resize(24);
+    }
+  }
+  SnapshotRequirements r;
+  r.spatial_keyframes = r.summarize_keyframes = true;
+  r.point_ids = {0, 1, 2, 3, 4, 5, 6};
+  TrackingBudget budget;
+  budget.max_frames = 4;
+  LocalMappingBackend owner(f.camera, StereoConfig{}, f.session, f.factory);
+  owner.Import(f.frames, f.points, f.keyframes);
+  auto local = owner.CaptureSnapshot(r, budget);
+  Check(local->FindFrame(11) && local->FindFrame(10) &&
+            local->statistics().temporal_frames == 2,
+        "point-only requests fabricated covisibility or bypassed no-revisits");
+  r.allow_spatial_revisits = true;
+  r.copy_history_observations = false;
+  auto tight = budget;
+  tight.max_points = 30;
+  auto limited = owner.CaptureSnapshot(r, tight);
+  Check(!limited->statistics().spatial_frames &&
+            limited->statistics().points_retained <= 30 &&
+            limited->FindFrame(13)->observations.size() == 24,
+        "revisit reserved slots despite no space for its landmarks");
+  auto compact = owner.CaptureSnapshot(r, budget);
+  Check(compact->statistics().spatial_frames == 2 &&
+            compact->statistics().outside_recent == 2 &&
+            std::abs(compact->statistics().oldest_outside_s - 13e-9) < 1e-14 &&
+            compact->FindFrame(0) && compact->FindFrame(1) &&
+            compact->FindFrame(1)->observations.empty() &&
+            compact->FrameObservationCount(1) == 24 &&
+            compact->FindPoint(0)->first_keyframe == 0 &&
+            compact->FindPoint(0)->last_keyframe == 1,
+        "overlapping historical pair failed to supply compact evidence");
+  r.copy_history_observations = true;
+  auto retry = owner.CaptureSnapshot(r, budget);
+  Check(retry->token().revision == compact->token().revision &&
+            retry->frames().size() == compact->frames().size() &&
+            retry->FindFrame(1) &&
+            retry->FindFrame(1)->observations.size() == 24,
+        "full retry lost a selected host");
+  for (size_t i = 0; i < retry->frames().size(); ++i)
+    Check(retry->frames()[i].id == compact->frames()[i].id,
+          "selection depends on whether historical pixels are copied");
+  owner.RetireTrackingKeyframe(1);
+  auto next = owner.CaptureSnapshot(r, budget);
+  Check(!next->FindFrame(1) && !next->statistics().spatial_frames &&
+            next->FindFrame(11) && next->FindFrame(10),
+        "retired or isolated revisit entered a new snapshot");
+}
+
 // Unlimited archive scans, duplicate requests, or alias half-pairs break caps.
 void BoundedSelectionAndGrid() {
   Fixture f(6, 4000);
@@ -390,6 +617,12 @@ int main() {
     PreviousPosesAndBootstrap();
     HealthyHistoryWindow();
     ProtectedBaselineAndSupport();
+    StationarySpatialBaseline();
+    CrowdedTrackingCaches();
+    HistoricalCovisibility();
+    LongStopAndSparseObserver();
+    ReturnToSameCenter();
+    SpatialRevisitAndCompactRetry();
     BoundedSelectionAndGrid();
     InvalidBudgetsAndContext();
     return 0;

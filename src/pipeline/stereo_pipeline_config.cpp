@@ -100,7 +100,8 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
           key == "cross_keyframe_landmarks" || key == "stereo_depth_filter" ||
           key == "rolling_shutter" || key == "track_ray_check" ||
           key == "track_outliers" || key == "image_rate_hz" ||
-          key == "mono_map_matching" || key == "weak_depth_rescue") {
+          key == "mono_map_matching" || key == "spatial_keyframes" ||
+          key == "weak_depth_rescue") {
         if (!mapping_keys.insert(key).second)
           throw std::invalid_argument("Duplicate mapping key " + key);
         continue;
@@ -174,6 +175,7 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
     mapping("stereo_depth_filter", requested.stereo_depth_filter);
     mapping("weak_depth_rescue", requested.weak_depth_rescue);
     mapping("mono_map_matching", requested.mono_map_matching);
+    mapping("spatial_keyframes", requested.spatial_keyframes);
     requested.mono_fast_init = boolean("mono_fast_init", requested.mono_fast_init);
     requested.mono_stationary_start =
         boolean("mono_stationary_start", requested.mono_stationary_start);
@@ -502,6 +504,8 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
     throw std::invalid_argument("mono_fast_init requires monocular VI");
   if (config.mono_map_matching.value_or(false) && (!config.monocular || !config.online_vislam))
     throw std::invalid_argument("mono_map_matching requires monocular VI");
+  if (config.spatial_keyframes.value_or(false) && !config.online_vislam)
+    throw std::invalid_argument("spatial_keyframes requires online VISLAM");
   if (config.mono_stationary_start && (!config.monocular || !config.online_vislam))
     throw std::invalid_argument("mono_stationary_start requires monocular VI");
   if (!(config.gravity_magnitude >= 9.7 && config.gravity_magnitude <= 9.9))

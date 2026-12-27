@@ -51,6 +51,8 @@ add_library(tiger_vslam_stereo STATIC
   src/frontend/snapshot_relocalization.cpp
   src/local_mapping/local_map_snapshot.cpp
   src/local_mapping/local_map_selector.cpp
+  src/local_mapping/snapshot_keyframes.cpp
+  src/local_mapping/snapshot_keyframes.h
   include/tiger_vslam/local_map_snapshot.h
   include/tiger_vslam/tracking_budget.h
   src/local_mapping/keyframe_event_stream.cpp

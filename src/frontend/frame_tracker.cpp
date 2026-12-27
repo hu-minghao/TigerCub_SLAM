@@ -95,7 +95,8 @@ FrameTrackingOutput FrameTracker::Process(
   frame.id = id;
   frame.timestamp = input.timestamp;
   std::vector<ObservationGroupId> cohort;
-  std::vector<ObservationGroupId> patch_groups, mature_groups, anchor_groups;
+  std::vector<ObservationGroupId> patch_groups, mature_groups, anchor_groups,
+      archive_groups;
   bool search_mature = false;
   std::unordered_set<int> temporal_points;
   std::vector<CrossKeyframeMatch> temporal_matches;
@@ -163,6 +164,7 @@ FrameTrackingOutput FrameTracker::Process(
     };
     work.map_patch_inliers = retained(patch_groups);
     work.mature_inliers = retained(mature_groups);
+    work.archive_inliers = retained(archive_groups);
     work.anchor_inliers = retained(anchor_groups);
     result.work = work;
     if (id == 0)
@@ -1110,8 +1112,11 @@ FrameTrackingOutput FrameTracker::Process(
     measure(Stage::kLocalMap, [&] {
       temporal_points.insert(drifted_points.begin(), drifted_points.end());
       const size_t kept = frame.observations.size();
-      if (!local_map_.MatchMature(images, frame, *snapshot, callbacks.vislam->Scale(),
-                                  temporal_points, work)) return;
+      std::vector<int> archived;
+      if (!local_map_.MatchMature(images, frame, *snapshot,
+                                  callbacks.vislam->Scale(), temporal_points,
+                                  work, &archived))
+        return;
       stamp(frame);
       // Apply the same calibrated gate as the independent fit. Additions
       // contribute to VI and mapping, never to the pose cohort denominator.
@@ -1119,8 +1124,12 @@ FrameTrackingOutput FrameTracker::Process(
       obs.erase(std::remove_if(obs.begin() + kept, obs.end(), [&](const auto& o) {
         return !factory_->Inlier(frame.pose, o, {snapshot->Point(o.point)}, 2.5);
       }), obs.end());
-      for (size_t i = kept; i < obs.size(); ++i)
+      for (size_t i = kept; i < obs.size(); ++i) {
         mature_groups.push_back(obs[i].binding->group);
+        if (std::find(archived.begin(), archived.end(), obs[i].point) !=
+            archived.end())
+          archive_groups.push_back(obs[i].binding->group);
+      }
       work.added_observations += obs.size() - kept;
       output.local_map_observations += static_cast<int>(obs.size() - kept);
     });
@@ -1247,6 +1256,7 @@ FrameTrackingOutput FrameTracker::Process(
 SnapshotRequirements FrameTracker::Requirements(
     const TrackingBudget& budget) const {
   auto requirements = anchors_.Requirements(budget.max_frames);
+  requirements.cache_hosts = true;
   auto recovery = relocalizer_.Requirements(budget.max_recovery_entries,
                                             budget.max_observations,
                                             budget.max_points);
@@ -1294,7 +1304,9 @@ void FrameTracker::RememberTrackingCaches(const StereoImages& images,
   if (config_.local_map_tracking || config_.online_vislam ||
       (config_.image_mode == StereoImageMode::kRawModel && !config_.monocular))
     telemetry.Measure(FrontendStage::kLocalMap, [&] {
-      local_map_.Remember(images.left, frame, config_.MonoMapMatching() && config_.vi_revisits);
+      local_map_.Remember(images.left, frame,
+                          config_.MonoMapMatching() && config_.vi_revisits,
+                          config_.SpatialKeyframes());
     });
 }
 void FrameTracker::RememberRelocalizer(const StereoImages& images,

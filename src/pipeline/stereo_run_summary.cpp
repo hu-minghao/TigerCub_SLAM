@@ -175,6 +175,7 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << ",\"mono_stationary_start\":" << (config.mono_stationary_start ? "true" : "false")
       << ",\"track_outliers\":" << (config.track_outliers ? "true" : "false")
       << ",\"mono_map_matching\":" << (config.MonoMapMatching() ? "true" : "false")
+      << ",\"spatial_keyframes\":" << (config.SpatialKeyframes() ? "true" : "false")
       << ",\"track_ray_window_s\":" << config.track_ray_window_s
       << ",\"track_ray_threshold_deg\":" << config.track_ray_threshold_deg
       << ",\"temporal_orb_check\":" << (config.temporal_orb_check ? "true" : "false")

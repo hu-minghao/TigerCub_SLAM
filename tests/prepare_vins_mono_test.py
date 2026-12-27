@@ -159,7 +159,7 @@ projection_parameters: {fx: 3.1, fy: 3.2, cx: 2, cy: 1.5}
                                    estimate_extrinsic_rotation='true', mono_stationary_start='true',
                                    image_rate_hz='15', gravity_magnitude='9.81007',
                                    vehicle_motion='true', vehicle_ground='true',
-                                   mono_map_matching='true').items():
+                                   mono_map_matching='true', spatial_keyframes='true').items():
             self.assertEqual(opts[name], expected)
         opts = check('--online-only', '--image-rate-hz', '0', '--fixed-imu-offset',
                      '--imu-offset-s', '.015')
@@ -183,6 +183,8 @@ projection_parameters: {fx: 3.1, fy: 3.2, cx: 2, cy: 1.5}
                                '--no-revisits')['vi_revisits'], 'false')
         self.assertEqual(check('--vehicle-ground', '--no-mono-map-matching')
                          ['mono_map_matching'], 'false')
+        self.assertEqual(check('--vehicle-ground', '--no-spatial-keyframes')
+                         ['spatial_keyframes'], 'false')
         self.assertEqual(check('--vehicle-ground', '--loop-model', 'off',
                                '--no-revisits', '--mono-map-matching')['mono_map_matching'], 'true')
         self.assertEqual(len(list(cache.iterdir())), 1)

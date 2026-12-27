@@ -172,11 +172,15 @@ MH01="$PWD/results/datasets/MH_01_easy/mav0"
 
 ### 苏州 ROS 1 录包 · 针孔单目 VI
 
+从[苏州单目 VI 设计与实测汇总（2026-12-27）](docs/benchmarks/suzhou-mono-vi-2026-12-27/README.md)查看起步尺度、地图重测和空间选帧各阶段的效果，以及六次完整回放的 RTK 精度、终局优化、可视化停顿和复核命令。
+
 两段 `suzhou_vins*_image.bag` 可以直接用 [VINS-Fusion 配置启动](docs/getting-started/dataset-commands.md#苏州单目-vi)。首次运行会创建时间戳和文件偏移索引，保留原始录包。参见[起步标定、全程验证和回环修正量](docs/benchmarks/suzhou-mono-vi-2026-12-27/report.md)。
 
 外部 RTK 轨迹可通过 `--rtk-reference` 叠加到三维视图并独立计分。参见[两包开关回环及终局优化的 RTK 对照](docs/benchmarks/suzhou-mono-vi-2026-12-27/rtk.md)和[第 1000 帧的局部地图、选帧与里程计](docs/design/mono-vi-local-map.md)。
 
 静止起步并启用地面约束的单目 VI 默认重测已有长轨迹，并主动投影寻找漏跟的成熟地图点。用 `--no-mono-map-matching` 关闭这两项，其他单目 VI 可用 `--mono-map-matching` 开启。参见[在线与终局精度、轨迹差异和前端耗时](docs/benchmarks/suzhou-mono-vi-2026-12-27/frontend.md)。
+
+启用成熟点重匹配时，跟踪快照默认按共视和空间基线补充关键帧。用 `--no-spatial-keyframes` 单独恢复按时间补帧，保留成熟点重匹配和短窗保护帧对。其他在线 VI 模式可用 `--spatial-keyframes` 单独启用选帧。参见[快照选帧规则](docs/design/mono-vi-local-map.md#共视与空间基线怎样补帧)和[苏州两包的选帧对照](docs/benchmarks/suzhou-mono-vi-2026-12-27/spatial.md)。
 
 ### KITTI 00 · 矫正针孔
 

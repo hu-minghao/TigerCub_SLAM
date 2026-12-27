@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "snapshot_keyframes.h"
 #include "tiger_vslam/aliases.h"
 #include "tiger_vslam/landmark_quality.h"
 #include "tiger_vslam/local_map_snapshot.h"
@@ -69,9 +70,12 @@ class Selector {
     else
       point_ids_.reserve(points_.capacity());
   }
-  Selection Build(const SnapshotRequirements& r) {
+  Selection Build(const SnapshotRequirements& r,
+                  const ObservationReadView* index = nullptr) {
     copy_history_ = !trusted_owner_ || r.copy_history_observations;
     summarize_ = r.summarize_keyframes;
+    record_anchors_ = r.spatial_keyframes;
+    retain_baseline_ = summarize_ && r.spatial_keyframes;
     if (token_.reference_frame >= 0) {
       const auto& reference = Frame(token_.reference_frame);
       if (reference.timestamp != token_.reference_timestamp)
@@ -96,21 +100,73 @@ class Selector {
       if (!AddPoint(id)) stats_.truncated = true;
     }
     const size_t hosts = std::min(r.host_frames.size(), FrameCap());
-    if (hosts < r.host_frames.size()) stats_.truncated = true;
-    for (size_t i = 0; i < hosts; ++i) AddOptionalFrame(r.host_frames[i]);
-    // Mandatory references and explicit hosts take precedence. Reuse the
-    // covisible baseline that survived VI marginalization before filling
-    // the remaining slots by recency. Feedback may already have retired it.
-    if (summarize_) {
-      for (const int id : {r.baseline_frame, r.baseline_partner})
-        if (frames_.size() < FrameCap() && id >= 0 && id <= token_.reference_frame &&
-            static_cast<size_t>(id) < map_.frames.size() && map_.frames[id].keyframe)
-          AddOptionalFrame(id);
+    // Stereo patch anchors, relocalization and recovery can together request
+    // more hosts than fit. Only arbitrate these automatic cache requests.
+    // Leave the ordered prefix of explicit pins and uncongested runs intact.
+    const size_t reserve = std::clamp<size_t>(FrameCap() / 8, 2, 8);
+    const bool crowded = r.spatial_keyframes && r.cache_hosts &&
+                         frames_.size() + hosts + 2 + reserve > FrameCap();
+    if (!crowded) {
+      if (hosts < r.host_frames.size()) stats_.truncated = true;
+      for (size_t i = 0; i < hosts; ++i) AddOptionalFrame(r.host_frames[i]);
     }
-    const size_t recent = std::min(map_.keyframes.size(), FrameCap());
+    // Protect the VI pair. Feedback may already have retired either view.
+    if (summarize_ || r.spatial_keyframes) {
+      for (const int id : {r.baseline_frame, r.baseline_partner}) {
+        if (frames_.size() >= FrameCap() || id < 0 ||
+            id > token_.reference_frame ||
+            static_cast<size_t>(id) >= map_.frames.size() ||
+            !map_.frames[id].keyframe)
+          continue;
+        if (!r.spatial_keyframes || VisualHistoryFrame(map_, token_, id))
+          AddOptionalFrame(id);
+      }
+    }
+    size_t cached = 0;
+    if (crowded)
+      while (cached < hosts && frames_.size() + reserve < FrameCap())
+        AddOptionalFrame(r.host_frames[cached++]);
+    record_anchors_ = false;
+    stats_.fixed_frames = frames_.size();
+    if (r.spatial_keyframes && !frames_.empty() &&
+        frames_.size() < FrameCap()) {
+      const auto& reference = map_.frames[token_.reference_frame];
+      const SnapshotKeyframeQuery query{
+          map_,
+          token_,
+          *factory_.geometry(),
+          budget_,
+          frames_,
+          frame_ids_,
+          retired_keyframes_,
+          index,
+          [&](int id) { return LiveCanonical(id); },
+          [&](int id) {
+            return PointSelected(id) ? anchored_from_[Slot(id)] : -1;
+          },
+          PointCap() - points_.size(),
+          r.allow_spatial_revisits && reference.status != "imu_bridge" &&
+              reference.status != "imu_supported" &&
+              !reference.observations.empty()};
+      for (int id : RankSnapshotKeyframes(query, stats_)) AddOptionalFrame(id);
+    }
+    const auto ranked = frames_.size();
+    // Give unused geometry slots back to the original cache before filling
+    // from recent keyframes. A missing cache entry is safe to skip at lookup.
+    if (crowded)
+      while (cached < hosts && frames_.size() < FrameCap())
+        AddOptionalFrame(r.host_frames[cached++]);
+    const size_t recent =
+        std::min(map_.keyframes.size(),
+                 r.spatial_keyframes ? ScanLimit(FrameCap()) : FrameCap());
     // History outside the recent window is normal selection, not lost work.
-    for (size_t i = 0; i < recent && frames_.size() < FrameCap(); ++i)
-      AddOptionalFrame(map_.keyframes[map_.keyframes.size() - 1 - i]);
+    for (size_t i = 0; i < recent && frames_.size() < FrameCap(); ++i) {
+      const int id = map_.keyframes[map_.keyframes.size() - 1 - i];
+      if (r.spatial_keyframes && !VisualHistoryFrame(map_, token_, id))
+        continue;
+      AddOptionalFrame(id);
+    }
+    stats_.temporal_frames = frames_.size() - ranked;
     return {std::move(frames_), std::move(points_), stats_,
             std::move(observation_counts_)};
   }
@@ -118,6 +174,17 @@ class Selector {
  private:
   size_t FrameCap() const { return static_cast<size_t>(budget_.max_frames); }
   size_t PointCap() const { return static_cast<size_t>(budget_.max_points); }
+  int LiveCanonical(int id) const {
+    const auto live = [&](int p) {
+      return p >= 0 && static_cast<size_t>(p) < map_.points.size() &&
+             (!retired_ || !(*retired_)[p]);
+    };
+    if (!live(id)) return -1;
+    const int canonical = PointSelected(id)
+                              ? points_[Slot(id)].canonical_id
+                              : (canonicalize_ ? canonicalize_(id) : id);
+    return live(canonical) ? canonical : -1;
+  }
   bool PointSelected(int id) const {
     return selected_points_.empty() ? point_ids_.count(id) : selected_points_[id];
   }
@@ -125,16 +192,39 @@ class Selector {
     // One-based slots allow a keyframe to update the canonical point
     // without a second pass over the (possibly elided) measurements.
     const auto slot = static_cast<unsigned>(points_.size());
+    if (record_anchors_) anchored_from_.push_back(-1);
     if (selected_points_.empty())
       point_ids_.emplace(id, slot);
     else
       selected_points_[id] = slot;
   }
-  SnapshotPoint& Selected(int id) {
-    return points_[(selected_points_.empty() ? point_ids_.at(id) : selected_points_[id]) - 1];
+  size_t Slot(int id) const {
+    return (selected_points_.empty() ? point_ids_.at(id)
+                                     : selected_points_[id]) -
+           1;
   }
+  SnapshotPoint& Selected(int id) { return points_[Slot(id)]; }
   void Summarize(int frame, const Observation& o) {
     auto& p = Selected(Selected(o.point).canonical_id);
+    // Temporal extremes may be co-located on a return. Preserve an actual
+    // separated observation as well, comparing rays to the latest view.
+    if (retain_baseline_ && p.last_keyframe >= 0 && frame != p.last_keyframe) {
+      const int latest = std::max(frame, p.last_keyframe);
+      const int earlier = std::min(frame, p.last_keyframe);
+      const Vector3 ray = p.position - map_.frames[latest].pose.Center();
+      const auto separation = [&](int other) {
+        if (other < 0) return 0.;
+        const Vector3 v = p.position - map_.frames[other].pose.Center();
+        const double norm = v.squaredNorm();
+        return norm > 0 ? ray.cross(v).squaredNorm() / norm : 0.;
+      };
+      const auto score = separation(earlier);
+      if (score > .01 * .01 * ray.squaredNorm() &&
+          score > separation(p.baseline_keyframe)) {
+        p.baseline_keyframe = earlier;
+        p.baseline_pixel = earlier == frame ? o.pixel : p.last_pixel;
+      }
+    }
     if (p.first_keyframe < 0 || frame < p.first_keyframe) {
       p.first_keyframe = frame;
       p.first_pixel = o.pixel;
@@ -292,7 +382,11 @@ class Selector {
     // affect which observations are kept, but cannot change this count.
     const bool summarize = summarize_ && source.keyframe &&
                            source.status != "imu_bridge" && source.status != "imu_supported";
-    const bool count_only = !copy_observations && !summarize && points_.size() == PointCap();
+    const bool anchor = record_anchors_ && source.status != "imu_bridge" &&
+                        source.status != "imu_supported" &&
+                        (source.keyframe || id >= token_.reference_frame - 1);
+    const bool count_only = !copy_observations && !summarize && !anchor &&
+                            points_.size() == PointCap();
     size_t retained = 0;
     auto& cells = cells_;
     for (auto& cell : cells) cell.clear();
@@ -354,6 +448,10 @@ class Selector {
         ++visited;
         const auto& o = source.observations[cell[round]];
         if (!AddPoint(o.point)) continue;
+        if (anchor) {
+          int& from = anchored_from_[Slot(Selected(o.point).canonical_id)];
+          from = std::max(from, id);
+        }
         if (summarize) Summarize(id, o);
         ++retained;
         if (copy_observations) frame.observations.push_back(o);
@@ -379,6 +477,9 @@ class Selector {
   std::unordered_set<int> frame_ids_;
   std::unordered_map<int, unsigned> point_ids_;
   std::vector<unsigned> selected_points_;
+  std::vector<int> anchored_from_;
+  bool record_anchors_ = false;
+  bool retain_baseline_ = false;
   SnapshotStatistics stats_;
   bool copy_history_ = true;
   bool summarize_ = false;
@@ -422,11 +523,14 @@ std::shared_ptr<const LocalMapSnapshot> LocalMappingBackend::CaptureSnapshot(
         return canonicalize ? canonicalize(canonical) : canonical;
       };
     }
+    std::optional<ObservationReadView> index;
+    if (requirements.spatial_keyframes)
+      index.emplace(observation_root_, &observations_);
     auto selected =
         Selector({frames_, points_, keyframes_}, token_, budget, *factory_,
                  resolve, true, &landmarks_.retired_, &tracking_retired_,
                  std::move(point_state), std::move(birth_quality))
-            .Build(requirements);
+            .Build(requirements, index ? &*index : nullptr);
     auto result = std::shared_ptr<const LocalMapSnapshot>(new LocalMapSnapshot(
         token_, std::move(selected.frames), std::move(selected.points),
         selected.statistics, false, std::move(selected.observation_counts)));

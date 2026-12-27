@@ -56,6 +56,20 @@ with TemporaryDirectory() as tmp:
     assert snapshot["frames"]["max"] == 4 and snapshot["points"]["max"] == 57
     assert snapshot["copied_observations"]["max"] == 63
     assert snapshot["retained_observations"]["max"] == 99
+    assert "selection" not in snapshot
+    save(root, "tracking_snapshots", [
+        ["frame", "retry", "keyframes", "points", "copied_observations",
+         "retained_observations", "frame_ids", "fixed_frames", "baseline_frames",
+         "covisible_frames", "spatial_frames", "temporal_frames", "candidate_frames",
+         "candidate_observations", "outside_recent", "oldest_outside_s"],
+        [9, 0, 3, 50, 30, 80, "7 8 6 3 2", 2, 0, 1, 2, 0, 6, 180, 2, 4.5],
+        [9, 1, 3, 50, 80, 80, "7 8 6 3 2", 2, 0, 1, 2, 0, 6, 180, 2, 4.5],
+        [10, 0, 3, 45, 31, 73, "8 9 5 7 6", 2, 1, 0, 0, 2, 7, 210, 0, 0]])
+    selected = report(root)["tracking_snapshot"]["selection"]
+    assert selected["changed_sets"] == 1 and selected["ranked_snapshots"] == 2
+    assert selected["outside_recent"] == 2 and selected["oldest_outside_s"] == 4.5
+    assert selected["baseline_frames"] == 1 and selected["spatial_frames"] == 2
+    assert selected["candidate_observations"]["max"] == 210
     assert "mono_map_matching" not in report(root)
     save(root, "tracking_budget", [
         ["frame", "flow_tracked", "map_patch_attempts", "map_patch_matches",

@@ -135,6 +135,7 @@ int RunEuroc(int argc, char** argv) {
              "--cross-keyframe-association "
              "--loop-model auto|off|sim3|se3|4dof --compare-loop-models --no-revisits "
              "--mono-map-matching|--no-mono-map-matching "
+             "--spatial-keyframes|--no-spatial-keyframes "
              "--history-mode async|sync "
              "--async-loop-keyframe-stride N "
              "--async-loop-max-queue-wait-ms MS --async-pgo-time-ms MS "
@@ -322,6 +323,8 @@ int RunEuroc(int argc, char** argv) {
       config.vi_revisits = false;
     else if (arg == "--mono-map-matching" || arg == "--no-mono-map-matching")
       config.mono_map_matching = arg == "--mono-map-matching";
+    else if (arg == "--spatial-keyframes" || arg == "--no-spatial-keyframes")
+      config.spatial_keyframes = arg == "--spatial-keyframes";
     else if (arg == "--history-mode") {
       const auto mode = value();
       if (mode != "async" && mode != "sync")
@@ -671,6 +674,7 @@ int RunEuroc(int argc, char** argv) {
               << " vi_final_policy=" << config.ViFinalPolicy()
               << " vi_revisits=" << (config.vi_revisits ? "true" : "false")
               << " mono_map_matching=" << (config.MonoMapMatching() ? "true" : "false")
+              << " spatial_keyframes=" << (config.SpatialKeyframes() ? "true" : "false")
               << '\n';
     return 0;
   }

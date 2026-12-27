@@ -160,6 +160,11 @@ struct StereoConfig {
     return monocular && online_vislam &&
            mono_map_matching.value_or(vehicle_ground && mono_stationary_start);
   }
+  // Keep the selection policy independently switchable for the same matcher.
+  std::optional<bool> spatial_keyframes;
+  bool SpatialKeyframes() const {
+    return online_vislam && spatial_keyframes.value_or(MonoMapMatching());
+  }
   bool inertial_adjustment = false;
   ViFinalMode vi_final_mode = ViFinalMode::kAlways;
   const char* ViFinalPolicy() const {

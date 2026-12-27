@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <tuple>
 
 #include "../frontend/photometric_patch.h"
 #include "../optimization/vislam_projection.h"
@@ -26,6 +27,42 @@ size_t ImageSearchBudget(const TrackingBudget& budget,
 bool Inside(const Eigen::Vector2d& p, const cv::Mat& image) {
   return p.allFinite() && p.x() >= 10 && p.y() >= 10 &&
          p.x() < image.cols - 10 && p.y() < image.rows - 10;
+}
+
+// Keep ordinary tracking unchanged. Near-identical endpoint rays can mean
+// either a return or forward motion along the line of sight. Only use the
+// extra view for a return supported by all three measured pixels.
+const StereoFrame* Baseline(const LocalMapSnapshot& snapshot,
+                            const inertial::ViewProjection& camera,
+                            const SnapshotPoint& p, const StereoFrame& last,
+                            const Vector3& last_ray, double& parallax) {
+  const auto* first = snapshot.FindFrame(p.first_keyframe);
+  if (!first || !first->keyframe) return nullptr;
+  const Vector3 start = first->pose.Center();
+  const Vector3 ray = p.position - start;
+  if (!(ray.squaredNorm() > 0)) return nullptr;
+  parallax = (last_ray - ray.normalized()).norm();
+  if (parallax >= .01) return first;
+  if (p.baseline_keyframe <= p.first_keyframe ||
+      p.baseline_keyframe >= p.last_keyframe)
+    return nullptr;
+  const auto* middle = snapshot.FindFrame(p.baseline_keyframe);
+  if (!middle || !middle->keyframe) return nullptr;
+  const Vector3 away = middle->pose.Center();
+  const Vector3 end = last.pose.Center();
+  if ((start - end).squaredNorm() >=
+      std::min((start - away).squaredNorm(), (end - away).squaredNorm()))
+    return nullptr;
+  const auto consistent = [&](const StereoFrame& frame, cv::Point2f pixel) {
+    return camera.Error(frame.pose.Transform(p.position), pixel) <= 2.;
+  };
+  if (!consistent(*first, p.first_pixel) ||
+      !consistent(*middle, p.baseline_pixel) || !consistent(last, p.last_pixel))
+    return nullptr;
+  const Vector3 middle_ray = p.position - away;
+  if (!(middle_ray.squaredNorm() > 0)) return nullptr;
+  parallax = (last_ray - middle_ray.normalized()).norm();
+  return parallax >= .01 ? middle : nullptr;
 }
 
 // Work directly in the working image, including rear-facing KB4 rays.
@@ -75,13 +112,14 @@ std::vector<size_t> RecentMapTracker::AlignMature(
     if (!point || o.right >= 0 || point->first_keyframe < 0 ||
         point->first_keyframe >= point->last_keyframe)
       continue;
-    const auto* first = snapshot.FindFrame(point->first_keyframe);
     const auto* last = snapshot.FindFrame(point->last_keyframe);
-    if (!first || !last || !first->keyframe || !last->keyframe) continue;
+    if (!last || !last->keyframe) continue;
     const auto& x = point->position;
-    const Vector3 first_ray = (x - first->pose.Center()).normalized();
     const Vector3 last_ray = (x - last->pose.Center()).normalized();
-    if ((first_ray - last_ray).squaredNorm() < .01 * .01) continue;
+    double parallax = 0;
+    const auto* first =
+        Baseline(snapshot, camera, *point, *last, last_ray, parallax);
+    if (!first) continue;
     const Vector3 local = current.pose.Transform(x);
     if (camera.Error(local, o.pixel) > 4.) continue;
     // Prefer the old anchor to break the LK chain. A nearer keyframe is
@@ -93,7 +131,10 @@ std::vector<size_t> RecentMapTracker::AlignMature(
           entry->second.timestamp != host->timestamp || age < 100000000 ||
           age > 4000000000LL)
         continue;
-      const auto pixel = host == first ? point->first_pixel : point->last_pixel;
+      const auto pixel = host == last ? point->last_pixel
+                         : host->id == point->first_keyframe
+                             ? point->first_pixel
+                             : point->baseline_pixel;
       const Vector3 origin = host->pose.Transform(x);
       const double ratio = local.norm() / origin.norm();
       if (ratio < .67 || ratio > 1.5 || camera.Error(origin, pixel) > 1.5)
@@ -135,9 +176,11 @@ int RecentMapTracker::MatchMature(const StereoImages& images,
                                   const LocalMapSnapshot& snapshot,
                                   double meters_per_unit,
                                   const std::unordered_set<int>& excluded,
-                                  TrackingWorkStatistics& work) const {
-  if (!factory_ || images_.empty() || images.left.empty() ||
-      !std::isfinite(meters_per_unit) || !(meters_per_unit > 0))
+                                  TrackingWorkStatistics& work,
+                                  std::vector<int>* archive_matches) const {
+  if (!factory_ || (images_.empty() && patches_.empty()) ||
+      images.left.empty() || !std::isfinite(meters_per_unit) ||
+      !(meters_per_unit > 0))
     return 0;
   const auto& mask = images.left_mask;
   if (!mask.empty() &&
@@ -160,9 +203,10 @@ int RecentMapTracker::MatchMature(const StereoImages& images,
   struct Candidate {
     const SnapshotPoint* point;
     const StereoFrame* host;
-    const cv::Mat* image;
-    cv::Point2f pixel;
+    cv::Mat image;
+    cv::Point2f source, pixel;
     double score;
+    bool archived;
   };
   std::array<std::vector<Candidate>, 16> cells;
   std::array<int, 16> coverage{};
@@ -193,32 +237,39 @@ int RecentMapTracker::MatchMature(const StereoImages& images,
       continue;
     ++work.mature_visible;
     const auto* host = snapshot.FindFrame(p.last_keyframe);
-    const auto* first = snapshot.FindFrame(p.first_keyframe);
-    if (!host || !first || !host->keyframe || !first->keyframe ||
-        current.timestamp <= host->timestamp)
-      continue;
-    const auto cached = images_.find(host->id);
-    if (cached == images_.end() || cached->second.timestamp != host->timestamp)
+    if (!host || !host->keyframe || current.timestamp <= host->timestamp)
       continue;
     const Vector3 in_host = host->pose.Transform(p.position);
     const Eigen::Vector2d measured(p.last_pixel.x, p.last_pixel.y);
-    if (!rig.ProjectLeft(in_host, observed) ||
-        !Inside(measured, cached->second.image) ||
+    if (!Inside(measured, images.left) || !rig.ProjectLeft(in_host, observed) ||
         (observed - measured).squaredNorm() > 4.)
       continue;
     // As in the VI window depth test, two views from a parked camera
     // provide no new depth. Compute rays in one map revision and scale.
     const Vector3 ray = (p.position - host->pose.Center()).normalized();
-    const Vector3 start = (p.position - first->pose.Center()).normalized();
-    const double parallax = (ray - start).norm();
-    if (!(parallax >= .01) ||
+    double parallax = 0;
+    if (!Baseline(snapshot, camera, p, *host, ray, parallax) ||
         ray.dot((p.position - current.pose.Center()).normalized()) < .9)
       continue;
+    const auto cached = images_.find(host->id);
+    const bool archived = cached == images_.end();
+    auto source = p.last_pixel;
+    cv::Mat image;
+    if (archived) {
+      image = ArchivedPatch(*host, source);
+      if (image.empty()) continue;
+      ++work.archive_candidates;
+    } else {
+      if (cached->second.timestamp != host->timestamp ||
+          !Inside(measured, cached->second.image))
+        continue;
+      image = cached->second.image;
+    }
     const cv::Point2f pixel(predicted.x(), predicted.y());
     const double score = std::min(parallax, .12) * p.depth_information /
                          (1. + (observed - measured).squaredNorm());
     cells[cell(pixel)].push_back(
-        {&p, host, &cached->second.image, pixel, score});
+        {&p, host, std::move(image), source, pixel, score, archived});
     ++work.mature_candidates;
   }
   // Prioritize cells with sparse temporal flow, then well-triangulated
@@ -226,24 +277,33 @@ int RecentMapTracker::MatchMature(const StereoImages& images,
   for (auto& entries : cells)
     std::sort(entries.begin(), entries.end(),
               [](const Candidate& a, const Candidate& b) {
+                if (a.archived != b.archived) return a.archived;
                 return a.score == b.score ? a.point->id > b.point->id
                                           : a.score < b.score;
               });
   int added = 0;
   for (size_t i = 0; i < attempts && static_cast<size_t>(added) < slots; ++i) {
     int best = -1;
+    // Archived patches spend the unused part of the same search budget.
     for (int j = 0; j < 16; ++j)
-      if (!cells[j].empty() && (best < 0 || coverage[j] < coverage[best]))
+      if (!cells[j].empty() &&
+          (best < 0 ||
+           std::tie(cells[j].back().archived, coverage[j]) <
+               std::tie(cells[best].back().archived, coverage[best])))
         best = j;
-    if (best < 0) break;
+    // A well-populated old view may still be many pixels away after drift.
+    // Bound the cost of testing that hypothesis without relaxing the gate.
+    if (best < 0 || (cells[best].back().archived && work.archive_attempts >= 8))
+      break;
     const auto candidate = cells[best].back();
     cells[best].pop_back();
     ++coverage[best];
     ++work.mature_attempts;
+    work.archive_attempts += candidate.archived;
     auto pixel = candidate.pixel;
     const auto& point = *candidate.point;
-    const auto& reference = *candidate.image;
-    const auto& source = point.last_pixel;
+    const auto& reference = candidate.image;
+    const auto& source = candidate.source;
     if (!RefinePhotometricPatch(reference, images.left, source, pixel, 3) ||
         cv::norm(pixel - candidate.pixel) > 1.5 ||
         (!mask.empty() && !mask.at<uchar>(cvRound(pixel.y), cvRound(pixel.x))))
@@ -261,6 +321,10 @@ int RecentMapTracker::MatchMature(const StereoImages& images,
                     }))
       continue;
     current.observations.push_back({point.id, pixel, -1, -1});
+    if (candidate.archived) {
+      ++work.archive_matches;
+      if (archive_matches) archive_matches->push_back(point.id);
+    }
     if (current.timestamp - candidate.host->timestamp > 4000000000LL)
       ++work.mature_older_matches;
     ++added;

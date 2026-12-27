@@ -186,12 +186,16 @@ static void ProcessStereo(const StereoSequence& source,
   std::ofstream budget_log(output / "tracking_budget.csv");
   if (!budget_log) throw std::runtime_error("Cannot write tracking budget log");
   std::ofstream snapshot_log;
-  if (config.profile_frontend && config.monocular && config.online_vislam) {
+  if (config.profile_frontend && config.online_vislam &&
+      (config.monocular || config.SpatialKeyframes())) {
     snapshot_log.open(output / "tracking_snapshots.csv");
     if (!snapshot_log) throw std::runtime_error("Cannot write snapshot log");
     snapshot_log << "frame,revision,retry,reference,requested_hosts,keyframes,"
                     "copied_observations,retained_observations,points,frame_ids,"
-                    "baseline_frame,baseline_partner,multiview_points\n";
+                    "baseline_frame,baseline_partner,multiview_points,"
+                    "fixed_frames,baseline_frames,covisible_frames,spatial_frames,"
+                    "temporal_frames,candidate_frames,candidate_observations,"
+                    "outside_recent,oldest_outside_s\n";
   }
   budget_log
       << "frame,map_revision,geometry_generation,reference_timestamp,"
@@ -218,7 +222,8 @@ static void ProcessStereo(const StereoSequence& source,
     budget_log << ",map_patch_attempts,map_patch_matches,map_patch_inliers,"
                   "mature_candidates,mature_attempts,mature_matches,mature_inliers,"
                   "anchor_attempts,anchor_aligned,anchor_inliers,"
-                  "mature_projected,mature_visible,mature_older_matches";
+                  "mature_projected,mature_visible,mature_older_matches,"
+                  "archive_candidates,archive_attempts,archive_matches,archive_inliers";
   budget_log << "\n";
   const auto write_budget = [&](const TrackingResult& result) {
     const auto& w = result.work;
@@ -259,7 +264,9 @@ static void ProcessStereo(const StereoSequence& source,
                  << "," << w.mature_inliers << "," << w.anchor_attempts
                  << "," << w.anchor_aligned << "," << w.anchor_inliers
                  << "," << w.mature_projected << "," << w.mature_visible
-                 << "," << w.mature_older_matches;
+                 << "," << w.mature_older_matches << "," << w.archive_candidates
+                 << "," << w.archive_attempts << "," << w.archive_matches
+                 << "," << w.archive_inliers;
     budget_log << "\n";
     budget_log.flush();
   };
@@ -872,8 +879,11 @@ static void ProcessStereo(const StereoSequence& source,
     BundleSubmitMetrics snapshot_feedback;
     const auto snapshot_started = FrameClock::now();
     auto requirements = tracker.Requirements(config.tracking_budget);
-    if (vislam && config.MonoMapMatching() && vislam->GravityFromMap()) {
-      requirements.summarize_keyframes = true;
+    if (vislam && (config.MonoMapMatching() || config.SpatialKeyframes()) &&
+        vislam->GravityFromMap()) {
+      requirements.summarize_keyframes = config.MonoMapMatching();
+      requirements.spatial_keyframes = config.SpatialKeyframes();
+      requirements.allow_spatial_revisits = config.vi_revisits;
       const auto baseline = vislam->TrackingBaseline();
       requirements.baseline_frame = baseline.first;
       requirements.baseline_partner = baseline.second;
@@ -922,10 +932,15 @@ static void ProcessStereo(const StereoSequence& source,
           snapshot_log << separator << view.id;
           separator = " ";
         }
+        const auto& stats = selected.statistics();
         snapshot_log << ',' << requirements.baseline_frame << ',' << requirements.baseline_partner
                      << ',' << std::count_if(selected.points().begin(), selected.points().end(),
                           [](const auto& p) { return p.last_keyframe > p.first_keyframe; })
-                     << '\n';
+                     << ',' << stats.fixed_frames << ',' << stats.baseline_frames
+                     << ',' << stats.covisible_frames << ',' << stats.spatial_frames
+                     << ',' << stats.temporal_frames << ',' << stats.candidate_frames
+                     << ',' << stats.candidate_observations << ',' << stats.outside_recent
+                     << ',' << stats.oldest_outside_s << '\n';
       }
       return std::move(*value);
     };

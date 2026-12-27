@@ -2,6 +2,8 @@
 
 2026-12-27 · 针孔单目 VI · 原始 ROS 1 录包 · 外部 RTK 仅用于评分
 
+本文记录 `dab7cf3` 阶段的重匹配结果。后续增加了[按共视和空间基线补充关键帧的对照](spatial.md)。下方复现命令显式关闭空间补帧以保持原试验条件。
+
 **第一包的在线全局 ATE 由 91.13 降到 45.51 cm，第二包由 57.57 降到 50.22 cm。** 终局分别为 33.13 和 37.57 cm。在相同曝光上，在线全局与终局的 ATE 差分别缩至 12.38 和 12.66 cm，较原版缩小 78.2% 和 34.0%。第一包主要受益于缓慢起步的尺度复核，第二包主要受益于重新测量已有轨迹。
 
 ## 正式回放
@@ -168,7 +170,7 @@ out="results/suzhou-map-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 
 for mode in improved disabled; do
-  args=()
+  args=(--no-spatial-keyframes)
   if [[ $mode == disabled ]]; then args+=(--no-mono-map-matching); fi
   ./scripts/run_vislam_accuracy.sh --vins-mono "$cfg" --vehicle-ground "${args[@]}" \
     --rtk-reference "$rtk/rtk_trj.txt" "$HOME/data/suzhou_vins_image.bag" "$out/$mode-B1"

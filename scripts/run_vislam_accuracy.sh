@@ -20,6 +20,7 @@ usage() {
   echo "--loop-model auto|4dof|se3|off  选择在线回环模型。--compare-loop-models 同时记录另一模型。"
   echo "--no-revisits  关闭 VI 独立的跨时段重访搜索，配合 --loop-model off 测试无回环。"
   echo "--mono-map-matching / --no-mono-map-matching  单目 VI 成熟点主动重匹配，静止起步且启用地面约束时默认开启。"
+  echo "--spatial-keyframes / --no-spatial-keyframes  VI 跟踪快照按共视和空间基线补帧，默认随单目成熟点重匹配开启。"
   echo "--history-mode async|sync  指定历史图执行方式。默认按 IMU 时钟播放并异步更新。"
   echo "--ba-window N  设置短窗的关键帧容量，至少 2。最近普通帧单独保留，历史图容量不变。"
   echo "--offline-imu  无界面加速回放，历史图默认同步，适合复现计算结果。"
@@ -102,6 +103,7 @@ while [[ ${1:-} == --* ]]; do
     --exit-on-finish) exit_on_finish=true ;;
     --compare-loop-models) compare=true ;;
     --no-revisits|--mono-map-matching|--no-mono-map-matching) overrides+=("$1") ;;
+    --spatial-keyframes|--no-spatial-keyframes) overrides+=("$1") ;;
     --no-realtime-priority) realtime=false ;;
     --vehicle-ground|--no-vehicle-ground)
       if [[ $1 == --vehicle-ground ]]; then ground=true; else ground=false; fi

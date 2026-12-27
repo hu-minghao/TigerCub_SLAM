@@ -136,6 +136,72 @@ void MissingTracks(const std::filesystem::path& root, StereoImageMode mode,
               recent.mature_visible <= recent.mature_projected &&
               recent.mature_attempts <= 100,
           "mature projection failed with a compact snapshot");
+    // Returning to the first camera centre must not erase intermediate
+    // triangulation support in the compact, measurement-free frame list.
+    {
+      auto start = older, middle = older, finish = newest;
+      start.pose = newest.pose;
+      middle.id = 1;
+      ++middle.timestamp;
+      finish.id = 2;
+      auto evidence = summarized;
+      for (auto& p : evidence) {
+        Eigen::Vector2d pixel;
+        if (p.first_keyframe < 0 ||
+            !geometry->left().workingModel().project(
+                middle.pose.Transform(p.position), pixel))
+          continue;
+        p.first_pixel = p.last_pixel;
+        p.last_keyframe = 2;
+        p.baseline_keyframe = 1;
+        p.baseline_pixel = cv::Point2f(pixel.x(), pixel.y());
+      }
+      auto token2 = compact_token;
+      token2.reference_frame = 2;
+      auto loop = LocalMapSnapshot::Create(token2, {start, middle, finish},
+                                           evidence, {});
+      RecentMapTracker trip(reader.camera(), raw ? reader.model() : nullptr,
+                            factory, budget);
+      trip.Remember(images.left, finish);
+      auto probe = before;
+      probe.id = 3;
+      TrackingWorkStatistics work;
+      Check(trip.MatchMature(images, probe, *loop, 1., {}, work) > 0,
+            "intermediate baseline did not support projection after return");
+      auto tracked = shifted;
+      tracked.id = 3;
+      Check(!trip.AlignMature(images, tracked, *loop, work).empty(),
+            "intermediate baseline did not support remeasurement after return");
+      // Driving towards a distant point also makes the first and last
+      // bearings coincide. The centres, however, never returned.
+      auto forward = start;
+      auto one = evidence;
+      const int target = probe.observations.back().point;
+      for (auto& p : one)
+        if (p.id != target) p.first_keyframe = -1;
+      const auto& x = one.at(target).position;
+      forward.pose.translation +=
+          forward.pose.rotation * (x - finish.pose.Center()).normalized();
+      auto approach = LocalMapSnapshot::Create(
+          token2, {forward, middle, finish}, one, {});
+      probe = before;
+      probe.id = 3;
+      work = {};
+      Check(!trip.MatchMature(images, probe, *approach, 1., {}, work),
+            "forward motion was mistaken for a return to the camera centre");
+      // A displaced camera centre alone does not validate a measured ray.
+      // A stale middle pixel must not resurrect a degenerate track.
+      for (auto& p : evidence) p.baseline_pixel.x += 8;
+      auto inconsistent = LocalMapSnapshot::Create(
+          token2, {start, middle, finish}, evidence, {});
+      probe = before;
+      tracked = shifted;
+      probe.id = tracked.id = 3;
+      work = {};
+      Check(!trip.MatchMature(images, probe, *inconsistent, 1., {}, work) &&
+                trip.AlignMature(images, tracked, *inconsistent, work).empty(),
+            "an invalid intermediate pixel manufactured depth support");
+    }
     // Perturb the actual pixels while leaving the predicted pose alone.
     // A method that just reuses the projected centres must fail this check.
     auto translated = images;
@@ -202,6 +268,43 @@ void MissingTracks(const std::filesystem::path& root, StereoImageMode mode,
     matcher.Remember(images.left, late);
     Check(!matcher.MatchMature(images, late, *model, 1., {}, revisited),
           "disabled history could still use expired pixels");
+    // A selected old keyframe can fall outside the entire full-image FIFO.
+    // Its original subpixel location must still refer to measured intensity.
+    auto tiny = budget;
+    tiny.max_frames = 2;
+    RecentMapTracker history(reader.camera(), raw ? reader.model() : nullptr,
+                             factory, tiny);
+    auto measured = newest;
+    measured.observations = host.observations;
+    history.Remember(images.left, measured, true, true);
+    for (int id : {2, 3}) {
+      measured.id = id;
+      measured.timestamp += 5000000000LL;
+      history.Remember(images.left, measured, true, true);
+    }
+    TrackingWorkStatistics archived;
+    auto revisit = before;
+    revisit.id = 4;
+    revisit.timestamp = measured.timestamp + 500000000LL;
+    Check(history.MatchMature(images, revisit, *model, 1., {}, archived) > 0 &&
+              archived.mature_older_matches == archived.mature_matches &&
+              archived.archive_matches == archived.mature_matches &&
+              archived.archive_attempts <= 8,
+          "old selected host has no measured pixels after full-image eviction");
+    auto mismatched = newest;
+    ++mismatched.timestamp;
+    auto wrong = compact_token;
+    ++wrong.reference_timestamp;
+    auto foreign =
+        LocalMapSnapshot::Create(wrong, {older, mismatched}, summarized, {});
+    TrackingWorkStatistics missed;
+    Check(!history.MatchMature(images, revisit, *foreign, 1., {}, missed) &&
+              missed.mature_attempts == 0,
+          "archived pixel reused across exposure timestamps");
+    history.Remember(images.left, revisit);
+    Check(!history.MatchMature(images, revisit, *model, 1., {}, missed) &&
+              missed.mature_attempts == 0,
+          "disabling history must clear archived pixels");
   }
   int prepared = 0;
   const auto prepare = [&](StereoFrame& f) {

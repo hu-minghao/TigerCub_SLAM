@@ -225,6 +225,17 @@ def report(root):
             snapshot["protected_baseline_frames"] = sum(
                 int(r["baseline_frame"]) >= 0 and r["baseline_frame"] in r["frame_ids"].split()
                 for r in initial)
+        if initial and "outside_recent" in initial[0]:
+            selection = {k: sum(int(r[k]) for r in initial)
+                         for k in ("fixed_frames", "baseline_frames", "covisible_frames",
+                                   "spatial_frames", "temporal_frames", "outside_recent")}
+            selection.update(
+                ranked_snapshots=sum(int(r["candidate_frames"]) > 0 for r in initial),
+                changed_sets=sum(int(r["outside_recent"]) > 0 for r in initial),
+                oldest_outside_s=max(float(r["oldest_outside_s"]) for r in initial))
+            for name in ("candidate_frames", "candidate_observations"):
+                selection[name] = distribution([r[name] for r in initial])
+            snapshot["selection"] = selection
     if snapshot:
         result["tracking_snapshot"] = snapshot
     if (root / "tracking_budget.csv").is_file():
@@ -237,7 +248,8 @@ def report(root):
                                      "mature_projected", "mature_visible", "mature_older_matches",
                                      "mature_candidates", "mature_attempts", "mature_matches",
                                      "mature_inliers", "anchor_attempts", "anchor_aligned",
-                                     "anchor_inliers") if name in rows[0]}
+                                     "anchor_inliers", "archive_candidates", "archive_attempts",
+                                     "archive_matches", "archive_inliers") if name in rows[0]}
             matching.update(frames=len(rows),
                             mature_inlier_frames=sum(int(r["mature_inliers"]) > 0 for r in rows),
                             mature_inliers_flow_ge_60=sum(int(r["mature_inliers"]) for r in rows

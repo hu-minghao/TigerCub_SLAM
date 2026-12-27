@@ -30,7 +30,8 @@ class RecentMapTracker {
   int MatchMature(const StereoImages& images, StereoFrame& current,
                   const LocalMapSnapshot& snapshot, double meters_per_unit,
                   const std::unordered_set<int>& excluded,
-                  TrackingWorkStatistics& work) const;
+                  TrackingWorkStatistics& work,
+                  std::vector<int>* archive_matches = nullptr) const;
   int Refine(const StereoImages& images, StereoFrame& current,
              const LocalMapSnapshot& snapshot, StereoFrontend& frontend,
              const StereoOptimizer& optimizer,
@@ -49,7 +50,7 @@ class RecentMapTracker {
              const std::vector<StereoFrame>& history,
              const std::vector<Landmark>& points) const;
   void Remember(const cv::Mat& image, const StereoFrame& frame,
-                bool retain_keyframes = false);
+                bool retain_keyframes = false, bool spatial_keyframes = false);
 
  private:
   Camera camera_;
@@ -62,8 +63,15 @@ class RecentMapTracker {
     int64_t timestamp;
     cv::Mat image;
     mutable std::vector<cv::Mat> pyramid;
+    std::vector<cv::Point> centers = {};
   };
+  // Old exposures store only small measured windows. Pose and landmark
+  // geometry always come from the current snapshot, never this cache.
+  void Archive(int id, CachedImage& host);
+  cv::Mat ArchivedPatch(const StereoFrame& host, cv::Point2f& pixel) const;
   std::map<int, CachedImage> images_;
+  std::map<int, CachedImage> patches_;
+  size_t patch_bytes_ = 0;
   int64_t recovery_cutoff_ = 0;
 };
 }  // namespace keyframe

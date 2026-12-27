@@ -16,6 +16,9 @@ struct SnapshotPoint {
   // canonical slot carries these values. A single view has first == last.
   int first_keyframe = -1, last_keyframe = -1;
   cv::Point2f first_pixel = {}, last_pixel = {};
+  // A retained off-axis measurement for a track that returns to its origin.
+  int baseline_keyframe = -1;
+  cv::Point2f baseline_pixel = {};
 };
 struct SnapshotRequirements {
   std::vector<int> host_frames, point_ids;
@@ -24,6 +27,12 @@ struct SnapshotRequirements {
   bool copy_history_observations = true;
   bool summarize_keyframes = false;
   int baseline_frame = -1, baseline_partner = -1;
+  bool spatial_keyframes = false;
+  // Disconnected, geometrically overlapping views need explicit permission.
+  bool allow_spatial_revisits = false;
+  // The tracker's aggregated cache is best effort. Direct host requests
+  // from other callers keep their existing priority.
+  bool cache_hosts = false;
 };
 struct SnapshotStatistics {
   size_t frames_scanned = 0, observations_scanned = 0;
@@ -31,6 +40,12 @@ struct SnapshotStatistics {
   size_t observations_retained = 0, observations_dropped = 0;
   bool truncated = false;
   size_t quality_ranked_frames = 0;
+  // Candidate probes do not copy observations into the returned snapshot.
+  size_t candidate_frames = 0, candidate_observations = 0;
+  size_t fixed_frames = 0, baseline_frames = 0, covisible_frames = 0;
+  size_t spatial_frames = 0, temporal_frames = 0;
+  size_t outside_recent = 0;
+  double oldest_outside_s = 0.;
 };
 // Owns all selected values. Queries are safe on any thread after publication;
 // returned pointers remain valid for this snapshot's lifetime.

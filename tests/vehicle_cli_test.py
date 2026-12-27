@@ -124,6 +124,30 @@ class VehicleConfig(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, contents)
                 self.assertIn("mono_map_matching", result.stderr)
 
+    def test_spatial_keyframes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "spatial.yaml"
+            args = [BINARY, "--euroc-dir", ROOT / "data/adapters/kitti00/mav0",
+                    "--config", path, "--monocular", "--check-config",
+                    "--output", Path(temp) / "out"]
+            path.write_text("use_imu: true\nspatial_keyframes: true\n")
+            self.assertIn("spatial_keyframes=true", subprocess.check_output(
+                args, text=True, timeout=10))
+            self.assertIn("spatial_keyframes=false", subprocess.check_output(
+                args + ["--no-spatial-keyframes"], text=True, timeout=10))
+            for contents in ("use_imu: false\nspatial_keyframes: true\n",
+                             "use_imu: true\nspatial_keyframes: bad\n",
+                             "use_imu: true\nspatial_keyframes: true\nspatial_keyframes: true\n"):
+                path.write_text(contents)
+                result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0, contents)
+                self.assertIn("spatial_keyframes", result.stderr)
+        self.assertEqual(self.launch("--vehicle-vi", "--stereo", "--spatial-keyframes")
+                         ["spatial_keyframes"], "true")
+        actual = self.launch("--kitti00-vislam", "--mono-map-matching", "--no-spatial-keyframes")
+        self.assertEqual(actual["mono_map_matching"], "true")
+        self.assertEqual(actual["spatial_keyframes"], "false")
+
     def test_road_is_monocular(self):
         actual = self.launch("--kitti00-vislam")
         self.assertEqual(actual["vehicle_ground"], "true")

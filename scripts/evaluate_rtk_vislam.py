@@ -171,7 +171,8 @@ def compare(reference, runs, *, lever=(0., 0., 0.), max_gap_ms=150.,
             run = json.loads(metadata.read_text())
             for key in ("frames", "completed", "loop_model", "metric_loop_verified",
                         "metric_loop_accepted", "vi_final_policy", "vi_final_executed",
-                        "vi_final_ground_height_m", "vi_revisits", "mono_map_matching"):
+                        "vi_final_ground_height_m", "vi_revisits", "mono_map_matching",
+                        "spatial_keyframes"):
                 if key in run:
                     scores[key] = run[key]
         tracks[name] = dict(timestamp_ns=common, sensor_ns=sensor_time, rtk=ref)

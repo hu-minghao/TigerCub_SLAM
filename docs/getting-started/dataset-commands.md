@@ -128,7 +128,7 @@ cfg="$HOME/vslam/catkin_vins_fusion_ws/yuanxiang/yuanxiang_mono_imu_config.yaml"
 
 - `--vins-mono` 读取主 YAML 和相对路径 `cam0_calib`，自动选择针孔单目 VI。支持未压缩的 ROS 1 v2.0 录包、紧密排列的 `sensor_msgs/Image` 单通道 `mono8` 和 `sensor_msgs/Imu`。话题名取自 YAML。首次运行在 `results/datasets/vins-mono` 建立小索引，后续按字节范围读原包。可设置 `TIGER_VINS_CACHE_DIR` 改变索引位置。保留原包及其路径。
 - 这两段适合加 `--vehicle-ground`。从静止起步，路面和相机高度相对稳定。手持、楼梯、相机高度频繁变化或无可见地面时去掉此项。程序先检查静止 IMU 和静止图像，失败时保留普通单目 VI 初始化。
-- 以上两条命令默认启用成熟地图点重匹配。加 `--no-mono-map-matching` 可单独关闭长轨迹重测和漏跟点搜索，保留地面标定、原有图块搜索和回环。其他单目 VI 配置可加 `--mono-map-matching` 试用。参见[两包在线与终局的实测对照](../benchmarks/suzhou-mono-vi-2026-12-27/frontend.md)。
+- 以上两条命令默认启用成熟地图点重匹配和空间选帧。加 `--no-spatial-keyframes` 可单独恢复按时间补帧，保留成熟点重匹配、地面标定和回环。加 `--no-mono-map-matching` 会关闭长轨迹重测和漏跟点搜索，空间选帧默认随之关闭。两项可独立指定。其他单目 VI 可加 `--mono-map-matching` 试用，双目 VI 可以单独加 `--spatial-keyframes`。参见[快照选帧对照](../benchmarks/suzhou-mono-vi-2026-12-27/spatial.md)。
 - YAML 中的 `freq: 15` 选择约 15 Hz 图像，保留全部 100 Hz IMU。加 `--image-rate-hz 0` 可使用所有约 30 Hz 图像。外参优化及时间估计分别跟随 `estimate_extrinsic`、`estimate_td`。固定时差可加 `--fixed-imu-offset`，用 `--imu-offset-s` 指定秒数。时间约定为 `t_imu = t_cam + td`。
 - 默认使用异步历史图和重力对齐的 4DoF 在线回环。去掉 `--gui` 可无界面运行。`--loop-model off` 关闭位姿图回环，再加 `--no-revisits` 可关闭独立的跨时段重访。局部地图、短窗 VIBA 和多视图历史图仍在工作。
 - `--vins-mono` 配合 `--vehicle-ground` 默认使用 `--final-policy auto`。有确认的回环或有效的全程地面尺度标定才执行终局求解。`--final-policy on-loop` 仅在有确认回环时求解，`--final-policy always` 强制求解。`--online-only` 跳过终局求解，可单独与任一回环模型组合。

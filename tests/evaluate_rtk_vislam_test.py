@@ -75,6 +75,7 @@ class ReferenceTest(unittest.TestCase):
                 if k:
                     (run / "run.json").write_text(json.dumps(dict(
                         frames=60, loop_model="off", metric_loop_accepted=0,
+                        mono_map_matching=True, spatial_keyframes=False,
                         vi_final_policy="always", vi_final_executed=True)))
                     for label, scale in [("pre_batch_imu", 1.), ("trajectory_imu", 1.2),
                                          ("online_vi_global", .8)]:
@@ -89,6 +90,9 @@ class ReferenceTest(unittest.TestCase):
             off = result["runs"]["1"]
             self.assertEqual(off["loop_model"], "off")
             self.assertEqual(off["frames"], 60)
+            self.assertTrue(off["mono_map_matching"])
+            self.assertFalse(off["spatial_keyframes"])
+            self.assertNotIn("spatial_keyframes", result["runs"]["0"])
             self.assertTrue(off["vi_final_executed"])
             self.assertLess(off["pre_batch"]["ate_m"], 1.e-9)
             self.assertGreater(off["batch_delta_m"], .1)
