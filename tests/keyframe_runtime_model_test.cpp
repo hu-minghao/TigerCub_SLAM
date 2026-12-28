@@ -13,6 +13,7 @@
 
 #include "keyframe_raw_runtime_fixture.h"
 #include "tiger_vslam/online_vislam.h"
+#include "tiger_vslam/prior_map.h"
 #include "tiger_vslam/runtime_controller.h"
 #include "tiger_vslam/runtime_metrics.h"
 #include "tiger_vslam/runtime_resources.h"
@@ -585,14 +586,26 @@ void RawImageSnapshot(const std::filesystem::path& directory) {
     const auto revision = std::make_shared<ViMapUpdate>(
         ViMapUpdate{0, {}, {}, update, solution});
     const CameraPose rig{Matrix3::Identity(), {.2, 0., 0.}};
-    live.RecordOdometry(a.timestamp, {}, 0, {}, rig, .5, origin);
+    auto first_prior = std::make_shared<PriorMapPose>();
+    first_prior->timestamp_ns = a.timestamp;
+    first_prior->state = PriorMapPose::State::kTracking;
+    first_prior->map_from_body.translation = Vector3(10.,0.,0.);
+    live.RecordOdometry(a.timestamp, {}, 0, {}, rig, .5, origin, first_prior);
+    auto second_prior = std::make_shared<PriorMapPose>(*first_prior);
+    second_prior->timestamp_ns = b.timestamp;
+    second_prior->map_from_body.translation = Vector3(11.2,.1,0.);
     live.RecordOdometry(b.timestamp, {Matrix3::Identity(), {1., 0., 0.}}, 1, {}, rig, .5,
-                        revision);
+                        revision, second_prior);
     FrameDiagnostics d;
     d.online_pose.emplace().vi_map = revision;
+    d.online_pose->prior_map = second_prior;
     auto vi = live.Frame(images, {a, b}, {}, {0}, d,
         {{1, {0., 0., 4.}, {}, a.timestamp, {0., 0., 4.}},
          {2, {2., 0., 4.}, {}, b.timestamp, {0., 0., 4.}}});
+    Check(vi->prior_track.size() == 2 && vi->scene_from_prior &&
+              vi->scene_from_prior->translation.isApprox(Vector3(-10.,0.,0.)) &&
+              vi->prior_track.back().position.isApprox(Vector3(1.2,.1,0.)),
+          "the prior cloud must not follow later VI drift");
     Check(vi->live_vi_map && !vi->relative_scale &&
               vi->trajectory.back().pose.Center().isApprox(Vector3(1.2, 1., 0.)) &&
               vi->map[0].position.isApprox(Vector3(.2, 0., 2.)) &&

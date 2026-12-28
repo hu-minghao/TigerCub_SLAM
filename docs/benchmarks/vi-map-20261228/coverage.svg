@@ -1,0 +1,341 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1110" height="710" viewBox="0 0 1110 710" role="img" aria-labelledby="chart desc">
+<title id="chart">加载先验后的地图位姿覆盖和条件误差</title>
+<desc id="desc">横条为各序列首个到最后一个 VI 发布时刻，灰色仅有局部位姿，蓝色地图系位姿有效但无真值，绿色地图系位姿有效且有可用参考。苏州使用 RTK 位置的水平误差，其他数据为三维位置误差。</desc>
+<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif;fill:#172d42;font-size:16px}.row:hover .bg{fill:#edf5fb}.small{font-size:13px;fill:#476176}.num{font-family:Arial,"Noto Sans CJK SC",sans-serif;font-size:17px;font-variant-numeric:tabular-nums}.title{font-size:24px;font-weight:bold}.strong{font-size:16px;font-weight:bold}</style>
+<rect class="" x="0" y="0" width="1110" height="710" fill="#f8fafc"/>
+<text x="24" y="38" text-anchor="start" class="title">加载先验后，哪些路段真正有地图定位？</text>
+<text x="1084" y="37" text-anchor="end" class="small">TIGER VISLAM     /     2026-12-28</text>
+<rect class="" x="25" y="62" width="22" height="12" fill="#dce4eb"/>
+<text x="57" y="74" text-anchor="start" class="small">仅局部 VI</text>
+<rect class="" x="175" y="62" width="22" height="12" fill="#6793c4"/>
+<text x="207" y="74" text-anchor="start" class="small">有效地图位姿，缺真值</text>
+<rect class="" x="422" y="62" width="22" height="12" fill="#078174"/>
+<text x="454" y="74" text-anchor="start" class="small">有效地图位姿，有真值</text>
+<text x="1084" y="74" text-anchor="end" class="small">各行横轴独立，从首次 VI 发布到本段结束</text>
+<text x="24" y="111" text-anchor="start" class="small">序列与先验</text>
+<text x="215" y="111" text-anchor="start" class="small">0%</text>
+<text x="467" y="111" text-anchor="middle" class="small">50%</text>
+<text x="721" y="111" text-anchor="end" class="small">100%</text>
+<text x="852" y="111" text-anchor="end" class="small">有效 / 发布</text>
+<text x="962" y="111" text-anchor="end" class="small">可评时刻</text>
+<text x="1084" y="111" text-anchor="end" class="small">RMSE (cm)</text>
+<g class="row"><title>Room3 · 单目 · 首次定位 1.50 秒 · 历时 136.50 秒 · 覆盖 98.9%</title>
+<rect class="bg" x="12" y="122" width="1086" height="61" fill="#fff"/>
+<text x="24" y="147" text-anchor="start" class="strong">Room3 · 单目</text>
+<text x="24" y="168" text-anchor="start" class="small">Room1 初图</text>
+<rect class="" x="215" y="134" width="506" height="19" fill="#dce4eb"/>
+<rect class="" x="220.47" y="134" width="50.04" height="19" fill="#078174"/>
+<rect class="" x="270.51" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="270.7" y="134" width="45.78" height="19" fill="#078174"/>
+<rect class="" x="316.48" y="134" width="3.71" height="19" fill="#6793c4"/>
+<rect class="" x="320.19" y="134" width="1.11" height="19" fill="#078174"/>
+<rect class="" x="321.3" y="134" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="321.48" y="134" width="19.66" height="19" fill="#078174"/>
+<rect class="" x="341.14" y="134" width="0.92" height="19" fill="#6793c4"/>
+<rect class="" x="342.06" y="134" width="0.74" height="19" fill="#078174"/>
+<rect class="" x="342.8" y="134" width="3.15" height="19" fill="#6793c4"/>
+<rect class="" x="345.95" y="134" width="0.37" height="19" fill="#078174"/>
+<rect class="" x="346.32" y="134" width="0.37" height="19" fill="#6793c4"/>
+<rect class="" x="346.69" y="134" width="0.19" height="19" fill="#078174"/>
+<rect class="" x="346.88" y="134" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="347.06" y="134" width="1.3" height="19" fill="#078174"/>
+<rect class="" x="348.36" y="134" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="348.54" y="134" width="21.14" height="19" fill="#078174"/>
+<rect class="" x="369.68" y="134" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="369.86" y="134" width="1.3" height="19" fill="#078174"/>
+<rect class="" x="371.16" y="134" width="7.23" height="19" fill="#6793c4"/>
+<rect class="" x="378.39" y="134" width="23.9" height="19" fill="#078174"/>
+<rect class="" x="402.29" y="134" width="0.38" height="19" fill="#6793c4"/>
+<rect class="" x="402.67" y="134" width="0.37" height="19" fill="#078174"/>
+<rect class="" x="403.04" y="134" width="0.55" height="19" fill="#6793c4"/>
+<rect class="" x="403.59" y="134" width="1.3" height="19" fill="#078174"/>
+<rect class="" x="404.89" y="134" width="0.56" height="19" fill="#6793c4"/>
+<rect class="" x="405.45" y="134" width="29.28" height="19" fill="#078174"/>
+<rect class="" x="434.73" y="134" width="0.93" height="19" fill="#6793c4"/>
+<rect class="" x="435.66" y="134" width="1.3" height="19" fill="#078174"/>
+<rect class="" x="436.96" y="134" width="3.52" height="19" fill="#6793c4"/>
+<rect class="" x="440.48" y="134" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="440.66" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="440.85" y="134" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="441.03" y="134" width="0.74" height="19" fill="#6793c4"/>
+<rect class="" x="441.77" y="134" width="0.19" height="19" fill="#078174"/>
+<rect class="" x="441.96" y="134" width="0.74" height="19" fill="#6793c4"/>
+<rect class="" x="442.7" y="134" width="0.19" height="19" fill="#078174"/>
+<rect class="" x="442.89" y="134" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="443.07" y="134" width="19.65" height="19" fill="#078174"/>
+<rect class="" x="462.72" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="462.91" y="134" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="463.09" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="463.28" y="134" width="5.37" height="19" fill="#078174"/>
+<rect class="" x="468.65" y="134" width="2.41" height="19" fill="#6793c4"/>
+<rect class="" x="471.06" y="134" width="20.94" height="19" fill="#078174"/>
+<rect class="" x="492.0" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="492.19" y="134" width="0.19" height="19" fill="#078174"/>
+<rect class="" x="492.38" y="134" width="0.92" height="19" fill="#6793c4"/>
+<rect class="" x="493.3" y="134" width="0.74" height="19" fill="#078174"/>
+<rect class="" x="494.04" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="494.23" y="134" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="494.41" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="494.6" y="134" width="1.11" height="19" fill="#078174"/>
+<rect class="" x="495.71" y="134" width="2.97" height="19" fill="#6793c4"/>
+<rect class="" x="498.68" y="134" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="498.86" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="499.05" y="134" width="25.2" height="19" fill="#078174"/>
+<rect class="" x="524.25" y="134" width="5.94" height="19" fill="#6793c4"/>
+<rect class="" x="530.19" y="134" width="21.31" height="19" fill="#078174"/>
+<rect class="" x="551.5" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="551.69" y="134" width="2.96" height="19" fill="#078174"/>
+<rect class="" x="554.65" y="134" width="6.3" height="19" fill="#6793c4"/>
+<rect class="" x="560.95" y="134" width="0.19" height="19" fill="#078174"/>
+<rect class="" x="561.14" y="134" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="561.32" y="134" width="20.76" height="19" fill="#078174"/>
+<rect class="" x="582.08" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="582.27" y="134" width="4.08" height="19" fill="#078174"/>
+<rect class="" x="586.35" y="134" width="2.78" height="19" fill="#6793c4"/>
+<rect class="" x="589.13" y="134" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="589.31" y="134" width="0.56" height="19" fill="#6793c4"/>
+<rect class="" x="589.87" y="134" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="590.05" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="590.24" y="134" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="590.42" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="590.61" y="134" width="20.02" height="19" fill="#078174"/>
+<rect class="" x="610.63" y="134" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="610.81" y="134" width="0.37" height="19" fill="#078174"/>
+<rect class="" x="611.18" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="611.37" y="134" width="1.48" height="19" fill="#078174"/>
+<rect class="" x="612.85" y="134" width="0.37" height="19" fill="#6793c4"/>
+<rect class="" x="613.22" y="134" width="0.93" height="19" fill="#078174"/>
+<rect class="" x="614.15" y="134" width="0.92" height="19" fill="#6793c4"/>
+<rect class="" x="615.07" y="134" width="0.56" height="19" fill="#078174"/>
+<rect class="" x="615.63" y="134" width="5.0" height="19" fill="#6793c4"/>
+<rect class="" x="620.63" y="134" width="0.56" height="19" fill="#078174"/>
+<rect class="" x="621.19" y="134" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="621.38" y="134" width="99.62" height="19" fill="#078174"/>
+<rect class="" x="467" y="134" width="1" height="19" fill="#ffffff"/>
+<text x="215" y="172" text-anchor="start" class="small">首次确认 1.50 s</text>
+<text x="721" y="172" text-anchor="end" class="small">136.5 s</text>
+<text x="852" y="157" text-anchor="end" class="num">2,701 / 2,731</text>
+<text x="962" y="157" text-anchor="end" class="num">2,405</text>
+<text x="1084" y="157" text-anchor="end" class="num">1.43</text>
+</g>
+<g class="row"><title>Room3 · 双目 · 首次定位 1.25 秒 · 历时 140.30 秒 · 覆盖 99.1%</title>
+<rect class="bg" x="12" y="185" width="1086" height="61" fill="#f4f7fb"/>
+<text x="24" y="210" text-anchor="start" class="strong">Room3 · 双目</text>
+<text x="24" y="231" text-anchor="start" class="small">Room1 单目初图</text>
+<rect class="" x="215" y="197" width="506" height="19" fill="#dce4eb"/>
+<rect class="" x="219.42" y="197" width="63.29" height="19" fill="#078174"/>
+<rect class="" x="282.71" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="282.89" y="197" width="44.54" height="19" fill="#078174"/>
+<rect class="" x="327.43" y="197" width="3.61" height="19" fill="#6793c4"/>
+<rect class="" x="331.04" y="197" width="1.08" height="19" fill="#078174"/>
+<rect class="" x="332.12" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="332.3" y="197" width="19.12" height="19" fill="#078174"/>
+<rect class="" x="351.42" y="197" width="0.9" height="19" fill="#6793c4"/>
+<rect class="" x="352.32" y="197" width="0.72" height="19" fill="#078174"/>
+<rect class="" x="353.04" y="197" width="3.07" height="19" fill="#6793c4"/>
+<rect class="" x="356.11" y="197" width="0.36" height="19" fill="#078174"/>
+<rect class="" x="356.47" y="197" width="0.36" height="19" fill="#6793c4"/>
+<rect class="" x="356.83" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="357.01" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="357.19" y="197" width="1.26" height="19" fill="#078174"/>
+<rect class="" x="358.45" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="358.63" y="197" width="20.56" height="19" fill="#078174"/>
+<rect class="" x="379.19" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="379.37" y="197" width="1.26" height="19" fill="#078174"/>
+<rect class="" x="380.63" y="197" width="7.04" height="19" fill="#6793c4"/>
+<rect class="" x="387.67" y="197" width="23.26" height="19" fill="#078174"/>
+<rect class="" x="410.93" y="197" width="0.36" height="19" fill="#6793c4"/>
+<rect class="" x="411.29" y="197" width="0.36" height="19" fill="#078174"/>
+<rect class="" x="411.65" y="197" width="0.54" height="19" fill="#6793c4"/>
+<rect class="" x="412.19" y="197" width="1.26" height="19" fill="#078174"/>
+<rect class="" x="413.45" y="197" width="0.54" height="19" fill="#6793c4"/>
+<rect class="" x="413.99" y="197" width="28.49" height="19" fill="#078174"/>
+<rect class="" x="442.48" y="197" width="0.91" height="19" fill="#6793c4"/>
+<rect class="" x="443.39" y="197" width="1.26" height="19" fill="#078174"/>
+<rect class="" x="444.65" y="197" width="3.42" height="19" fill="#6793c4"/>
+<rect class="" x="448.07" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="448.25" y="197" width="0.19" height="19" fill="#6793c4"/>
+<rect class="" x="448.44" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="448.62" y="197" width="0.72" height="19" fill="#6793c4"/>
+<rect class="" x="449.34" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="449.52" y="197" width="0.72" height="19" fill="#6793c4"/>
+<rect class="" x="450.24" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="450.42" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="450.6" y="197" width="19.12" height="19" fill="#078174"/>
+<rect class="" x="469.72" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="469.9" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="470.08" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="470.26" y="197" width="5.22" height="19" fill="#078174"/>
+<rect class="" x="475.48" y="197" width="2.35" height="19" fill="#6793c4"/>
+<rect class="" x="477.83" y="197" width="20.38" height="19" fill="#078174"/>
+<rect class="" x="498.21" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="498.39" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="498.57" y="197" width="0.9" height="19" fill="#6793c4"/>
+<rect class="" x="499.47" y="197" width="0.72" height="19" fill="#078174"/>
+<rect class="" x="500.19" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="500.37" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="500.55" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="500.73" y="197" width="1.08" height="19" fill="#078174"/>
+<rect class="" x="501.81" y="197" width="2.89" height="19" fill="#6793c4"/>
+<rect class="" x="504.7" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="504.88" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="505.06" y="197" width="24.52" height="19" fill="#078174"/>
+<rect class="" x="529.58" y="197" width="5.77" height="19" fill="#6793c4"/>
+<rect class="" x="535.35" y="197" width="20.74" height="19" fill="#078174"/>
+<rect class="" x="556.09" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="556.27" y="197" width="2.89" height="19" fill="#078174"/>
+<rect class="" x="559.16" y="197" width="6.13" height="19" fill="#6793c4"/>
+<rect class="" x="565.29" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="565.47" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="565.65" y="197" width="20.2" height="19" fill="#078174"/>
+<rect class="" x="585.85" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="586.03" y="197" width="3.96" height="19" fill="#078174"/>
+<rect class="" x="589.99" y="197" width="2.71" height="19" fill="#6793c4"/>
+<rect class="" x="592.7" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="592.88" y="197" width="0.54" height="19" fill="#6793c4"/>
+<rect class="" x="593.42" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="593.6" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="593.78" y="197" width="0.18" height="19" fill="#078174"/>
+<rect class="" x="593.96" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="594.14" y="197" width="19.48" height="19" fill="#078174"/>
+<rect class="" x="613.62" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="613.8" y="197" width="0.36" height="19" fill="#078174"/>
+<rect class="" x="614.16" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="614.34" y="197" width="1.44" height="19" fill="#078174"/>
+<rect class="" x="615.78" y="197" width="0.36" height="19" fill="#6793c4"/>
+<rect class="" x="616.14" y="197" width="0.9" height="19" fill="#078174"/>
+<rect class="" x="617.04" y="197" width="0.9" height="19" fill="#6793c4"/>
+<rect class="" x="617.94" y="197" width="0.54" height="19" fill="#078174"/>
+<rect class="" x="618.48" y="197" width="4.87" height="19" fill="#6793c4"/>
+<rect class="" x="623.35" y="197" width="0.54" height="19" fill="#078174"/>
+<rect class="" x="623.89" y="197" width="0.18" height="19" fill="#6793c4"/>
+<rect class="" x="624.07" y="197" width="96.93" height="19" fill="#078174"/>
+<rect class="" x="467" y="197" width="1" height="19" fill="#ffffff"/>
+<text x="215" y="235" text-anchor="start" class="small">首次确认 1.25 s</text>
+<text x="721" y="235" text-anchor="end" class="small">140.3 s</text>
+<text x="852" y="220" text-anchor="end" class="num">2,782 / 2,807</text>
+<text x="962" y="220" text-anchor="end" class="num">2,486</text>
+<text x="1084" y="220" text-anchor="end" class="num">1.03</text>
+</g>
+<g class="row"><title>走廊 · 首次驶回 · 首次定位 25.30 秒 · 历时 53.65 秒 · 覆盖 52.9%</title>
+<rect class="bg" x="12" y="248" width="1086" height="61" fill="#fff"/>
+<text x="24" y="273" text-anchor="start" class="strong">走廊 · 首次驶回</text>
+<text x="24" y="294" text-anchor="start" class="small">Room1 和 Room3</text>
+<rect class="" x="215" y="260" width="506" height="19" fill="#dce4eb"/>
+<rect class="" x="453.37" y="260" width="6.6" height="19" fill="#6793c4"/>
+<rect class="" x="459.97" y="260" width="177.79" height="19" fill="#078174"/>
+<rect class="" x="637.76" y="260" width="0.47" height="19" fill="#6793c4"/>
+<rect class="" x="638.23" y="260" width="82.77" height="19" fill="#078174"/>
+<rect class="" x="467" y="260" width="1" height="19" fill="#ffffff"/>
+<text x="215" y="298" text-anchor="start" class="small">首次确认 25.30 s</text>
+<text x="721" y="298" text-anchor="end" class="small">53.6 s</text>
+<text x="852" y="283" text-anchor="end" class="num">568 / 1,074</text>
+<text x="962" y="283" text-anchor="end" class="num">553</text>
+<text x="1084" y="283" text-anchor="end" class="num">1.63</text>
+</g>
+<g class="row"><title>走廊 · 再次经过 · 首次定位 0.35 秒 · 历时 53.65 秒 · 覆盖 99.3%</title>
+<rect class="bg" x="12" y="311" width="1086" height="61" fill="#f4f7fb"/>
+<text x="24" y="336" text-anchor="start" class="strong">走廊 · 再次经过</text>
+<text x="24" y="357" text-anchor="start" class="small">Room1 和同段走廊</text>
+<rect class="" x="215" y="323" width="506" height="19" fill="#dce4eb"/>
+<rect class="" x="218.07" y="323" width="241.9" height="19" fill="#6793c4"/>
+<rect class="" x="459.97" y="323" width="177.79" height="19" fill="#078174"/>
+<rect class="" x="637.76" y="323" width="0.47" height="19" fill="#6793c4"/>
+<rect class="" x="638.23" y="323" width="82.77" height="19" fill="#078174"/>
+<rect class="" x="467" y="323" width="1" height="19" fill="#ffffff"/>
+<text x="215" y="361" text-anchor="start" class="small">首次确认 0.35 s</text>
+<text x="721" y="361" text-anchor="end" class="small">53.6 s</text>
+<text x="852" y="346" text-anchor="end" class="num">1,067 / 1,074</text>
+<text x="962" y="346" text-anchor="end" class="num">553</text>
+<text x="1084" y="346" text-anchor="end" class="num">1.18</text>
+</g>
+<g class="row"><title>MH_04 · 首次加载 · 首次定位 17.55 秒 · 历时 93.35 秒 · 覆盖 21.9%</title>
+<rect class="bg" x="12" y="374" width="1086" height="61" fill="#fff"/>
+<text x="24" y="399" text-anchor="start" class="strong">MH_04 · 首次加载</text>
+<text x="24" y="420" text-anchor="start" class="small">MH_01 初图</text>
+<rect class="" x="215" y="386" width="506" height="19" fill="#dce4eb"/>
+<rect class="" x="309.99" y="386" width="75.89" height="19" fill="#078174"/>
+<rect class="" x="618.96" y="386" width="35.23" height="19" fill="#078174"/>
+<rect class="" x="467" y="386" width="1" height="19" fill="#ffffff"/>
+<text x="215" y="424" text-anchor="start" class="small">首次确认 17.55 s</text>
+<text x="721" y="424" text-anchor="end" class="small">93.3 s</text>
+<text x="852" y="409" text-anchor="end" class="num">410 / 1,868</text>
+<text x="962" y="409" text-anchor="end" class="num">410</text>
+<text x="1084" y="409" text-anchor="end" class="num">6.19</text>
+</g>
+<g class="row"><title>MH_04 · 复用新图 · 首次定位 0.75 秒 · 历时 93.35 秒 · 覆盖 99.2%</title>
+<rect class="bg" x="12" y="437" width="1086" height="61" fill="#f4f7fb"/>
+<text x="24" y="462" text-anchor="start" class="strong">MH_04 · 复用新图</text>
+<text x="24" y="483" text-anchor="start" class="small">已加入 MH_04</text>
+<rect class="" x="215" y="449" width="506" height="19" fill="#dce4eb"/>
+<rect class="" x="218.93" y="449" width="495.97" height="19" fill="#078174"/>
+<rect class="" x="714.9" y="449" width="6.1" height="19" fill="#6793c4"/>
+<rect class="" x="467" y="449" width="1" height="19" fill="#ffffff"/>
+<text x="215" y="487" text-anchor="start" class="small">首次确认 0.75 s</text>
+<text x="721" y="487" text-anchor="end" class="small">93.3 s</text>
+<text x="852" y="472" text-anchor="end" class="num">1,853 / 1,868</text>
+<text x="962" y="472" text-anchor="end" class="num">1,830</text>
+<text x="1084" y="472" text-anchor="end" class="num">7.25</text>
+</g>
+<g class="row"><title>苏州 2 · 放宽平移 · 首次定位 95.67 秒 · 历时 135.29 秒 · 覆盖 10.6%</title>
+<rect class="bg" x="12" y="500" width="1086" height="61" fill="#fff"/>
+<text x="24" y="525" text-anchor="start" class="strong">苏州 2 · 放宽平移</text>
+<text x="24" y="546" text-anchor="start" class="small">第一包建图</text>
+<rect class="" x="215" y="512" width="506" height="19" fill="#dce4eb"/>
+<rect class="" x="572.7" y="512" width="0.25" height="19" fill="#078174"/>
+<rect class="" x="572.95" y="512" width="1.5" height="19" fill="#6793c4"/>
+<rect class="" x="574.45" y="512" width="8.73" height="19" fill="#078174"/>
+<rect class="" x="583.18" y="512" width="0.75" height="19" fill="#6793c4"/>
+<rect class="" x="583.93" y="512" width="2.99" height="19" fill="#078174"/>
+<rect class="" x="586.92" y="512" width="0.25" height="19" fill="#6793c4"/>
+<rect class="" x="597.65" y="512" width="2.74" height="19" fill="#078174"/>
+<rect class="" x="600.39" y="512" width="1.5" height="19" fill="#6793c4"/>
+<rect class="" x="601.89" y="512" width="3.24" height="19" fill="#078174"/>
+<rect class="" x="605.13" y="512" width="1.5" height="19" fill="#6793c4"/>
+<rect class="" x="606.63" y="512" width="2.24" height="19" fill="#078174"/>
+<rect class="" x="608.87" y="512" width="2.5" height="19" fill="#6793c4"/>
+<rect class="" x="611.37" y="512" width="1.25" height="19" fill="#078174"/>
+<rect class="" x="612.62" y="512" width="3.24" height="19" fill="#6793c4"/>
+<rect class="" x="615.86" y="512" width="11.22" height="19" fill="#078174"/>
+<rect class="" x="633.32" y="512" width="0.75" height="19" fill="#078174"/>
+<rect class="" x="634.07" y="512" width="1.74" height="19" fill="#6793c4"/>
+<rect class="" x="635.81" y="512" width="2.5" height="19" fill="#078174"/>
+<rect class="" x="638.31" y="512" width="2.49" height="19" fill="#6793c4"/>
+<rect class="" x="640.8" y="512" width="2.25" height="19" fill="#078174"/>
+<rect class="" x="467" y="512" width="1" height="19" fill="#ffffff"/>
+<text x="215" y="550" text-anchor="start" class="small">首次确认 95.67 s</text>
+<text x="721" y="550" text-anchor="end" class="small">135.3 s</text>
+<text x="852" y="535" text-anchor="end" class="num">215 / 2,030</text>
+<text x="962" y="535" text-anchor="end" class="num">153</text>
+<text x="1084" y="535" text-anchor="end" class="num">28.23 *</text>
+</g>
+<g class="row"><title>苏州 2 · 本版 · 首次定位 95.67 秒 · 历时 135.29 秒 · 覆盖 9.5%</title>
+<rect class="bg" x="12" y="563" width="1086" height="61" fill="#f4f7fb"/>
+<text x="24" y="588" text-anchor="start" class="strong">苏州 2 · 本版</text>
+<text x="24" y="609" text-anchor="start" class="small">第一包建图</text>
+<rect class="" x="215" y="575" width="506" height="19" fill="#dce4eb"/>
+<rect class="" x="572.7" y="575" width="0.25" height="19" fill="#078174"/>
+<rect class="" x="572.95" y="575" width="1.5" height="19" fill="#6793c4"/>
+<rect class="" x="574.45" y="575" width="8.73" height="19" fill="#078174"/>
+<rect class="" x="583.18" y="575" width="0.75" height="19" fill="#6793c4"/>
+<rect class="" x="583.93" y="575" width="2.99" height="19" fill="#078174"/>
+<rect class="" x="586.92" y="575" width="0.25" height="19" fill="#6793c4"/>
+<rect class="" x="593.66" y="575" width="6.73" height="19" fill="#078174"/>
+<rect class="" x="600.39" y="575" width="1.5" height="19" fill="#6793c4"/>
+<rect class="" x="601.89" y="575" width="3.24" height="19" fill="#078174"/>
+<rect class="" x="605.13" y="575" width="1.5" height="19" fill="#6793c4"/>
+<rect class="" x="606.63" y="575" width="2.24" height="19" fill="#078174"/>
+<rect class="" x="608.87" y="575" width="2.5" height="19" fill="#6793c4"/>
+<rect class="" x="611.37" y="575" width="1.25" height="19" fill="#078174"/>
+<rect class="" x="612.62" y="575" width="3.24" height="19" fill="#6793c4"/>
+<rect class="" x="615.86" y="575" width="11.22" height="19" fill="#078174"/>
+<rect class="" x="467" y="575" width="1" height="19" fill="#ffffff"/>
+<text x="215" y="613" text-anchor="start" class="small">首次确认 95.67 s</text>
+<text x="721" y="613" text-anchor="end" class="small">135.3 s</text>
+<text x="852" y="598" text-anchor="end" class="num">192 / 2,030</text>
+<text x="962" y="598" text-anchor="end" class="num">147</text>
+<text x="1084" y="598" text-anchor="end" class="num">16.11 *</text>
+</g>
+<text x="24" y="654" text-anchor="start" class="small">误差仅统计地图位姿有效且参考可用的时刻。灰色区间内局部 VI 继续运行。走廊和 MH_04 的复用行使用已经加入过地图的相同图像。</text>
+<text x="24" y="681" text-anchor="start" class="small">* 苏州使用 RTK 水平位置误差，其余为三维位置误差。早期苏州方案在回放后段多一次错误锁定，本版将其拒绝。</text>
+</svg>

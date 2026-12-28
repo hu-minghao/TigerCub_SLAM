@@ -27,6 +27,8 @@ TigerCub SLAM 是一个基于传统多视图几何的视觉 SLAM 框架，支持
 
 单目 VISLAM 的[前端、局部 BA 与遮挡恢复](docs/design/vi-frontend-coupling.md)及[五校 VIO 手册的工程对照与实测](docs/research/vio-handbook-integration.md)介绍了窗口选帧、零速更新和相对位姿协方差诊断。这里也保留了[手册原件](docs/research/五所高校VIO研究成果与工程实践手册.docx)。
 
+**跨次定位与增量建图**支持单目和双目 VISLAM。用 `--vi-map FILE` 创建或加载一张重力对齐的地图。加载后先独立跑本次 VI，在旧图的几何和多帧确认通过后发布地图系 IMU 位姿。加载后默认开启 [L3 多帧三维配准](docs/benchmarks/vi-submap-20261228.md)，仅在单帧和多帧 2D–3D 定位都无解且没有歧义时尝试。可用 `--vi-map-l3 off` 做对照。加 `--vi-map-readonly` 只定位。允许更新时，正常结束并通过复核才会替换旧图，保留 `.prev`。参见[设计与完整命令](docs/design/vislam-persistent-map.md)及[重定位实验](docs/benchmarks/vi-map-20261228.md)。
+
 ## 快速开始
 
 观看 [TigerCub SLAM 项目解说视频（哔哩哔哩）](https://www.bilibili.com/video/BV1MXkYzNEXS/?vd_source=2fef83441356049d855bb45b76cbf3a4)。

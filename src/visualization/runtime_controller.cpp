@@ -34,6 +34,7 @@ class DisplayWorker {
     std::optional<CameraPose> body_from_cam0;
     double map_meters_per_unit;
     std::shared_ptr<const ViMapUpdate> vi_map;
+    std::shared_ptr<const PriorMapPose> prior;
   };
   void Post(DisplayTask type, Job job, std::optional<BodySample> body = {}) {
     Job dropped;
@@ -110,7 +111,7 @@ class DisplayWorker {
         try {
           for (const auto& p : poses)
             recorder.RecordOdometry(p.stamp, p.pose, p.frame, p.global,
-                                    p.body_from_cam0, p.map_meters_per_unit, p.vi_map);
+                                    p.body_from_cam0, p.map_meters_per_unit, p.vi_map, p.prior);
           job(recorder);
         } catch (const std::exception& error) {
           std::clog << "[TigerVSLAM WARN] Display update: " << error.what() << '\n';
@@ -142,6 +143,7 @@ void WriteMetrics(const std::filesystem::path& output,
          << ",\"truth_covered_frames\":" << s.metrics.covered
          << ",\"rtk_position_reference\":" << (rtk ? "true" : "false")
          << ",\"live_vi_map\":" << (s.live_vi_map ? "true" : "false")
+         << ",\"prior_map_poses\":" << s.prior_track.size()
          << ",\"scale_alignment\":" << (s.relative_scale ? "true" : "false")
          << ",\"rpe_interval_s\":" << kRuntimeRpeIntervalSeconds
          << ",\"pairs\":" << s.metrics.pairs << ",\"translation_rpe_cm\":";
@@ -482,7 +484,8 @@ void RuntimeController::Worker() {
           body = DisplayWorker::BodySample{
               sample.timestamp_ns,   sample.odom_from_body,
               sample.frame,          packet.diagnostics.global_pose,
-              packet.body_from_cam0, packet.map_meters_per_unit, sample.vi_map};
+              packet.body_from_cam0, packet.map_meters_per_unit, sample.vi_map,
+              sample.prior_map};
         }
         display.Post(DisplayTask::kFrame,
                      [this, generation, posted, packet = std::move(packet)](auto& recorder) mutable {

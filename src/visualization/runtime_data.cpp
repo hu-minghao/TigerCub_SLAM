@@ -196,11 +196,23 @@ void RuntimeRecorder::RecordOdometry(
     int64_t stamp, const CameraPose& odom_from_body, int frame,
     const std::optional<GlobalPose>& global,
     const std::optional<CameraPose>& body_from_cam0,
-    double map_meters_per_unit, const std::shared_ptr<const ViMapUpdate>& vi_map) {
+    double map_meters_per_unit, const std::shared_ptr<const ViMapUpdate>& vi_map,
+    const std::shared_ptr<const PriorMapPose>& prior) {
   if (!online_.empty() && stamp <= online_.back().timestamp) return;
   // RuntimePose is sensor-from-world. The first publication is immutable,
   // including when later loop closures revise the live map.
   online_.push_back({stamp, Inverse(odom_from_body)});
+  if (prior && prior->valid() && prior->timestamp_ns == stamp && (global || vi_map)) {
+    // Use a single common exposure. Following the latest registration on
+    // every paint would move the old cloud and hide online corrections.
+    if (!scene_from_prior_) {
+      const auto scene_from_body = global ? global->enu_from_body : vi_map->Global(odom_from_body);
+      scene_from_prior_ = Compose(scene_from_body, Inverse(prior->map_from_body));
+    }
+    prior_track_.push_back({frame, prior->epoch,
+                            scene_from_prior_->Transform(prior->map_from_body.translation),
+                            prior->coasting()});
+  }
   if (vi_map && !global) {
     vi_map_.Append(frame, stamp, odom_from_body, *vi_map);
     vi_global_.push_back({stamp, Inverse(vi_map->Global(odom_from_body)), false, frame});
@@ -319,6 +331,8 @@ void RuntimeRecorder::Geometry(
   s.keyframes = static_cast<int>(keyframes.size());
   s.landmarks = static_cast<int>(points.size());
   s.trajectory = DisplayTrajectory(frames, rectification_);
+  s.scene_from_prior = scene_from_prior_;
+  s.prior_track = prior_track_;
   s.map = DisplayLandmarks(points, display, frames.back().observations);
   if (!s.global_pose && (!s.final || s.live_vi_map) && !vi_global_.empty()) {
     ApplyViMap(s, display);

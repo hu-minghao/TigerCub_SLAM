@@ -19,6 +19,15 @@ usage() {
   echo "--gnss-map auto|osm|offline|FILE  GNSS 三维底图。默认优先本地 map.geojson，缺图时在线加载当前区域。"
   echo "--loop-model auto|4dof|se3|off  选择在线回环模型。--compare-loop-models 同时记录另一模型。"
   echo "--no-revisits  关闭 VI 独立的跨时段重访搜索，配合 --loop-model off 测试无回环。"
+  echo "--vi-map FILE  首次创建先验地图，之后加载定位，通过验证后在正常结束时更新同一文件。"
+  echo "--vi-map-readonly  只使用已存在的先验进行定位，禁止更新。"
+  echo "--vi-map-xfeat FILE  为先验建图和定位指定 XFeat ONNX 模型，默认使用 ORB。"
+  echo "--vi-map-retrieval FILE  叠加整图检索模型（单通道 ONNX）。"
+  echo "--vi-map-lighterglue FILE  困难帧使用 LighterGlue ONNX 重试匹配，需要 --vi-map-xfeat。"
+  echo "--vi-map-fast-match  LighterGlue 在线重试保留最多 384 个查询点，失败时额外尝试一张参考图。"
+  echo "--vi-map-full-search  禁用定位后的局部投影加速，每次都检索全库。"
+  echo "--vi-map-l3 auto|off  全图弱匹配时尝试三维子地图配准，默认 auto。"
+  echo "--vi-map-hz HZ  历史地图异步查询频率上限 1–10 Hz。启用整图检索或 LighterGlue 时默认 1 Hz，否则 4 Hz。"
   echo "--mono-map-matching / --no-mono-map-matching  单目 VI 成熟点主动重匹配，静止起步且启用地面约束时默认开启。"
   echo "--spatial-keyframes / --no-spatial-keyframes  VI 跟踪快照按共视和空间基线补帧，默认随单目成熟点重匹配开启。"
   echo "--history-mode async|sync  指定历史图执行方式。默认按 IMU 时钟播放并异步更新。"
@@ -102,7 +111,10 @@ while [[ ${1:-} == --* ]]; do
     --offline-imu) offline=true ;;
     --exit-on-finish) exit_on_finish=true ;;
     --compare-loop-models) compare=true ;;
-    --no-revisits|--mono-map-matching|--no-mono-map-matching) overrides+=("$1") ;;
+    --no-revisits|--mono-map-matching|--no-mono-map-matching|--vi-map-readonly|--vi-map-full-search|--vi-map-fast-match) overrides+=("$1") ;;
+    --vi-map|--vi-map-xfeat|--vi-map-retrieval|--vi-map-lighterglue|--vi-map-hz|--vi-map-l3)
+      if [[ -z ${2:-} ]]; then usage >&2; exit 2; fi
+      overrides+=("$1" "$2"); shift ;;
     --spatial-keyframes|--no-spatial-keyframes) overrides+=("$1") ;;
     --no-realtime-priority) realtime=false ;;
     --vehicle-ground|--no-vehicle-ground)

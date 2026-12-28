@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="399" viewBox="0 0 1080 399" role="img" aria-labelledby="title desc">
+<title id="title">稀疏地图跨次在线定位的时间分布</title>
+<desc id="desc">Room1 建图，Room3 重启。开启 L3 后单目净增加 275 帧有效定位，双目净增加 364 帧。按帧号比较，标出各次 L3 直接获接纳的曝光。</desc>
+<rect x="0" y="0" width="1080" height="399" rx="14" fill="#f8fafc"/>
+<text x="30" y="38" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="700" text-anchor="start" font-size="23">Room1 稀疏图 → Room3　在线定位覆盖</text>
+<text x="1046" y="36" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="end" font-size="15">863 个参考点　·　2 Hz　·　2,821 帧输入</text>
+<rect x="31.00" y="59" width="15.00" height="12" fill="#3d6c91"></rect>
+<text x="54" y="71" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">两次均有效</text>
+<rect x="183.00" y="59" width="15.00" height="12" fill="#008265"></rect>
+<text x="206" y="71" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">开启后新增</text>
+<rect x="336.00" y="59" width="15.00" height="12" fill="#cd6217"></rect>
+<text x="359" y="71" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">仅关闭时有效</text>
+<rect x="504.00" y="59" width="15.00" height="12" fill="#e4ebf1"></rect>
+<text x="527" y="71" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">无有效定位</text>
+<path d="M677.00,60.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>已通过融合的 L3 曝光</title></path>
+<text x="692" y="71" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">获接纳的 L3 曝光</text>
+<path d="M132.00,97 V333" stroke="#d4dfe7" stroke-dasharray="3 3"/>
+<text x="132.0" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="middle" font-size="13">0</text>
+<path d="M259.90,97 V333" stroke="#d4dfe7" stroke-dasharray="3 3"/>
+<text x="259.9" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="middle" font-size="13">400</text>
+<path d="M387.80,97 V333" stroke="#d4dfe7" stroke-dasharray="3 3"/>
+<text x="387.8" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="middle" font-size="13">800</text>
+<path d="M515.69,97 V333" stroke="#d4dfe7" stroke-dasharray="3 3"/>
+<text x="515.69" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="middle" font-size="13">1,200</text>
+<path d="M643.59,97 V333" stroke="#d4dfe7" stroke-dasharray="3 3"/>
+<text x="643.59" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="middle" font-size="13">1,600</text>
+<path d="M771.49,97 V333" stroke="#d4dfe7" stroke-dasharray="3 3"/>
+<text x="771.49" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="middle" font-size="13">2,000</text>
+<path d="M899.39,97 V333" stroke="#d4dfe7" stroke-dasharray="3 3"/>
+<text x="899.39" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="middle" font-size="13">2,400</text>
+<path d="M1027.29,97 V333" stroke="#d4dfe7" stroke-dasharray="3 3"/>
+<text x="1027.29" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="middle" font-size="13">2,800</text>
+<text x="35" y="354" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="13">输入帧号</text>
+<text x="31" y="111" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="700" text-anchor="start" font-size="16">单目 · Qt 离屏</text>
+<text x="1035" y="111" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="500" text-anchor="end" font-size="15">1,344 → 1,619 帧　　新增 288　失去 13　净增 275</text>
+<text x="33" y="146" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">关闭 L3</text>
+<rect x="132.00" y="130" width="902.00" height="21" fill="#e4ebf1"></rect>
+<rect x="165.25" y="130" width="172.34" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 104–642 帧</title></rect>
+<rect x="370.21" y="130" width="14.39" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 745–789 帧</title></rect>
+<rect x="384.60" y="130" width="3.52" height="21" fill="#cd6217"><title>单目 · Qt 离屏 关闭 L3 · 第 790–800 帧</title></rect>
+<rect x="410.50" y="130" width="21.10" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 871–936 帧</title></rect>
+<rect x="457.18" y="130" width="28.14" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 1017–1104 帧</title></rect>
+<rect x="493.95" y="130" width="0.32" height="21" fill="#cd6217"><title>单目 · Qt 离屏 关闭 L3 · 第 1132–1132 帧</title></rect>
+<rect x="494.27" y="130" width="24.94" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 1133–1210 帧</title></rect>
+<rect x="583.16" y="130" width="27.50" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 1411–1496 帧</title></rect>
+<rect x="633.36" y="130" width="0.32" height="21" fill="#cd6217"><title>单目 · Qt 离屏 关闭 L3 · 第 1568–1568 帧</title></rect>
+<rect x="633.68" y="130" width="21.10" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 1569–1634 帧</title></rect>
+<rect x="737.60" y="130" width="18.23" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 1894–1950 帧</title></rect>
+<rect x="787.80" y="130" width="28.46" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 2051–2139 帧</title></rect>
+<rect x="838.32" y="130" width="24.94" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 2209–2286 帧</title></rect>
+<rect x="913.46" y="130" width="35.17" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 2444–2553 帧</title></rect>
+<rect x="1024.73" y="130" width="9.27" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 关闭 L3 · 第 2792–2820 帧</title></rect>
+<text x="33" y="176" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">开启 L3</text>
+<rect x="132.00" y="160" width="902.00" height="21" fill="#e4ebf1"></rect>
+<rect x="165.25" y="160" width="172.34" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 104–642 帧</title></rect>
+<rect x="366.69" y="160" width="3.52" height="21" fill="#008265"><title>单目 · Qt 离屏 开启 L3 · 第 734–744 帧</title></rect>
+<rect x="370.21" y="160" width="14.39" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 745–789 帧</title></rect>
+<rect x="410.50" y="160" width="21.10" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 871–936 帧</title></rect>
+<rect x="456.86" y="160" width="0.32" height="21" fill="#008265"><title>单目 · Qt 离屏 开启 L3 · 第 1016–1016 帧</title></rect>
+<rect x="457.18" y="160" width="28.14" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 1017–1104 帧</title></rect>
+<rect x="494.27" y="160" width="24.94" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 1133–1210 帧</title></rect>
+<rect x="583.16" y="160" width="27.50" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 1411–1496 帧</title></rect>
+<rect x="633.68" y="160" width="21.10" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 1569–1634 帧</title></rect>
+<rect x="694.43" y="160" width="17.59" height="21" fill="#008265"><title>单目 · Qt 离屏 开启 L3 · 第 1759–1813 帧</title></rect>
+<rect x="737.60" y="160" width="18.23" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 1894–1950 帧</title></rect>
+<rect x="787.80" y="160" width="28.46" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 2051–2139 帧</title></rect>
+<rect x="838.32" y="160" width="24.94" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 2209–2286 帧</title></rect>
+<rect x="892.99" y="160" width="20.46" height="21" fill="#008265"><title>单目 · Qt 离屏 开启 L3 · 第 2380–2443 帧</title></rect>
+<rect x="913.46" y="160" width="35.17" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 2444–2553 帧</title></rect>
+<rect x="974.53" y="160" width="50.20" height="21" fill="#008265"><title>单目 · Qt 离屏 开启 L3 · 第 2635–2791 帧</title></rect>
+<rect x="1024.73" y="160" width="9.27" height="21" fill="#3d6c91"><title>单目 · Qt 离屏 开启 L3 · 第 2792–2820 帧</title></rect>
+<path d="M208.10,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 238 帧通过 L3 确认</title></path>
+<path d="M214.49,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 258 帧通过 L3 确认</title></path>
+<path d="M241.67,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 343 帧通过 L3 确认</title></path>
+<path d="M692.83,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1754 帧通过 L3 确认</title></path>
+<path d="M891.71,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2376 帧通过 L3 确认</title></path>
+<path d="M895.23,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2387 帧通过 L3 确认</title></path>
+<path d="M905.46,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2419 帧通过 L3 确认</title></path>
+<path d="M922.41,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2472 帧通过 L3 确认</title></path>
+<path d="M973.25,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2631 帧通过 L3 确认</title></path>
+<path d="M986.68,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2673 帧通过 L3 确认</title></path>
+<path d="M990.19,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2684 帧通过 L3 确认</title></path>
+<path d="M1003.62,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2726 帧通过 L3 确认</title></path>
+<path d="M1016.73,187.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2767 帧通过 L3 确认</title></path>
+<text x="31" y="240" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="700" text-anchor="start" font-size="16">双目 · 无界面</text>
+<text x="1035" y="240" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="500" text-anchor="end" font-size="15">1,566 → 1,930 帧　　新增 373　失去 9　净增 364</text>
+<text x="33" y="275" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">关闭 L3</text>
+<rect x="132.00" y="259" width="902.00" height="21" fill="#e4ebf1"></rect>
+<rect x="143.83" y="259" width="192.49" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 37–638 帧</title></rect>
+<rect x="365.73" y="259" width="17.91" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 731–786 帧</title></rect>
+<rect x="406.34" y="259" width="24.62" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 858–934 帧</title></rect>
+<rect x="460.06" y="259" width="24.30" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 1026–1101 帧</title></rect>
+<rect x="499.71" y="259" width="21.74" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 1150–1217 帧</title></rect>
+<rect x="581.24" y="259" width="18.23" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 1405–1461 帧</title></rect>
+<rect x="635.28" y="259" width="0.32" height="21" fill="#cd6217"><title>双目 · 无界面 关闭 L3 · 第 1574–1574 帧</title></rect>
+<rect x="635.60" y="259" width="23.98" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 1575–1649 帧</title></rect>
+<rect x="681.64" y="259" width="28.46" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 1719–1807 帧</title></rect>
+<rect x="735.68" y="259" width="28.14" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 1888–1975 帧</title></rect>
+<rect x="789.71" y="259" width="27.82" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 2057–2143 帧</title></rect>
+<rect x="839.60" y="259" width="18.55" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 2213–2270 帧</title></rect>
+<rect x="890.75" y="259" width="18.55" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 2373–2430 帧</title></rect>
+<rect x="915.69" y="259" width="34.21" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 2451–2557 帧</title></rect>
+<rect x="964.94" y="259" width="2.56" height="21" fill="#cd6217"><title>双目 · 无界面 关闭 L3 · 第 2605–2612 帧</title></rect>
+<rect x="967.49" y="259" width="18.86" height="21" fill="#3d6c91"><title>双目 · 无界面 关闭 L3 · 第 2613–2671 帧</title></rect>
+<text x="33" y="305" fill="#112d46" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">开启 L3</text>
+<rect x="132.00" y="289" width="902.00" height="21" fill="#e4ebf1"></rect>
+<rect x="143.83" y="289" width="192.49" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 37–638 帧</title></rect>
+<rect x="336.32" y="289" width="13.75" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 639–681 帧</title></rect>
+<rect x="365.73" y="289" width="17.91" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 731–786 帧</title></rect>
+<rect x="383.64" y="289" width="22.70" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 787–857 帧</title></rect>
+<rect x="406.34" y="289" width="24.62" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 858–934 帧</title></rect>
+<rect x="430.96" y="289" width="7.03" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 935–956 帧</title></rect>
+<rect x="455.90" y="289" width="4.16" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 1013–1025 帧</title></rect>
+<rect x="460.06" y="289" width="24.30" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 1026–1101 帧</title></rect>
+<rect x="484.36" y="289" width="6.71" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 1102–1122 帧</title></rect>
+<rect x="499.71" y="289" width="21.74" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 1150–1217 帧</title></rect>
+<rect x="578.36" y="289" width="2.88" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 1396–1404 帧</title></rect>
+<rect x="581.24" y="289" width="18.23" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 1405–1461 帧</title></rect>
+<rect x="599.47" y="289" width="20.78" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 1462–1526 帧</title></rect>
+<rect x="635.60" y="289" width="23.98" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 1575–1649 帧</title></rect>
+<rect x="659.58" y="289" width="3.52" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 1650–1660 帧</title></rect>
+<rect x="678.44" y="289" width="3.20" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 1709–1718 帧</title></rect>
+<rect x="681.64" y="289" width="28.46" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 1719–1807 帧</title></rect>
+<rect x="735.68" y="289" width="28.14" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 1888–1975 帧</title></rect>
+<rect x="789.71" y="289" width="27.82" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 2057–2143 帧</title></rect>
+<rect x="836.40" y="289" width="3.20" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 2203–2212 帧</title></rect>
+<rect x="839.60" y="289" width="18.55" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 2213–2270 帧</title></rect>
+<rect x="858.14" y="289" width="3.52" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 2271–2281 帧</title></rect>
+<rect x="887.56" y="289" width="3.20" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 2363–2372 帧</title></rect>
+<rect x="890.75" y="289" width="18.55" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 2373–2430 帧</title></rect>
+<rect x="909.30" y="289" width="6.39" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 2431–2450 帧</title></rect>
+<rect x="915.69" y="289" width="34.21" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 2451–2557 帧</title></rect>
+<rect x="967.49" y="289" width="18.86" height="21" fill="#3d6c91"><title>双目 · 无界面 开启 L3 · 第 2613–2671 帧</title></rect>
+<rect x="1011.94" y="289" width="18.23" height="21" fill="#008265"><title>双目 · 无界面 开启 L3 · 第 2752–2808 帧</title></rect>
+<path d="M236.88,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 328 帧通过 L3 确认</title></path>
+<path d="M240.07,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 338 帧通过 L3 确认</title></path>
+<path d="M306.90,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 547 帧通过 L3 确认</title></path>
+<path d="M374.37,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 758 帧通过 L3 确认</title></path>
+<path d="M384.92,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 791 帧通过 L3 确认</title></path>
+<path d="M415.29,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 886 帧通过 L3 确认</title></path>
+<path d="M418.49,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 896 帧通过 L3 确认</title></path>
+<path d="M468.37,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1052 帧通过 L3 确认</title></path>
+<path d="M471.57,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1062 帧通过 L3 确认</title></path>
+<path d="M577.08,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1392 帧通过 L3 确认</title></path>
+<path d="M583.48,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1412 帧通过 L3 确认</title></path>
+<path d="M590.51,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1434 帧通过 L3 确认</title></path>
+<path d="M597.55,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1456 帧通过 L3 确认</title></path>
+<path d="M643.91,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1601 帧通过 L3 确认</title></path>
+<path d="M741.11,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 1905 帧通过 L3 确认</title></path>
+<path d="M842.15,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2221 帧通过 L3 确认</title></path>
+<path d="M896.83,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2392 帧通过 L3 确认</title></path>
+<path d="M907.06,316.5 l4.5,4.5 -4.5,4.5 -4.5,-4.5 z" fill="#782f8c" stroke="white" stroke-width=".6"><title>第 2424 帧通过 L3 确认</title></path>
+<text x="31" y="382" fill="#46637a" font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400" text-anchor="start" font-size="14">按原始曝光帧号对齐。有效定位包含短时 VI 传播，紫色标记表示通过融合的独立查询。</text>
+</svg>

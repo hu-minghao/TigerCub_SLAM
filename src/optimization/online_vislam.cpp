@@ -1687,6 +1687,7 @@ void OnlineVislam::SetMonoRestStart(const inertial::MonoRestStart& rest) {
 }
 double OnlineVislam::Scale() const { return impl_->calibration.scale; }
 int64_t OnlineVislam::CameraOffsetNs() const { return impl_->calibration.offset_ns; }
+uint64_t OnlineVislam::OdometrySegment() const { return impl_->segment; }
 CameraPose OnlineVislam::BodyFromCamera() const {
   return impl_->body_from_camera;
 }

@@ -170,6 +170,8 @@ QString LocalizationDetails(const RuntimeSnapshot& s) {
   return text;
 }
 QString PhaseName(const RuntimeSnapshot& s) {
+  if (s.phase == "vi_map")
+    return QString("正在校验和保存先验地图 · %1 / %2").arg(s.stage_progress).arg(s.stage_total);
   if (s.phase == "final_loop_detection")
     return QString("收尾回环补检 · %1 / %2")
         .arg(s.stage_progress)

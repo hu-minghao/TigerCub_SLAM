@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "tiger_vslam/feature_history.h"
+#include "tiger_vslam/prior_map.h"
 
 namespace keyframe {
 struct TrajectoryErrorSummary {
@@ -92,6 +93,12 @@ struct RuntimeGlobalPoint {
   bool coasting = false;
   CameraPose enu_from_odom;
 };
+struct RuntimePriorPoint {
+  int frame;
+  uint64_t epoch;
+  Vector3 position;
+  bool coasting;
+};
 struct RuntimeReceiverQuality {
   int satellites = 0;
   double position_accuracy_m = 0.;
@@ -136,6 +143,8 @@ struct RuntimeSnapshot {
   bool live_vi_map = false;
   std::optional<GlobalPose> global_pose = std::nullopt;
   std::shared_ptr<const std::vector<RuntimeGlobalPoint>> global_track;
+  std::optional<CameraPose> scene_from_prior;
+  std::vector<RuntimePriorPoint> prior_track;
   std::shared_ptr<const RuntimeGnssInput> gnss_input;
   std::shared_ptr<const std::vector<RuntimeGnssPoint>> gnss_track;
   CameraPose body_from_cam0{};
@@ -174,7 +183,8 @@ class RuntimeRecorder {
                       const std::optional<GlobalPose>& global = {},
                       const std::optional<CameraPose>& body_from_cam0 = {},
                       double map_meters_per_unit = 1.,
-                      const std::shared_ptr<const ViMapUpdate>& vi_map = {});
+                      const std::shared_ptr<const ViMapUpdate>& vi_map = {},
+                      const std::shared_ptr<const PriorMapPose>& prior = {});
   void RecordGnssInput(GnssEpoch epoch, const GnssSettings& settings);
   void OpenReceiverLog(const std::filesystem::path& path);
   std::shared_ptr<RuntimeSnapshot> Frame(DisplayFrame frame);
@@ -235,6 +245,8 @@ class RuntimeRecorder {
   std::vector<GlobalCamera> global_cameras_;
   std::vector<PlotSample> global_ate_history_;
   std::vector<RuntimeGlobalPoint> global_track_;
+  std::optional<CameraPose> scene_from_prior_;
+  std::vector<RuntimePriorPoint> prior_track_;
   std::shared_ptr<const RuntimeGnssInput> gnss_input_;
   struct ReceiverLog;
   std::unique_ptr<ReceiverLog> receiver_log_;

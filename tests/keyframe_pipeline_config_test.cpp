@@ -68,6 +68,27 @@ int main(int argc, char** argv) {
     Check(!std::filesystem::exists(output), "rejection output must not exist");
     Cli({"tiger_vslam", "--lk-orb-threshold", "257"},
         "--lk-orb-threshold must be between 0 and 256");
+    Cli({"tiger_vslam", "--vi-map", "one", "--vi-map", "two"},
+        "Specify --vi-map only once");
+    Cli({"tiger_vslam", "--vi-map-readonly"}, "requires --vi-map");
+    Cli({"tiger_vslam", "--vi-map-xfeat", "a.onnx"}, "requires --vi-map");
+    Cli({"tiger_vslam", "--vi-map-full-search"}, "requires --vi-map");
+    Cli({"tiger_vslam", "--vi-map-l3", "auto"}, "requires --vi-map");
+    Cli({"tiger_vslam", "--vi-map-l3", "off"}, "requires --vi-map");
+    Cli({"tiger_vslam", "--vi-map-l3", "force"}, "Expected --vi-map-l3 auto or off");
+    Cli({"tiger_vslam", "--vi-map-l3", "off", "--vi-map-l3", "auto"},
+        "Specify --vi-map-l3 only once");
+    Cli({"tiger_vslam", "--vi-map-fast-match"}, "requires --vi-map");
+    Cli({"tiger_vslam", "--vi-map", "a.vimap", "--vi-map-fast-match"},
+        "requires --vi-map-lighterglue");
+    Cli({"tiger_vslam", "--vi-map-lighterglue", "glue.onnx"}, "requires --vi-map");
+    Cli({"tiger_vslam", "--vi-map", "a.vimap", "--vi-map-lighterglue", "glue.onnx"},
+        "requires --vi-map-xfeat");
+    Cli({"tiger_vslam", "--vi-map", "a.vimap", "--vi-map-lighterglue", "glue.onnx",
+         "--vi-map-lighterglue", "other.onnx"}, "Specify --vi-map-lighterglue only once");
+    Cli({"tiger_vslam", "--vi-map", "site.bin"}, "requires live VISLAM");
+    Cli({"tiger_vslam", "--vislam", "--vi-map", "site.bin", "--save-map"},
+        "requires live VISLAM");
     StereoConfig vi;
     vi.vi_relative_covariance = true;
     Reject([&] { ValidateStereoPipelineConfig(vi); }, "requires online VISLAM");

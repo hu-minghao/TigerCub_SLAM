@@ -126,6 +126,18 @@ struct StereoConfig {
   bool dense_local_adjustment = false;
   bool save_map = false;
   bool save_long_term_map = false;
+  // Metric, gravity-aligned place map. The existing visual archives use
+  // different coordinate frames and cannot be opened through this path.
+  std::filesystem::path vi_map, vi_map_xfeat, vi_map_retrieval, vi_map_lighterglue;
+  std::optional<double> vi_map_hz;
+  bool vi_map_readonly = false;
+  bool vi_map_full_search = false;
+  bool vi_map_fast_match = false;
+  std::optional<bool> vi_map_l3;
+  bool ViMapSubmaps() const { return !vi_map.empty() && vi_map_l3.value_or(true); }
+  double ViMapQueryHz() const {
+    return vi_map_hz.value_or(vi_map_retrieval.empty() && vi_map_lighterglue.empty() ? 4. : 1.);
+  }
   bool anchor_tracking = true;
   bool temporal_orb_check = false;
   int temporal_orb_max_hamming = kDefaultTemporalOrbHamming;
@@ -188,7 +200,8 @@ struct StereoConfig {
   bool deterministic_vi_replay = false;
   bool UsesGravityOdometry() const {
     return monocular || (online_vislam && (multiview_odometry ||
-                            gravity_aligned_odometry || gnss_mode != GnssMode::kOff));
+                            gravity_aligned_odometry || !vi_map.empty() ||
+                            gnss_mode != GnssMode::kOff));
   }
   double vislam_solve_budget_ms = 0;
   double image_rate_hz = 0;  // Average input rate cap on camera timestamps. 0 keeps all frames.

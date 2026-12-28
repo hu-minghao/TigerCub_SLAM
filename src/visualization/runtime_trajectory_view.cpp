@@ -523,6 +523,8 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     return middle + QPointF(local.x() * scale_, -local.y() * scale_) + pan_;
   };
   const bool geo = GlobalScene();
+  const auto* prior = snapshot_ && snapshot_->online_pose
+                          ? snapshot_->online_pose->prior_map.get() : nullptr;
   const QPointF origin = project_world(Vector3::Zero());
   const auto east = project_world(Vector3::UnitX()) - origin;
   const auto north = project_world(Vector3::UnitY()) - origin;
@@ -544,6 +546,14 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
     grid_label = !geo ? "GVINS 等待对齐"
                       : QString("ENU · %1 m / 格").arg(grid_step);
     if (geo && ground_visible_) grid_label += " · " + ground_->Status();
+  }
+  if (prior) {
+    using State = PriorMapPose::State;
+    const QString state = prior->state == State::kTracking ? "已定位" :
+                          prior->state == State::kCoasting ? "短时推算" :
+                          prior->state == State::kExpired ? "等待重定位" :
+                          prior->state == State::kConfirming ? "多帧确认中" : "正在搜索";
+    grid_label = QString("先验 v%1 · %2 · %3").arg(prior->revision).arg(state).arg(grid_label);
   }
   const QRect grid_header(102, 10, std::max(0, fit_button_->x() - 112), 24);
   p.drawText(grid_header, Qt::AlignRight | Qt::AlignVCenter,
@@ -567,6 +577,16 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
   // Sparse display copy only. Fit uses the trajectory, so distant landmarks
   // cannot shrink the useful scene to a dot.
   if (map_) {
+    if (prior && prior->landmarks && snapshot_->scene_from_prior) {
+      QPolygonF cloud;
+      cloud.reserve(static_cast<int>(prior->landmarks->size()));
+      for (const auto& position : *prior->landmarks) {
+        const auto px = project_world(snapshot_->scene_from_prior->Transform(position));
+        if (QRectF(scene).contains(px)) cloud.append(px);
+      }
+      p.setPen(QPen(QColor(171,151,255,155), 1.8));
+      p.drawPoints(cloud);
+    }
     const auto transform = geo ? GeoFromVisual(*snapshot_)
                                : GeoAlignment{Matrix3::Identity(), Vector3::Zero(), 1.};
     // A state/observation pair has identical styling throughout one paint.
@@ -631,6 +651,21 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
       path.Append(project_world(pose.pose.Center()));
     p.setPen(QPen(QColor("#2ee6df"), 2));
     p.drawPath(path.Finish());
+  }
+  const QColor prior_color("#c8acff");
+  if (prior && !snapshot_->prior_track.empty()) {
+    const RuntimePriorPoint* previous = nullptr;
+    for (const auto& sample : snapshot_->prior_track) {
+      if (previous && previous->epoch == sample.epoch && previous->frame+1 == sample.frame) {
+        p.setPen(QPen(prior_color, 2.1, sample.coasting ? Qt::DotLine : Qt::SolidLine));
+        p.drawLine(project_world(previous->position),project_world(sample.position));
+      }
+      previous = &sample;
+    }
+    if (prior->valid()) {
+      p.setPen(QPen(prior_color,2));
+      p.drawEllipse(project_world(snapshot_->prior_track.back().position),5.,5.);
+    }
   }
   const auto keyframes = [&] {
     p.setPen(Qt::NoPen);
@@ -877,6 +912,7 @@ void TrajectoryView::paintEvent(QPaintEvent*) {
   if (associations_visible_ && !snapshot_->associations.keyframe_edges.empty())
     legend.push_back({"共视", QColor("#4da3ff")});
   if (map_from_body) legend.push_back({imu_label_, imu_color, Qt::DashLine});
+  if (prior && !snapshot_->prior_track.empty()) legend.push_back({"先验定位", prior_color});
   if (show_gnss) legend.push_back({"原始 GNSS", input_color, Qt::DashLine});
   if (geo && global_visible_) {
     if (has_coast) legend.push_back({"断星推算", coast_color, Qt::DashLine});

@@ -14,6 +14,8 @@
 #include <utility>
 
 #include "tiger_vslam/runtime_cancellation.h"
+#include "tiger_vslam/prior_map.h"
+#include "../map/vi_map_session.h"
 
 namespace keyframe {
 namespace {
@@ -129,6 +131,13 @@ void LogPose(RunLogger& logger, const StereoFrame& frame,
        << " timestamp_ns=" << pose.timestamp_ns << " tracking=" << frame.status
        << " map_xyz_m=[" << pose.map_from_body.translation.transpose()
        << "] map_qxyzw=[" << rotation.coeffs().transpose() << ']';
+  if (const auto& prior = pose.prior_map) {
+    line << " prior=" << prior->name() << " prior_revision=" << prior->revision;
+    if (prior->valid())
+      line << " prior_xyz_m=[" << prior->map_from_body.translation.transpose()
+           << "] prior_qxyzw=[" << Eigen::Quaterniond(prior->map_from_body.rotation).coeffs().transpose()
+           << "] prior_inliers=" << prior->inliers;
+  }
   logger.Write(LogLevel::kInfo, line.str());
 }
 
@@ -184,6 +193,7 @@ void RunLoggedStereo(const StereoSequence* sequence,
                      const std::filesystem::path& output,
                      const StereoConfig& config, LogLevel log_level,
                      int pose_every, PipelineHooks hooks) {
+  prior::CheckPath(config, output);
   const auto run = [&] {
     // GUI sequences may also carry a dataset directory for ground truth.
     // Only the VI backend consumes it as an IMU source.

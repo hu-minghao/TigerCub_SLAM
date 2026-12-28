@@ -38,6 +38,20 @@ add_library(tiger_vslam_stereo STATIC
   include/tiger_vslam/keyframe_lifecycle.h
   src/map/long_term_map.cpp
   src/map/long_term_map_runtime.cpp
+  src/map/vi_map_features.cpp
+  src/map/vi_map_lighterglue.cpp
+  src/map/vi_map_archive.cpp
+  src/map/vi_map_triangulation.cpp
+  src/map/vi_map_geometry.cpp
+  src/map/vi_map_sequence.cpp
+  src/map/vi_map_submap.cpp
+  src/map/vi_map_submap_ba.cpp
+  src/map/vi_map_submap_consensus.cpp
+  src/map/vi_map_search.cpp
+  src/map/vi_map_ambiguity.cpp
+  src/map/vi_map_fusion.cpp
+  src/map/vi_map_update.cpp
+  src/map/vi_map_session.cpp
   include/tiger_vslam/long_term_map.h
   src/local_mapping/keyframe_neighborhood.cpp
   src/local_mapping/local_ba_neighborhood.cpp
@@ -226,8 +240,22 @@ add_library(tiger_vslam_stereo STATIC
 target_link_libraries(tiger_vslam_stereo
   PUBLIC tiger_vslam_options tiger_vslam_ceres Threads::Threads
          opencv_core opencv_imgproc opencv_imgcodecs opencv_features2d opencv_calib3d opencv_video
-  PRIVATE yaml-cpp)
+  PRIVATE yaml-cpp opencv_flann)
 target_include_directories(tiger_vslam_stereo SYSTEM PUBLIC ${OpenCV_INCLUDE_DIRS})
+set(TIGER_MAP_ONNX_ENABLED OFF)
+if(VSLAM_ONNXRUNTIME_ROOT)
+  unset(TIGER_MAP_ONNX_LIBRARY CACHE)
+  find_library(TIGER_MAP_ONNX_LIBRARY onnxruntime PATHS "${VSLAM_ONNXRUNTIME_ROOT}/lib" NO_DEFAULT_PATH)
+  if(NOT TIGER_MAP_ONNX_LIBRARY OR NOT EXISTS "${VSLAM_ONNXRUNTIME_ROOT}/include/onnxruntime_cxx_api.h")
+    message(FATAL_ERROR "VSLAM_ONNXRUNTIME_ROOT must contain include/ and lib/ from ONNX Runtime")
+  endif()
+  set_source_files_properties(src/map/vi_map_features.cpp src/map/vi_map_lighterglue.cpp PROPERTIES
+    COMPILE_DEFINITIONS TIGER_MAP_ONNX=1
+    COMPILE_OPTIONS "-isystem;${VSLAM_ONNXRUNTIME_ROOT}/include")
+  set(TIGER_MAP_ONNX_ENABLED ON)
+  target_link_libraries(tiger_vslam_stereo PRIVATE
+    "$<BUILD_INTERFACE:${TIGER_MAP_ONNX_LIBRARY}>" "$<INSTALL_INTERFACE:TigerVSLAM::onnxruntime>")
+endif()
 if(fbow_FOUND AND TARGET fbow::fbow)
   target_link_libraries(tiger_vslam_stereo PRIVATE fbow::fbow)
   target_compile_definitions(tiger_vslam_stereo PRIVATE KEYFRAME_WITH_FBOW=1)

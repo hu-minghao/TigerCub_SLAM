@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "../map/vi_map_session.h"
 #include "tiger_vslam/gnss_replay.h"
 #include "tiger_vslam/local_ba_neighborhood.h"
 #include "tiger_vslam/observation_contract.h"
@@ -113,6 +114,15 @@ int RunEuroc(int argc, char** argv) {
              "  --estimate-gnss-extrinsic | --fixed-gnss-extrinsic  Override antenna lever arm estimation\n"
              "  --gnss-map auto|osm|offline|FILE   GUI ground map (auto uses online tiles if missing)\n"
              "  --check-config  Validate options and backend YAML without starting playback\n"
+             "  --vi-map FILE  Create or reuse a metric VI map and update it on success\n"
+             "  --vi-map-readonly  Localize against an existing VI map without writing it\n"
+             "  --vi-map-xfeat FILE  Use XFeat ONNX features for the VI map\n"
+             "  --vi-map-retrieval FILE  Add a whole-image ONNX descriptor to the VI map\n"
+             "  --vi-map-lighterglue FILE  Retry difficult XFeat matches with LighterGlue ONNX\n"
+             "  --vi-map-fast-match  Reduce LighterGlue input and try one more view on failure\n"
+             "  --vi-map-full-search  Disable the projected local search shortcut\n"
+             "  --vi-map-l3 auto|off  Recover weak queries with 3D submap alignment (default auto)\n"
+             "  --vi-map-hz RATE  Limit queries to 1-10 Hz (1 with retrieval or LighterGlue, else 4)\n"
              "  --calibration FILE --left-dir DIR --right-dir DIR "
              "(--timestamps CSV | --fps FPS) --output DIR\n"
              "  --imu-root DIR  Folder VISLAM with --timestamps and DIR/imu0/{sensor.yaml,data.csv}\n"
@@ -319,6 +329,33 @@ int RunEuroc(int argc, char** argv) {
       // Compatibility with scripts that explicitly disabled final BA.
     } else if (arg == "--dense-local-ba")
       config.dense_local_adjustment = true;
+    else if (arg == "--vi-map" || arg == "--vi-map-xfeat" || arg == "--vi-map-retrieval" ||
+             arg == "--vi-map-lighterglue") {
+      auto& path = arg == "--vi-map" ? config.vi_map :
+                   arg == "--vi-map-xfeat" ? config.vi_map_xfeat :
+                   arg == "--vi-map-lighterglue" ? config.vi_map_lighterglue :
+                   config.vi_map_retrieval;
+      if (!path.empty()) throw std::invalid_argument("Specify " + arg + " only once");
+      path = value();
+      if (path.empty()) throw std::invalid_argument(arg + " requires a file");
+    } else if (arg == "--vi-map-l3") {
+      if (config.vi_map_l3) throw std::invalid_argument("Specify --vi-map-l3 only once");
+      const auto mode = value();
+      if (mode != "auto" && mode != "off")
+        throw std::invalid_argument("Expected --vi-map-l3 auto or off");
+      config.vi_map_l3 = mode == "auto";
+    } else if (arg == "--vi-map-hz") {
+      if (config.vi_map_hz) throw std::invalid_argument("Specify --vi-map-hz only once");
+      const auto rate = value();
+      size_t end = 0;
+      config.vi_map_hz = std::stod(rate, &end);
+      if (end != rate.size()) throw std::invalid_argument("Invalid --vi-map-hz");
+    } else if (arg == "--vi-map-readonly")
+      config.vi_map_readonly = true;
+    else if (arg == "--vi-map-fast-match")
+      config.vi_map_fast_match = true;
+    else if (arg == "--vi-map-full-search")
+      config.vi_map_full_search = true;
     else if (arg == "--save-map")
       config.save_map = true;
     else if (arg == "--save-long-term-map")
@@ -655,6 +692,7 @@ int RunEuroc(int argc, char** argv) {
   const char* opencl_runtime =
       ConfigureOpenClRuntime(config, offline_imu, check_config);
   if (check_config) {
+    prior::CheckInputs(config, output);
     GnssSettings receiver;
     if (config.gnss_mode != GnssMode::kOff)
       receiver = GnssReplay::Check(
@@ -702,6 +740,15 @@ int RunEuroc(int argc, char** argv) {
               << " mono_map_matching=" << (config.MonoMapMatching() ? "true" : "false")
               << " spatial_keyframes=" << (config.SpatialKeyframes() ? "true" : "false")
               << " opencv_opencl_runtime=" << opencl_runtime
+              << " vi_map=" << (config.vi_map.empty() ? "off" :
+                                      config.vi_map_readonly ? "readonly" : "update")
+              << " vi_map_features=" << (config.vi_map_xfeat.empty() ? "orb" : "xfeat")
+              << " vi_map_retrieval=" << (config.vi_map_retrieval.empty() ? "off" : "onnx")
+              << " vi_map_matcher=" << (config.vi_map_lighterglue.empty() ? "mutual" : "lighterglue")
+              << " vi_map_fast_match=" << (config.vi_map_fast_match ? "on" : "off")
+              << " vi_map_search=" << (config.vi_map_full_search ? "full" : "adaptive")
+              << " vi_map_l3=" << (config.ViMapSubmaps() ? "auto" : "off")
+              << " vi_map_hz=" << (config.vi_map.empty() ? 0. : config.ViMapQueryHz())
               << '\n';
     return 0;
   }

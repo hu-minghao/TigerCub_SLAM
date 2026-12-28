@@ -343,6 +343,22 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
 
 StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   StereoConfig config = requested;
+  if (config.vi_map.empty() && (config.vi_map_readonly || config.vi_map_full_search ||
+                              config.vi_map_fast_match || config.vi_map_l3 ||
+                              !config.vi_map_xfeat.empty() || !config.vi_map_lighterglue.empty() ||
+                              !config.vi_map_retrieval.empty() || config.vi_map_hz))
+    throw std::invalid_argument("VI map option requires --vi-map");
+  if (config.vi_map_fast_match && config.vi_map_lighterglue.empty())
+    throw std::invalid_argument("--vi-map-fast-match requires --vi-map-lighterglue");
+  if (!config.vi_map_lighterglue.empty() && config.vi_map_xfeat.empty())
+    throw std::invalid_argument("--vi-map-lighterglue requires --vi-map-xfeat");
+  if (!(config.ViMapQueryHz() >= 1. && config.ViMapQueryHz() <= 10.))
+    throw std::invalid_argument("VI map query rate must be between 1 and 10 Hz");
+  if (!config.vi_map.empty() &&
+      (!config.online_vislam || !IsLiveStereoMapping(config) ||
+       !config.long_term_fallback_input.empty() || config.save_map ||
+       config.save_long_term_map))
+    throw std::invalid_argument("--vi-map requires live VISLAM without a legacy archive");
   if (config.gnss_mode != GnssMode::kOff &&
       (!config.online_vislam || !IsLiveStereoMapping(config)))
     throw std::invalid_argument("GNSS requires online metric VI odometry");
@@ -527,7 +543,7 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
         config.cross_keyframe_landmarks.value_or(false))
       throw std::invalid_argument(
           "Monocular mapping requires live input and options without stereo "
-          "measurements, standalone inertial processing or map persistence");
+          "measurements, standalone inertial processing or legacy map persistence");
     config.anchor_tracking = false;
     config.local_map_tracking = false;
   }

@@ -12,6 +12,7 @@
 
 #include "tiger_vslam/async_loop_session.h"
 #include "../frontend/vi_motion_support.h"
+#include "../map/vi_map_session.h"
 #include "tiger_vslam/bundle_worker.h"
 #include "tiger_vslam/cross_keyframe_landmarks.h"
 #include "tiger_vslam/euroc_keyframe_mapping.h"
@@ -59,9 +60,16 @@ static void ProcessStereo(const StereoSequence& source,
                           const PipelineHooks& hooks) {
   using Stage = FrontendStage;
   const bool raw = config.image_mode == StereoImageMode::kRawModel;
+  prior::CheckPath(config, output);
   cv::setNumThreads(config.cv_threads);
   cv::setRNGSeed(7);
   std::filesystem::create_directories(output);
+  if (!config.vi_map.empty()) {
+    for (const char* name : {"vi_map_poses.csv", "vi_map_final.csv",
+                             "vi_map_queries.csv", "vi_map_checks.csv",
+                             "vi_map_status.json", "vi_map_imu.csv"})
+      std::filesystem::remove(output / name);
+  }
   {
     std::ofstream pending(output / "run.json");
     if (!pending) throw std::runtime_error("Cannot write run manifest");
@@ -131,6 +139,10 @@ static void ProcessStereo(const StereoSequence& source,
     }
   }
   const StereoSequence& reader = corrected ? *corrected : input;
+  std::unique_ptr<prior::Session> prior_session;
+  if (!config.vi_map.empty()) {
+    prior_session = std::make_unique<prior::Session>(reader, config, output, hooks.offline_imu);
+  }
   auto geometry = std::make_shared<const StereoObservationGeometry>(
       reader.camera(), reader.physicalModel(), reader.model(),
       reader.leftGeometry(), reader.rightGeometry());
@@ -289,7 +301,7 @@ static void ProcessStereo(const StereoSequence& source,
         config.gnss_mode, hooks.gnss_input, config.estimate_gnss_extrinsic);
   if (config.online_vislam)
     vislam = std::make_unique<OnlineVislam>(dataset, output, factory,
-                                             config, hooks.imu_odometry, &reader);
+        config, prior_session ? prior_session->Subscriber(hooks) : hooks.imu_odometry, &reader);
   if (config.gnss_joint_viba && gnss && vislam) gnss->EnableJoint();
   FrameTracker tracker(reader.camera(), config, &feature_pool, raw_context,
                        factory, gyro);
@@ -1058,6 +1070,7 @@ static void ProcessStereo(const StereoSequence& source,
     const bool flow_reused = ahead_flow && ahead_flow->reused;
     ahead_flow.reset();
     double solve_ms = 0, install_ms = 0, history_age = 0, overlap_ms = 0;
+    std::shared_ptr<const prior::SubmapSnapshot> prior_snapshot;
     if (commit_result &&
         std::holds_alternative<VislamPreparedResult>(*commit_result)) {
       const auto prepared = std::get<VislamPreparedResult>(*commit_result);
@@ -1106,6 +1119,10 @@ static void ProcessStereo(const StereoSequence& source,
           id, request_id, [&](LocalMappingBackend& backend) {
             auto context = make_updates(backend);
             mapping_worker.CompleteVislamFrame(context, images);
+            if (prior_session && config.ViMapSubmaps())
+              prior_snapshot = prior_session->CaptureLocal(
+                  backend, id, reader.timestamps()[id],
+                  config.monocular ? vislam->Scale() : 1., vislam->OdometrySegment());
             RefreshBackendLoad(context, id, "after_update");
             if (config.profile_frontend && config.historical_ba) {
               const auto load = context.local_ba->Load();
@@ -1266,7 +1283,7 @@ static void ProcessStereo(const StereoSequence& source,
           metric, result.odometry_pose, body_from_camera,
           result.token, vislam->Loops() ? vislam->Loops()->Statistics().epoch
                                         : result.correction.epoch);
-      if ((config.monocular || config.multiview_odometry) && !gnss) {
+      if ((config.monocular || config.multiview_odometry || prior_session) && !gnss) {
         // With detection disabled the global frame is the odometry frame.
         // Keep the same outputs and visualizer for paired comparisons.
         auto update = vislam->Loops() ? vislam->Loops()->MapUpdate() : ViMapUpdate{};
@@ -1280,6 +1297,14 @@ static void ProcessStereo(const StereoSequence& source,
     }
     diagnostics.online_pose = std::move(result.online_pose);
     measure(Stage::kHooksOutput, [&] {
+      if (prior_session && diagnostics.online_pose) {
+        prior_session->Advance(images, result.committed.status == "tracking",
+                               vislam->BodyFromCamera(), vislam->CameraOffsetNs(),
+                               vislam->OdometrySegment(), *diagnostics.online_pose,
+                               std::move(prior_snapshot));
+        if (hooks.prior_pose && diagnostics.online_pose->prior_map)
+          hooks.prior_pose(*diagnostics.online_pose->prior_map);
+      }
       if (gnss && !diagnostics.online_pose && hooks.gnss_input)
         gnss->ObserveBeforeStart(result.committed.timestamp);
       if (gnss && diagnostics.online_pose) {
@@ -1374,6 +1399,7 @@ static void ProcessStereo(const StereoSequence& source,
     (void)mapping_worker.Submit(AsyncFrameMessage{id, frontend_total_ms});
   }
   if (vislam) vislam->StopPlayback();
+  if (prior_session) prior_session->Drain();
   if (gnss) gnss->Finish();
   finish_progress();
   if (waits.is_open()) {
@@ -1426,7 +1452,8 @@ static void ProcessStereo(const StereoSequence& source,
                          vislam ? vislam->Scale() : 1.,
                          vislam ? vislam->FinalSeed() : nullptr,
                          vislam && vislam->Loops()
-                             ? &vislam->Loops()->Statistics() : nullptr});
+                             ? &vislam->Loops()->Statistics() : nullptr,
+                         prior_session.get()});
   });
 }
 

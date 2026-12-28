@@ -61,6 +61,15 @@ vslam_test(extra_keyframe_lifecycle_test keyframe_lifecycle_test.cpp tiger_vslam
 add_test(NAME extra_keyframe_lifecycle COMMAND extra_keyframe_lifecycle_test "${test_output}/keyframe_lifecycle")
 vslam_test(extra_long_term_map_test keyframe_long_term_map_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_long_term_map COMMAND extra_long_term_map_test "${test_output}/long_term_map")
+vslam_test(extra_vi_submap_test vi_submap_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_vi_submap COMMAND extra_vi_submap_test)
+vslam_test(extra_vi_place_map_test vi_place_map_test.cpp tiger_vslam_stereo)
+add_test(NAME extra_vi_place_map COMMAND extra_vi_place_map_test "${test_output}/vi_place_map")
+foreach(vi_benchmark vi_map_recall vi_map_profile)
+  add_executable(${vi_benchmark} EXCLUDE_FROM_ALL ${vi_benchmark}.cpp)
+  target_link_libraries(${vi_benchmark} PRIVATE tiger_vslam_stereo)
+  set_target_properties(${vi_benchmark} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test_bins")
+endforeach()
 vslam_test(extra_local_mapping_messages_test keyframe_local_mapping_messages_test.cpp tiger_vslam_stereo)
 add_test(NAME extra_local_mapping_messages COMMAND extra_local_mapping_messages_test)
 vslam_test(extra_tracking_budget_test keyframe_tracking_budget_test.cpp tiger_vslam_stereo)
@@ -161,6 +170,8 @@ add_test(NAME extra_fisheye_rig COMMAND extra_fisheye_rig_test)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME extra_euroc_evaluation COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/euroc_evaluation_test.py")
+add_test(NAME extra_vi_map_evaluation COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/vi_map_evaluation_test.py")
 add_test(NAME extra_worldcode_evaluation COMMAND ${Python3_EXECUTABLE}
   "${PROJECT_SOURCE_DIR}/tests/worldcode_evaluation_test.py")
 add_test(NAME extra_worldcode_mocap COMMAND ${Python3_EXECUTABLE}
@@ -445,6 +456,10 @@ if(VSLAM_TUMVI_MAV0_DIR)
     TIMEOUT 900 LABELS dataset)
 endif()
 if(VSLAM_EUROC_MAV0_DIR)
+  add_test(NAME extra_vi_map_session COMMAND ${Python3_EXECUTABLE}
+    "${PROJECT_SOURCE_DIR}/tests/vi_map_session_test.py"
+    $<TARGET_FILE:tiger_vslam> "${VSLAM_EUROC_MAV0_DIR}")
+  set_tests_properties(extra_vi_map_session PROPERTIES TIMEOUT 240 LABELS dataset)
   if(VSLAM_ENABLE_FBOW)
     add_test(NAME extra_async_vislam COMMAND ${Python3_EXECUTABLE}
       "${PROJECT_SOURCE_DIR}/tests/async_vislam_test.py"

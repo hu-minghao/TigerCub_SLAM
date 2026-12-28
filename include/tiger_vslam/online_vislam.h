@@ -88,6 +88,7 @@ class OnlineVislam {
                      const cv::Mat& image, StereoFrame& frame);
   double Scale() const;
   int64_t CameraOffsetNs() const;
+  uint64_t OdometrySegment() const;
   CameraPose BodyFromCamera() const;
   // Called once per published exposure. Both camera poses are in metres.
   CameraPose PublishCameraOdometry(int64_t camera_ns,

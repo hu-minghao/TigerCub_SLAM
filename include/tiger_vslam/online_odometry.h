@@ -14,6 +14,7 @@
 namespace keyframe {
 
 struct LocalMapToken;
+struct PriorMapPose;
 
 // First online publication for an image. The transforms map coordinates from
 // the suffix frame to the prefix frame. Body uses the calibrated sensor rig.
@@ -31,6 +32,8 @@ struct OnlinePoseSample {
   // Independent global VI graph. The existing map fields continue to
   // describe the local BA frame, including when GNSS owns the global pose.
   std::shared_ptr<const ViMapUpdate> vi_map;
+  // Only present when loading a prior. Consumers must check valid().
+  std::shared_ptr<const PriorMapPose> prior_map;
 };
 
 OnlinePoseSample MakeOnlinePoseSample(const StereoFrame& frame,

@@ -8,6 +8,7 @@
 #include "tiger_vslam/mapping_correction.h"
 #include "tiger_vslam/online_odometry.h"
 #include "tiger_vslam/online_vislam.h"
+#include "tiger_vslam/prior_map.h"
 #include "tiger_vslam/tracking_result.h"
 
 namespace keyframe {
@@ -110,6 +111,9 @@ struct PipelineHooks {
   GnssInputCallback gnss_input;
   // Image only. A monocular seed search must not publish an unverified pose.
   std::function<void(int, const StereoImages&)> initialization_image;
+  // Separate global fixes. The original VI output frame stays continuous.
+  // The IMU callback uses packet time, the image callback uses camera time.
+  std::function<void(const PriorMapPose&)> prior_pose, prior_imu_odometry;
 };
 // For online VI, imu_root contains imu0/{sensor.yaml,data.csv}. Image
 // timestamps must share the IMU clock up to the configured time offset.

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiger VISLAM · 先验图检索实测</title>
+<style>
+*{box-sizing:border-box}
+body{font:15px/1.55 system-ui,"Noto Sans CJK SC","Microsoft Yahei",sans-serif;color:#16324a;margin:0;background:#f3f6f8}
+main{max-width:1120px;margin:auto;padding:30px 26px}
+header{display:flex;align-items:center;justify-content:space-between;font-size:13px;color:#42617a;font-weight:600}
+a{color:#036467}
+h1{font-size:28px;margin:14px 0 5px;letter-spacing:.01em}
+p{margin:6px 0;color:#4a6173}
+form{margin:22px 0 13px;display:flex;flex-wrap:wrap;gap:14px}
+label{font-size:13px;font-weight:600;flex:auto}
+select,input{display:block;margin-top:5px;font:inherit;color:#17364c;background:white;border-radius:6px;border:1px solid #9bafb8;padding:8px;width:100%;min-height:40px}
+input{max-width:142px}
+select:disabled{color:#7b858a;background:#e9eef1}
+:focus-visible{outline:3px solid #bb681a}
+#best{color:#07534e;border:1px solid #a6d6cc;background:#e2f5ef;padding:14px 16px;border-radius:8px}
+#best b{font-size:17px}
+.panel{overflow:auto;border:1px solid #d6e0e5;border-radius:9px;margin:16px 0 10px;background:white}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:9px 14px;white-space:nowrap}
+th{background:#193850;font-size:13px;color:white;font-weight:500}
+td{border-top:1px solid #e2e9ee}
+td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}
+td:first-child{font-weight:600}
+tr:hover td{background:#f3f7f9}
+tr.exceed{color:#68767e}
+tr.winner td{background:#e8f7f3;font-weight:600;color:#064f4a}
+td.bars,th.bars{width:31%;text-align:left}
+.meter{display:inline-block;width:100%;min-width:120px;background:#e6edf1;border-radius:3px;overflow:hidden;height:10px;}
+.meter span{display:block;background:#4a85a5;height:10px}
+.exceed .meter span{background:#a1adb4}
+.winner .meter span{background:#04796d}
+small{display:block;color:#4c6275;line-height:1.75}
+@media(max-width:640px){main{padding:15px 11px}h1{font-size:23px}th,td{padding:8px}label{min-width:126px}header{font-size:12px}}
+</style>
+<main>
+<header><span>TIGER VISLAM &nbsp; / &nbsp; 2026-12-28</span><span><a href="localization.html">位姿验证</a>　·　<a href="retrieval.csv" download>原始统计 CSV</a></span></header>
+<h1>限定 CPU 耗时，哪组模型能找回更多地点？</h1>
+<p>比较 15 种整图检索配置。每次查询只计算一次描述子。候选命中后，仍需局部匹配、三维几何和时序确认。</p>
+<form id="controls">
+<label>场景<select id="scene">
+<option value="night_right_day_left">夜右 → 日左</option>
+<option value="night_right_day_right">夜右 → 日右</option>
+<option value="day_left_day_right">日左 → 日右</option>
+<option value="tum">Room3 → Room1</option>
+</select></label>
+<label>候选数<select id="rank"><option>1</option><option selected>5</option><option>10</option></select></label>
+<label>序号容差<select id="tol"><option value="2">前后 2 张</option><option value="0">同序号</option></select></label>
+<label>计时口径<select id="time"><option value="p95_ms">P95</option><option value="median_ms">中位数</option></select></label>
+<label>单次预算 (ms)<input type="number" id="budget" value="200" min="0" max="100000" step="1"></label>
+<label>推理引擎<select id="engine"><option value="">全部</option><option>ONNX</option><option>PyTorch</option></select></label>
+</form>
+<div id="best" role="status" aria-live="polite">可直接查看原始统计 CSV。</div>
+<div class="panel">
+<table id="results" aria-label="整图描述子检索比较">
+<thead><tr><th>模型与输入</th><th>引擎</th><th class="bars">候选召回率</th><th>命中</th><th>中位 ms</th><th>P95 ms</th><th>预算</th></tr></thead>
+<tbody id="rows"></tbody>
+</table>
+</div>
+<small id="note"></small>
+<small>同一预算内按命中数排序，同分时按所选耗时从低到高。绿色行表示本次筛选结果，灰色行超出预算。</small>
+<small>本机 i7-11800H，单帧模型提取耗时。不含特征匹配、地图查询、调度和前端。不同引擎的结果不可当作统一后端下的模型速度排名。</small>
+<small>仅用于比较本次数据。更换检索模型须重新生成匹配的地图。若不使用整图网络，仍可用 XFeat 局部描述子索引检索。</small>
+</main>
+<script>
+"use strict";
+var data = [{"method": "boq50", "engine": "PyTorch", "dimensions": 16384, "median_ms": 479.593373, "p95_ms": 540.922724, "gardens_N": 200, "day_left_day_right_tol0_at1": 77, "day_left_day_right_tol0_at5": 193, "day_left_day_right_tol0_at10": 200, "day_left_day_right_tol2_at1": 199, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 89, "night_right_day_right_tol0_at5": 177, "night_right_day_right_tol0_at10": 192, "night_right_day_right_tol2_at1": 184, "night_right_day_right_tol2_at5": 193, "night_right_day_right_tol2_at10": 198, "night_right_day_left_tol0_at1": 64, "night_right_day_left_tol0_at5": 169, "night_right_day_left_tol0_at10": 189, "night_right_day_left_tol2_at1": 166, "night_right_day_left_tol2_at5": 191, "night_right_day_left_tol2_at10": 195, "tum_queries": 126, "tum_possible": 80, "tum_at1": 60, "tum_at5": 77, "tum_at10": 78}, {"method": "boq50-288", "engine": "ONNX", "dimensions": 16384, "median_ms": 176.619934, "p95_ms": 196.706399, "gardens_N": 200, "day_left_day_right_tol0_at1": 82, "day_left_day_right_tol0_at5": 192, "day_left_day_right_tol0_at10": 200, "day_left_day_right_tol2_at1": 199, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 98, "night_right_day_right_tol0_at5": 181, "night_right_day_right_tol0_at10": 194, "night_right_day_right_tol2_at1": 190, "night_right_day_right_tol2_at5": 196, "night_right_day_right_tol2_at10": 198, "night_right_day_left_tol0_at1": 59, "night_right_day_left_tol0_at5": 170, "night_right_day_left_tol0_at10": 188, "night_right_day_left_tol2_at1": 172, "night_right_day_left_tol2_at5": 189, "night_right_day_left_tol2_at10": 196, "tum_queries": 126, "tum_possible": 80, "tum_at1": 60, "tum_at5": 77, "tum_at10": 79}, {"method": "boqdino", "engine": "PyTorch", "dimensions": 12288, "median_ms": 1409.489266, "p95_ms": 1661.250777, "gardens_N": 200, "day_left_day_right_tol0_at1": 69, "day_left_day_right_tol0_at5": 190, "day_left_day_right_tol0_at10": 200, "day_left_day_right_tol2_at1": 192, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 102, "night_right_day_right_tol0_at5": 197, "night_right_day_right_tol0_at10": 200, "night_right_day_right_tol2_at1": 197, "night_right_day_right_tol2_at5": 199, "night_right_day_right_tol2_at10": 200, "night_right_day_left_tol0_at1": 75, "night_right_day_left_tol0_at5": 186, "night_right_day_left_tol0_at10": 200, "night_right_day_left_tol2_at1": 187, "night_right_day_left_tol2_at5": 200, "night_right_day_left_tol2_at10": 200, "tum_queries": 126, "tum_possible": 80, "tum_at1": 53, "tum_at5": 73, "tum_at10": 78}, {"method": "boqdino224", "engine": "ONNX", "dimensions": 12288, "median_ms": 535.774558, "p95_ms": 652.583923, "gardens_N": 200, "day_left_day_right_tol0_at1": 68, "day_left_day_right_tol0_at5": 183, "day_left_day_right_tol0_at10": 200, "day_left_day_right_tol2_at1": 194, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 94, "night_right_day_right_tol0_at5": 195, "night_right_day_right_tol0_at10": 199, "night_right_day_right_tol2_at1": 195, "night_right_day_right_tol2_at5": 199, "night_right_day_right_tol2_at10": 200, "night_right_day_left_tol0_at1": 68, "night_right_day_left_tol0_at5": 188, "night_right_day_left_tol0_at10": 197, "night_right_day_left_tol2_at1": 187, "night_right_day_left_tol2_at5": 200, "night_right_day_left_tol2_at10": 200, "tum_queries": 126, "tum_possible": 80, "tum_at1": 55, "tum_at5": 74, "tum_at10": 77}, {"method": "cosplace18", "engine": "ONNX", "dimensions": 512, "median_ms": 46.706788, "p95_ms": 51.300702, "gardens_N": 200, "day_left_day_right_tol0_at1": 66, "day_left_day_right_tol0_at5": 180, "day_left_day_right_tol0_at10": 199, "day_left_day_right_tol2_at1": 184, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 75, "night_right_day_right_tol0_at5": 172, "night_right_day_right_tol0_at10": 187, "night_right_day_right_tol2_at1": 176, "night_right_day_right_tol2_at5": 199, "night_right_day_right_tol2_at10": 200, "night_right_day_left_tol0_at1": 48, "night_right_day_left_tol0_at5": 153, "night_right_day_left_tol0_at10": 175, "night_right_day_left_tol2_at1": 135, "night_right_day_left_tol2_at5": 185, "night_right_day_left_tol2_at10": 194, "tum_queries": 126, "tum_possible": 80, "tum_at1": 48, "tum_at5": 66, "tum_at10": 69}, {"method": "cosplace50", "engine": "ONNX", "dimensions": 2048, "median_ms": 141.34456, "p95_ms": 155.704554, "gardens_N": 200, "day_left_day_right_tol0_at1": 71, "day_left_day_right_tol0_at5": 182, "day_left_day_right_tol0_at10": 199, "day_left_day_right_tol2_at1": 192, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 70, "night_right_day_right_tol0_at5": 163, "night_right_day_right_tol0_at10": 184, "night_right_day_right_tol2_at1": 165, "night_right_day_right_tol2_at5": 191, "night_right_day_right_tol2_at10": 195, "night_right_day_left_tol0_at1": 57, "night_right_day_left_tol0_at5": 153, "night_right_day_left_tol0_at10": 174, "night_right_day_left_tol2_at1": 154, "night_right_day_left_tol2_at5": 181, "night_right_day_left_tol2_at10": 189, "tum_queries": 126, "tum_possible": 80, "tum_at1": 40, "tum_at5": 62, "tum_at10": 68}, {"method": "dino-s", "engine": "PyTorch", "dimensions": 384, "median_ms": 455.628341, "p95_ms": 552.504747, "gardens_N": 200, "day_left_day_right_tol0_at1": 55, "day_left_day_right_tol0_at5": 163, "day_left_day_right_tol0_at10": 189, "day_left_day_right_tol2_at1": 169, "day_left_day_right_tol2_at5": 199, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 51, "night_right_day_right_tol0_at5": 142, "night_right_day_right_tol0_at10": 177, "night_right_day_right_tol2_at1": 144, "night_right_day_right_tol2_at5": 192, "night_right_day_right_tol2_at10": 197, "night_right_day_left_tol0_at1": 43, "night_right_day_left_tol0_at5": 123, "night_right_day_left_tol0_at10": 164, "night_right_day_left_tol2_at1": 137, "night_right_day_left_tol2_at5": 182, "night_right_day_left_tol2_at10": 191, "tum_queries": 126, "tum_possible": 80, "tum_at1": 50, "tum_at5": 64, "tum_at10": 70}, {"method": "eigenplaces18", "engine": "ONNX", "dimensions": 512, "median_ms": 46.186362, "p95_ms": 47.561394, "gardens_N": 200, "day_left_day_right_tol0_at1": 76, "day_left_day_right_tol0_at5": 184, "day_left_day_right_tol0_at10": 199, "day_left_day_right_tol2_at1": 191, "day_left_day_right_tol2_at5": 199, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 78, "night_right_day_right_tol0_at5": 164, "night_right_day_right_tol0_at10": 185, "night_right_day_right_tol2_at1": 168, "night_right_day_right_tol2_at5": 191, "night_right_day_right_tol2_at10": 198, "night_right_day_left_tol0_at1": 49, "night_right_day_left_tol0_at5": 144, "night_right_day_left_tol0_at10": 174, "night_right_day_left_tol2_at1": 144, "night_right_day_left_tol2_at5": 183, "night_right_day_left_tol2_at10": 191, "tum_queries": 126, "tum_possible": 80, "tum_at1": 51, "tum_at5": 69, "tum_at10": 70}, {"method": "eigenplaces18-160", "engine": "ONNX", "dimensions": 512, "median_ms": 19.312518, "p95_ms": 22.694465, "gardens_N": 200, "day_left_day_right_tol0_at1": 68, "day_left_day_right_tol0_at5": 162, "day_left_day_right_tol0_at10": 188, "day_left_day_right_tol2_at1": 170, "day_left_day_right_tol2_at5": 198, "day_left_day_right_tol2_at10": 199, "night_right_day_right_tol0_at1": 55, "night_right_day_right_tol0_at5": 132, "night_right_day_right_tol0_at10": 153, "night_right_day_right_tol2_at1": 127, "night_right_day_right_tol2_at5": 172, "night_right_day_right_tol2_at10": 181, "night_right_day_left_tol0_at1": 36, "night_right_day_left_tol0_at5": 101, "night_right_day_left_tol0_at10": 139, "night_right_day_left_tol2_at1": 109, "night_right_day_left_tol2_at5": 151, "night_right_day_left_tol2_at10": 172, "tum_queries": 126, "tum_possible": 80, "tum_at1": 42, "tum_at5": 60, "tum_at10": 68}, {"method": "eigenplaces18-224", "engine": "ONNX", "dimensions": 512, "median_ms": 34.7424, "p95_ms": 38.291583, "gardens_N": 200, "day_left_day_right_tol0_at1": 68, "day_left_day_right_tol0_at5": 182, "day_left_day_right_tol0_at10": 198, "day_left_day_right_tol2_at1": 184, "day_left_day_right_tol2_at5": 199, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 57, "night_right_day_right_tol0_at5": 155, "night_right_day_right_tol0_at10": 181, "night_right_day_right_tol2_at1": 154, "night_right_day_right_tol2_at5": 186, "night_right_day_right_tol2_at10": 195, "night_right_day_left_tol0_at1": 39, "night_right_day_left_tol0_at5": 119, "night_right_day_left_tol0_at10": 158, "night_right_day_left_tol2_at1": 129, "night_right_day_left_tol2_at5": 166, "night_right_day_left_tol2_at10": 181, "tum_queries": 126, "tum_possible": 80, "tum_at1": 48, "tum_at5": 67, "tum_at10": 69}, {"method": "eigenplaces50", "engine": "ONNX", "dimensions": 2048, "median_ms": 132.867437, "p95_ms": 142.958864, "gardens_N": 200, "day_left_day_right_tol0_at1": 72, "day_left_day_right_tol0_at5": 190, "day_left_day_right_tol0_at10": 200, "day_left_day_right_tol2_at1": 194, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 80, "night_right_day_right_tol0_at5": 166, "night_right_day_right_tol0_at10": 180, "night_right_day_right_tol2_at1": 162, "night_right_day_right_tol2_at5": 185, "night_right_day_right_tol2_at10": 194, "night_right_day_left_tol0_at1": 52, "night_right_day_left_tol0_at5": 153, "night_right_day_left_tol0_at10": 173, "night_right_day_left_tol2_at1": 149, "night_right_day_left_tol2_at5": 180, "night_right_day_left_tol2_at10": 192, "tum_queries": 126, "tum_possible": 80, "tum_at1": 47, "tum_at5": 68, "tum_at10": 71}, {"method": "hfnet", "engine": "ONNX", "dimensions": 4096, "median_ms": 93.488349, "p95_ms": 128.036124, "gardens_N": 200, "day_left_day_right_tol0_at1": 82, "day_left_day_right_tol0_at5": 184, "day_left_day_right_tol0_at10": 197, "day_left_day_right_tol2_at1": 190, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 58, "night_right_day_right_tol0_at5": 145, "night_right_day_right_tol0_at10": 166, "night_right_day_right_tol2_at1": 144, "night_right_day_right_tol2_at5": 175, "night_right_day_right_tol2_at10": 188, "night_right_day_left_tol0_at1": 37, "night_right_day_left_tol0_at5": 118, "night_right_day_left_tol0_at10": 148, "night_right_day_left_tol2_at1": 120, "night_right_day_left_tol2_at5": 159, "night_right_day_left_tol2_at10": 180, "tum_queries": 126, "tum_possible": 80, "tum_at1": 60, "tum_at5": 73, "tum_at10": 79}, {"method": "megaloc", "engine": "PyTorch", "dimensions": 8448, "median_ms": 1235.398134, "p95_ms": 1477.733925, "gardens_N": 200, "day_left_day_right_tol0_at1": 67, "day_left_day_right_tol0_at5": 188, "day_left_day_right_tol0_at10": 200, "day_left_day_right_tol2_at1": 186, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 80, "night_right_day_right_tol0_at5": 188, "night_right_day_right_tol0_at10": 200, "night_right_day_right_tol2_at1": 190, "night_right_day_right_tol2_at5": 200, "night_right_day_right_tol2_at10": 200, "night_right_day_left_tol0_at1": 57, "night_right_day_left_tol0_at5": 169, "night_right_day_left_tol0_at10": 195, "night_right_day_left_tol2_at1": 175, "night_right_day_left_tol2_at5": 198, "night_right_day_left_tol2_at10": 200, "tum_queries": 126, "tum_possible": 80, "tum_at1": 53, "tum_at5": 75, "tum_at10": 78}, {"method": "salad", "engine": "PyTorch", "dimensions": 8448, "median_ms": 1221.972302, "p95_ms": 1464.989421, "gardens_N": 200, "day_left_day_right_tol0_at1": 69, "day_left_day_right_tol0_at5": 192, "day_left_day_right_tol0_at10": 200, "day_left_day_right_tol2_at1": 192, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 92, "night_right_day_right_tol0_at5": 192, "night_right_day_right_tol0_at10": 200, "night_right_day_right_tol2_at1": 191, "night_right_day_right_tol2_at5": 199, "night_right_day_right_tol2_at10": 200, "night_right_day_left_tol0_at1": 65, "night_right_day_left_tol0_at5": 174, "night_right_day_left_tol0_at10": 194, "night_right_day_left_tol2_at1": 179, "night_right_day_left_tol2_at5": 199, "night_right_day_left_tol2_at10": 200, "tum_queries": 126, "tum_possible": 80, "tum_at1": 53, "tum_at5": 71, "tum_at10": 77}, {"method": "salad224", "engine": "ONNX", "dimensions": 8448, "median_ms": 651.177093, "p95_ms": 768.360436, "gardens_N": 200, "day_left_day_right_tol0_at1": 67, "day_left_day_right_tol0_at5": 189, "day_left_day_right_tol0_at10": 200, "day_left_day_right_tol2_at1": 196, "day_left_day_right_tol2_at5": 200, "day_left_day_right_tol2_at10": 200, "night_right_day_right_tol0_at1": 93, "night_right_day_right_tol0_at5": 193, "night_right_day_right_tol0_at10": 199, "night_right_day_right_tol2_at1": 196, "night_right_day_right_tol2_at5": 200, "night_right_day_right_tol2_at10": 200, "night_right_day_left_tol0_at1": 71, "night_right_day_left_tol0_at5": 180, "night_right_day_left_tol0_at10": 195, "night_right_day_left_tol2_at1": 184, "night_right_day_left_tol2_at5": 199, "night_right_day_left_tol2_at10": 200, "tum_queries": 126, "tum_possible": 80, "tum_at1": 60, "tum_at5": 73, "tum_at10": 77}];
+var names = {"boq50": "BoQ R50 · 384", "boq50-288": "BoQ R50 · 288", "boqdino": "BoQ DINOv2 · 322", "boqdino224": "BoQ DINOv2 · 224", "cosplace18": "CosPlace R18 · 288", "cosplace50": "CosPlace R50", "dino-s": "DINOv2 S", "eigenplaces18": "EigenPlaces R18 · 288", "eigenplaces18-160": "EigenPlaces R18 · 160", "eigenplaces18-224": "EigenPlaces R18 · 224", "eigenplaces50": "EigenPlaces R50", "hfnet": "HF-Net 全局分支", "megaloc": "MegaLoc · 322", "salad": "SALAD · 322", "salad224": "SALAD · 224"};
+function get(id){return document.getElementById(id);}
+function draw(){
+ var scene=get('scene').value, tum=scene==='tum', tol=get('tol'), n=get('rank').value;
+ tol.disabled=tum;
+ var budget=Number(get("budget").value),engine=get("engine").value,cost=get("time").value;
+ var key=(tum ? "tum_at" : scene+"_tol"+tol.value+"_at")+n;
+ var total=tum ? data[0].tum_possible : data[0].gardens_N;
+ var list=data.filter(function(a){return !engine || a.engine===engine;});
+ function ok(a){return a[cost]<=budget;}
+ list.sort(function(a,b){return Number(ok(b))-Number(ok(a)) || b[key]-a[key] || a[cost]-b[cost];});
+ var top=list[0];
+ get("best").innerHTML=top && ok(top) ?
+  "<b>"+names[top.method]+"</b>　"+top[key]+" / "+total+" 命中　·　"+(100*top[key]/total).toFixed(1)+"%　·　"+
+  (cost==="p95_ms"?"P95":"中位数")+" "+top[cost].toFixed(1)+" ms　·　共 "+list.filter(ok).length+" 组在预算内" : "该预算内没有符合条件的配置。";
+ get('rows').innerHTML=list.map(function(a,i){
+  var pct=100*a[key]/total;
+  return '<tr class="'+(!ok(a)?'exceed':i===0?'winner':'')+'"><td>'+names[a.method]+'</td><td>'+a.engine+
+   '</td><td class="bars"><span class="meter"><span style="width:'+pct+'%"></span></span></td><td>'+a[key]+' / '+total+'　'+pct.toFixed(1)+'%</td>'+
+   '<td>'+a.median_ms.toFixed(1)+'</td><td>'+a.p95_ms.toFixed(1)+'</td><td>'+(ok(a)?'符合':'超出')+'</td></tr>';
+ }).join('');
+ get('note').textContent=tum?
+ 'TUM VI 中 126 次有真值的查询，只有 80 次能在 0.5 m 和 30° 内找到同一张参考。分母取这 80 次。距离和朝向只用于评分。':
+ 'Gardens Point 每组 200 次。地点标签来自序号，前 '+n+' 名中有一张满足容差即计为命中。序号匹配不提供六自由度位姿真值。';
+}
+get("controls").onsubmit=function(e){e.preventDefault();draw();};
+get("controls").oninput=draw;
+get("controls").onchange=draw;
+draw();
+</script>
+</html>

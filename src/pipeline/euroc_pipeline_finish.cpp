@@ -1,4 +1,5 @@
 #include "tiger_vslam/euroc_pipeline_finish.h"
+#include "../map/vi_map_session.h"
 
 #include <chrono>
 #include <fstream>
@@ -143,6 +144,8 @@ bool FinishOwnedMap(const EurocPipelineFinishContext& c,
     }
     WriteTrajectoryFiles(output, "trajectory_imu.csv", "trajectory_imu.tum",
                          rows, Matrix3::Identity());
+    // Use the same metric body poses, including any recovered startup frames.
+    if (c.prior_session) c.prior_session->SetBodyTrajectory(std::move(rows));
   } else if (config.online_vislam && config.monocular) {
     throw std::runtime_error("Monocular VI could not establish observable metric scale and gravity");
   } else if (config.online_vislam && config.inertial_adjustment) {
@@ -296,9 +299,13 @@ void FinishEurocPipeline(const EurocPipelineFinishContext& c) {
     throw std::runtime_error("Cannot write observation index summary");
   if (c.hooks.landmark_display)
     c.hooks.landmark_display(c.backend.SampleLandmarksForDisplay());
-  if (c.hooks.finished) {
+  if (c.hooks.finished || c.prior_session) {
     const auto map = c.backend.Read();
-    c.hooks.finished(map.frames, map.points, map.keyframes);
+    if (c.prior_session)
+      c.prior_session->Finish(map.frames, map.points, c.gravity_from_map.has_value(), c.hooks);
+    if (c.hooks.finished) c.hooks.finished(map.frames, map.points, map.keyframes);
+    if (c.prior_session)
+      std::filesystem::rename(c.output / "run.vi-pending.json", c.output / "run.json");
   }
 }
 }  // namespace keyframe

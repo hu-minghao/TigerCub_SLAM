@@ -40,7 +40,8 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
         c.local_ba_statistics.maximum.selection_ms})
     if (!std::isfinite(value))
       throw std::invalid_argument("run manifest requires finite scalars");
-  std::ofstream summary(output / "run.json");
+  // The durable map transaction still has to finish after the VI solve.
+  std::ofstream summary(output / (config.vi_map.empty() ? "run.json" : "run.vi-pending.json"));
   if (!summary) throw std::runtime_error("Cannot write run manifest");
   summary.imbue(std::locale::classic());
   summary << std::setprecision(17);

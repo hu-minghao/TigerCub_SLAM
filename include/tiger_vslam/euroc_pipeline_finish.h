@@ -11,6 +11,7 @@
 #include "tiger_vslam/pipeline_diagnostics.h"
 #include "tiger_vslam/stereo_run_summary.h"
 namespace keyframe {
+namespace prior { class Session; }
 class LocalBaController;
 namespace inertial {
 struct BatchSeed;
@@ -46,6 +47,7 @@ struct EurocPipelineFinishContext {
   double metric_scale = 1;
   const inertial::BatchSeed* batch_seed = nullptr;
   const MetricLoopStats* metric_loops = nullptr;
+  prior::Session* prior_session = nullptr;
 };
 void FinishEurocPipeline(const EurocPipelineFinishContext& context);
 }  // namespace keyframe
