@@ -293,6 +293,9 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
   }
   summary << ",\"multiview_refinement_noise\":";
   WriteImuScale(summary, config.multiview_refinement_noise);
+  if (config.multiview_camera_rotation_sigma_rad > 0.)
+    summary << ",\"multiview_camera_rotation_sigma_rad\":"
+            << config.multiview_camera_rotation_sigma_rad;
   summary << ",\"multiview_gyro_rotation_sigma_rad\":" << config.multiview_gyro_rotation_sigma_rad
       << ",\"multiview_gyro_response_sigma\":" << config.multiview_gyro_response_sigma
       << ",\"multiview_right_yaw_sigma_rad\":" << config.multiview_right_yaw_sigma_rad
@@ -319,7 +322,18 @@ void WriteStereoRunSummary(const std::filesystem::path& output,
       << (config.inertial_stationary ? "true" : "false")
       << ",\"inertial_rounds\":" << config.inertial_rounds
       << ",\"inertial_solver\":\"" << config.inertial_solver << '\"'
-      << ",\"multiview_odometry\":" << (config.multiview_odometry ? "true" : "false")
+      << ",\"multiview_odometry\":" << (config.multiview_odometry ? "true" : "false");
+  if (!config.auxiliary_cameras.empty()) {
+    const auto mode = config.auxiliary_mode;
+    summary << ",\"auxiliary_mode\":\""
+        << (mode == AuxiliaryMode::kTemporal ? "temporal" :
+            mode == AuxiliaryMode::kShared ? "shared" : "combined")
+        << "\",\"auxiliary_cameras\":[";
+    for (size_t j = 0; j < config.auxiliary_cameras.size(); ++j)
+      summary << (j ? "," : "") << config.auxiliary_cameras[j];
+    summary << "]";
+  }
+  summary
       << ",\"synchronized_replay_mapping\":"
       << (c.synchronized_replay_mapping ? "true" : "false")
       << ",\"stereo_pitch_calibration\":"

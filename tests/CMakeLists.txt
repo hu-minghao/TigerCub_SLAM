@@ -538,6 +538,21 @@ vslam_test(tiger_stereo_file_input_test stereo_file_input_test.cpp tiger_vslam_s
 add_test(NAME tiger_stereo_file_input COMMAND tiger_stereo_file_input_test
   "${test_output}/stereo_file_input")
 
+vslam_test(auxiliary_tracks_test auxiliary_tracks_test.cpp tiger_vslam_stereo)
+add_test(NAME auxiliary_tracks COMMAND auxiliary_tracks_test "${test_output}/auxiliary_tracks")
+add_test(NAME auxiliary_evaluation COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/auxiliary_evaluation_test.py")
+add_test(NAME sentinel_consensus COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/sentinel_consensus_test.py")
+add_test(NAME stereo_recovery COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/stereo_recovery_test.py")
+add_test(NAME rolling_rig COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/rolling_rig_test.py")
+add_test(NAME online_rig COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/online_rig_test.py")
+add_test(NAME rig_calibration COMMAND ${Python3_EXECUTABLE}
+  "${PROJECT_SOURCE_DIR}/tests/rig_calibration_test.py")
+
 # The bundled vocabulary resolves relative to the top-level build directory.
 get_property(all_tests DIRECTORY PROPERTY TESTS)
 set_tests_properties(${all_tests} PROPERTIES WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")

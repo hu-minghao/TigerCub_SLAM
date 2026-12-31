@@ -878,6 +878,30 @@ void FisheyeJacobians() {
             error.norm() < 5e-5,
         "KB4 stereo projection must use the physical IMU-to-camera transform");
   CheckJacobian(cost.release(), {state.pose.data(), point.data()});
+  Vector3 angle(.004, -.003, .002);
+  CheckJacobian(RotatingStereoCost(window, obs),
+                {state.pose.data(), point.data(), angle.data()});
+  // Check the rotation sign, the fixed optical centre and the raw inlier
+  // gate independently of the finite difference test.
+  const Matrix3 corrected = RotationIncrement(angle).transpose();
+  const auto& pair = seq.model()->rig();
+  Eigen::Vector2d target;
+  Check(pair.right().project(corrected * (pair.rotation() * pc + pair.translation()), target),
+        "raw right projection");
+  StereoFrame shifted;
+  shifted.timestamp = 2;
+  shifted.observations.push_back({0, obs.pixel, float(target.x()), float(target.y())});
+  ObservationPublisher(session, geometry, noise).Stamp(shifted);
+  const auto& changed = shifted.observations.front();
+  const double* rotated[] = {state.pose.data(), point.data(), angle.data()};
+  std::unique_ptr<ceres::CostFunction> joint_cost(RotatingStereoCost(window, changed));
+  Check(joint_cost->Evaluate(rotated, error.data(), nullptr) && error.norm() < 5e-5 &&
+            !ViewProjection(seq).Visible(pc, changed, 1., .1) &&
+            ViewProjection(seq).Visible(pc, changed, 1., .1, 0., &corrected),
+        "raw right rotation must preserve the camera centre in the projection and gate");
+  const auto upper = std::make_shared<StereoModelContext>(kb, right);
+  CheckJacobian(RotatingAuxiliaryCost(upper, obs.pixel, .75),
+                {state.pose.data(), point.data(), angle.data()});
   RigState rig;
   rig.nominal = window.body_from_camera;
   rig.x << .01, -.02, .005, .02, .01, -.025, .002;
@@ -913,6 +937,17 @@ void FisheyeJacobians() {
       Check(camera_cost->Evaluate(blocks, a.data(), nullptr) &&
                 vi->Evaluate(blocks, b.data(), nullptr) && a.isApprox(b, 1e-12),
             "Raw pixel residual disagrees with the visual map");
+      if (stereo) {
+        Vector3 delta = Vector3::Zero();
+        std::unique_ptr<ceres::CostFunction> adjusted(RotatingStereoCost(direct, measurement));
+        const double* joint[] = {identity.pose.data(), ray.data(), delta.data()};
+        Eigen::Vector4d prediction;
+        Check(adjusted->Evaluate(joint, prediction.data(), nullptr) &&
+                  prediction.isApprox(b, 1.e-12),
+              "Nominal rotation must preserve whitening and the raw pair");
+        delta = angle;
+        CheckJacobian(adjusted.release(), {identity.pose.data(), ray.data(), delta.data()});
+      }
       if (n == 2) {
         Eigen::Matrix2d w;
         w << .37, 0., -.12, .49;

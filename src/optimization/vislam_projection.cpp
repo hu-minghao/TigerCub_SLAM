@@ -103,13 +103,20 @@ bool ViewProjection::StereoMatch(Pixel left, Pixel right,
 }
 
 bool ViewProjection::Visible(const Vector3& p, const Observation& o,
-                             double scale, double gate, double yaw) const {
+                             double scale, double gate, double yaw,
+                             const Matrix3* corrected_from_right) const {
   if (!p.allFinite() || !(scale > 0.) || !std::isfinite(scale) ||
       Depth(p) * scale < .05 || !std::isfinite(gate))
     return false;
   if (raw_) {
     if (!(Error(p, o.pixel) <= gate)) return false;
     if (o.right < 0.) return true;
+    if (corrected_from_right) {
+      Eigen::Vector2d uv;
+      const Vector3 right = raw_->rotation() * (scale * p) + raw_->translation();
+      return o.right_y >= 0. && raw_->right().project(*corrected_from_right * right, uv) &&
+             (uv - Eigen::Vector2d(o.right, o.right_y)).norm() <= gate;
+    }
     Pixel q;
     return o.right_y >= 0. && Right(scale * p, q) &&
            cv::norm(q - Pixel(o.right, o.right_y)) <= gate;

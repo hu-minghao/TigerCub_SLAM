@@ -1,3 +1,5 @@
+#include <yaml-cpp/yaml.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -14,6 +16,7 @@
 #include <string_view>
 #include <utility>
 
+#include "auxiliary_input.h"
 #include "tiger_vslam/euroc.h"
 #include "tiger_vslam/image_geometry.h"
 #include "tiger_vslam/raw_stereo_input.h"
@@ -146,6 +149,39 @@ std::vector<std::streamoff> Mono8Offsets(
   return offsets;
 }
 }  // namespace
+AuxiliaryInput ReadAuxiliaryInput(const std::filesystem::path& root, int id,
+                                  const StereoConfig& config) {
+  const auto dir = root / ("cam" + std::to_string(id));
+  const auto sensor = dir / "sensor.yaml";
+  const auto cal = ReadCalibration(sensor);
+  AuxiliaryInput input;
+  input.camera = PhysicalCalibration(cal);
+  input.body_from_camera = cal.body_from_camera;
+  std::vector<int64_t> stamps;
+  for (const auto& [stamp, file] : ImageList(dir / "data.csv")) {
+    stamps.push_back(stamp);
+    input.images.emplace(stamp, dir / "data" / file);
+  }
+  if (stamps.empty()) throw std::invalid_argument("Empty auxiliary input " + dir.string());
+  auto& timing = input.timing;
+  ReadCaptureTimes(dir / "capture.csv", stamps, timing);
+  if (timing.right_capture_ns.size() != stamps.size())
+    throw std::invalid_argument("Need one capture time per auxiliary frame in " + dir.string());
+  const auto ref = YAML::LoadFile((root / "cam0/sensor.yaml").string());
+  const auto aux = YAML::LoadFile(sensor.string());
+  timing.left_row_delay_s = config.rolling_shutter_row_delay_s.value_or(ref["row_delay"].as<double>(0.));
+  timing.right_row_delay_s = config.rolling_shutter_row_delay_s.value_or(aux["row_delay"].as<double>(0.));
+  timing.left_time_offset_s = config.rolling_shutter_time_offset_s.value_or(ref["time_offset"].as<double>(config.camera_imu_offset_s));
+  timing.right_time_offset_s = config.rolling_shutter_time_offset_s.value_or(aux["time_offset"].as<double>(config.camera_imu_offset_s));
+  const auto mask = root / ("mask" + std::to_string(id) + ".png");
+  if (std::filesystem::exists(mask)) {
+    input.mask = cv::imread(mask.string(), cv::IMREAD_GRAYSCALE);
+    if (input.mask.size() != cal.size) throw std::invalid_argument("Invalid mask " + mask.string());
+    cv::threshold(input.mask, input.mask, 127, 255, cv::THRESH_BINARY);
+  }
+  return input;
+}
+
 StereoImageMode DetectEurocImageMode(const std::filesystem::path& directory,
                                      bool monocular) {
   const bool fisheye =

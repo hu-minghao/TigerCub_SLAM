@@ -49,6 +49,8 @@ class StereoCameraRig;
 class GyroRotation;
 struct StereoConfig;
 
+void ReadCaptureTimes(const std::filesystem::path& path,
+                      const std::vector<int64_t>& pairs, RollingShutterSpec& spec);
 RollingShutterSpec ReadRollingShutterSpec(const StereoSequence& source,
                                           const std::filesystem::path& dataset,
                                           const StereoConfig& config);

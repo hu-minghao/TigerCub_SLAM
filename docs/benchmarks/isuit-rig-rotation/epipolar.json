@@ -1,0 +1,50 @@
+{
+  "training": {
+    "accepted": false,
+    "fit": 9250,
+    "check": 10184,
+    "fit_tiles": 8,
+    "check_tiles": 9,
+    "rotation_vector_rad": [
+      0.004446185142966733,
+      -0.00010952029998625542,
+      0.0029066083640800237
+    ],
+    "correction_deg": 0.30441765396281534,
+    "median_before_px": 1.1029271220567636,
+    "median_after_px": 0.5221937174159947,
+    "support": 0.7149450117831894,
+    "front_support": 0.7148468185388845,
+    "conditioning": 0.3854533840542586,
+    "reason": "weak_improvement"
+  },
+  "R_BC1_right_increment_deg": [
+    -0.25474764362576435,
+    0.006275050960219124,
+    -0.16653639195920994
+  ],
+  "training_residual": {
+    "factory": {
+      "median_px": 1.0504583525632833,
+      "support_below_1px": 0.47200782134403624,
+      "count": 19434
+    },
+    "corrected": {
+      "median_px": 0.46416204894205904,
+      "support_below_1px": 0.7532674693835546,
+      "count": 19434
+    }
+  },
+  "test_residual": {
+    "factory": {
+      "median_px": 1.1845646729710175,
+      "support_below_1px": 0.39876021723627186,
+      "count": 18229
+    },
+    "corrected": {
+      "median_px": 0.5115971337731929,
+      "support_below_1px": 0.7203905864282187,
+      "count": 18229
+    }
+  }
+}

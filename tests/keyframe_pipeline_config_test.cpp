@@ -124,6 +124,28 @@ int main(int argc, char** argv) {
     history.image_mode = StereoImageMode::kRawModel;
     Check(ValidateStereoPipelineConfig(history).multiview_odometry,
           "Raw pixel history should retain the working camera model");
+    auto rotating = history;
+    std::ofstream(profile) << "use_imu: true\nmultiview_odometry: true\n"
+                              "multiview_camera_rotation_sigma_rad: 0.004\n";
+    rotating = LoadBackendConfig(profile, rotating);
+    std::filesystem::remove(profile);
+    Check(ValidateStereoPipelineConfig(rotating).multiview_camera_rotation_sigma_rad == .004,
+          "Raw stereo accepts a camera rotation prior");
+    rotating.auxiliary_cameras = {2, 3};
+    Check(ValidateStereoPipelineConfig(rotating).auxiliary_cameras.size() == 2,
+          "Auxiliary cameras must share the raw rig calibration mode");
+    rotating.auxiliary_cameras.clear();
+    for (const auto sigma : {-.01, .02, std::numeric_limits<double>::infinity()}) {
+      rotating.multiview_camera_rotation_sigma_rad = sigma;
+      Reject([&] { ValidateStereoPipelineConfig(rotating); }, "camera_rotation_sigma_rad");
+    }
+    rotating.multiview_camera_rotation_sigma_rad = .004;
+    rotating.monocular = true;
+    Reject([&] { ValidateStereoPipelineConfig(rotating); }, "camera_rotation_sigma_rad");
+    rotating.monocular = false;
+    rotating.image_mode = StereoImageMode::kRectified;
+    Reject([&] { ValidateStereoPipelineConfig(rotating); }, "camera_rotation_sigma_rad");
+    Cli({"tiger_vslam", "--rig-rotation-sigma-deg", "0.3deg"}, "rotation-sigma-deg");
     history.multiview_weak_history_noise = ImuNoiseScale{};
     Reject([&] { ValidateStereoPipelineConfig(history); }, "monocular");
     history.monocular = true;

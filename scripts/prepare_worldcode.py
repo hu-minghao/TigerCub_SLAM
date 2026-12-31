@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert a TARS worldcode episode into Tiger VSLAM mono/stereo inputs.
+"""Convert a TARS worldcode episode into Tiger VSLAM mono/stereo/three-camera inputs.
 
 Worldcode layout (produced by the data platform):
 
@@ -83,6 +83,7 @@ PAIRS = {
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MASK_DIR = REPO_ROOT / "config" / "fisheye_masks" / "ISuit-V3"
 HAND_PAIRS = {"left-hand", "right-hand"}
+UPPER = {"left-hand": "camera-rtsp-lu-hand", "right-hand": "camera-rtsp-ru-hand"}
 
 # per-pair IMU: (record basename, calibration imu name, gyro scale, accel scale).
 # fpv uses rk_fpv_imu raw counts (16.4 LSB/(deg/s), 4096 LSB/g); hand IMUs are SI.
@@ -497,7 +498,7 @@ def prepare_masks(args, channels, width: int, height: int):
 def decode_video(source: Path, scratch: Path, filter_text: str, expected: int,
                  temporary_frames: bool = False):
     scratch.mkdir(parents=True)
-    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
     if temporary_frames:
         command += ["-threads", "2", "-filter_threads", "1"]
     command += ["-i", str(source), "-vf", filter_text, "-vsync", "0"]
@@ -762,11 +763,74 @@ def build_imu(args, worldcode: Path, calibration: dict, cameras: dict,
     }
 
 
+def upper_pairs(timestamps, frames):
+    """(primary slot, upper frame) without trimming the primary stereo stream."""
+    ref = [{"frame_timestamps_ns": stamp} for stamp in timestamps]
+    return pair_frames_by_timestamp(ref, frames)
+
+
+def write_upper(args, channel, video, matches, timestamps, camera, timing):
+    """Write a sparse, independent raw sensor, indexed by reference timestamps."""
+    root = args.out / "mav0"
+    dest = root / "cam2"
+    width, height = camera["resolution"]
+    source = video["path"]
+    pairs = [[slot, index, timestamps[slot],
+              int(video["frames"][index]["frame_timestamps_ns"])]
+             for slot, index in matches]
+    metadata = dict(channel=channel, source=source.name, size=source.stat().st_size,
+                    mtime=source.stat().st_mtime_ns, resolution=[width, height], pairs=pairs)
+    manifest = dest / "frame_pairs.json"
+    if (dest.is_symlink() or (dest / "data").is_symlink() or
+            (dest.exists() and not manifest.is_file())):
+        raise ValueError(f"Choose a new output directory to protect {dest}")
+    mask = None
+    if not args.no_mask:
+        directory = args.mask_dir or Path(os.environ.get("WORLDCODE_MASK_DIR", DEFAULT_MASK_DIR))
+        if (directory / f"{channel}.png").is_file():
+            loaded = prepare_masks(args, [channel], width, height)
+            if loaded is None:
+                raise ValueError(f"Invalid upper camera mask for {channel}")
+            mask = loaded[0]
+    if mask is None and (root / "mask2.png").exists():
+        raise ValueError("Existing upper mask would be reused. Choose a new output directory.")
+    reuse = (args.keep_frames and manifest.is_file() and
+             json.loads(manifest.read_text()) == metadata and
+             all((dest / f"data/{k:06d}.png").is_file() for k, _ in matches))
+    if not reuse:
+        with tempfile.TemporaryDirectory(dir=args.out, prefix=".upper-") as scratch:
+            frames = Path(scratch) / "frames"
+            native = (video["width"], video["height"])
+            vf = "format=gray" if native == (width, height) else f"scale={width}:{height},format=gray"
+            decode_video(source, frames, vf, len(video["frames"]), args.temporary_frames)
+            (dest / "data").mkdir(parents=True, exist_ok=True)
+            for slot, index in matches:
+                link_or_copy(frames / f"{index:06d}.png", dest / f"data/{slot:06d}.png")
+        manifest.write_text(json.dumps(metadata, indent=1))
+    if mask is not None and not cv2.imwrite(str(root / "mask2.png"), mask):
+        raise ValueError("Cannot write upper mask")
+    write_camera_sensor(dest, camera, timing)
+    with (dest / "data.csv").open("w") as images, (dest / "capture.csv").open("w") as captures:
+        images.write("#timestamp [ns],filename\n")
+        captures.write("#pair_timestamp_ns,capture_timestamp_ns\n")
+        for slot, _, stamp, capture in pairs:
+            images.write(f"{stamp},{slot:06d}.png\n")
+            captures.write(f"{stamp},{capture}\n")
+    print(f"[cam2] {channel}: {len(pairs)}/{len(timestamps)} synchronized frames, "
+          f"mask={'file' if mask is not None else 'none'}")
+
+
 def main():
+    # Library callers can load this file by path, without putting scripts/ on sys.path.
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--worldcode", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--pair", choices=sorted(PAIRS), default="fpv")
+    parser.add_argument("--trinocular", action="store_true",
+                        help="also prepare the wrist's upper camera as mav0/cam2")
     parser.add_argument(
         "--monocular", action="store_true",
         help="decode only the left camera; mav0 then contains cam0 only and "
@@ -782,14 +846,24 @@ def main():
     )
     parser.add_argument("--rs-row-delay-fullres-us", type=float, default=19.02,
                         help="sensor row delay at full resolution in microseconds")
-    parser.add_argument("--rs-time-offset-ms", type=float, default=-17.1,
-                        help="frame timestamp to principal row exposure in ms (RS only)")
+    parser.add_argument("--rs-time-offset-ms", type=float,
+                        help="frame timestamp to principal row exposure in ms (RS only, default -17.1 or validated rig)")
     parser.add_argument("--sn", help="override device serial number")
     parser.add_argument("--date", help="override query date (yyyyMMdd)")
     parser.add_argument(
         "--calib-yaml", type=Path,
         help="use an already downloaded calibration YAML instead of the API",
     )
+    rig_source = parser.add_mutually_exclusive_group()
+    rig_source.add_argument("--rig-state", type=Path,
+                            help="apply a validated three-camera and IMU calibration from past recordings")
+    rig_source.add_argument("--online-rig-state", type=Path,
+                            help="apply the current rig at startup and continuously calibrate for the next map")
+    parser.add_argument("--sentinel-root", type=Path, help="calib_sentinel checkout for --online-rig-state")
+    import rig_options
+    rig_options.add_options(parser)
+    rig_source.add_argument("--sentinel-state", type=Path,
+                        help="opt in to a validated consensus from earlier stereo recordings")
     parser.add_argument("--imu-correction", type=Path,
                         help="optional device-specific gyro_matrix and accel_bias YAML")
     parser.add_argument("--internal-token", default=os.environ.get("WORLDCODE_CALIB_TOKEN"),
@@ -817,6 +891,17 @@ def main():
     parser.add_argument("--no-mask", action="store_true",
                         help="do not write fisheye masks for hand pairs")
     args = parser.parse_args()
+    if (args.rig_state or args.online_rig_state) and not args.trinocular:
+        parser.error("Rig calibration requires --trinocular")
+    if args.online_rig_state:
+        if not args.sentinel_root or args.rs_time_offset_ms is None:
+            parser.error("--online-rig-state requires --sentinel-root and --rs-time-offset-ms")
+        if args.imu_correction:
+            parser.error("Online calibration expects the same raw IMU as the VIO input")
+    elif rig_options.requested(args) or args.sentinel_root:
+        parser.error("Online options require --online-rig-state")
+    if args.trinocular and (args.monocular or args.pair not in UPPER):
+        parser.error("--trinocular requires a left-hand or right-hand stereo pair")
 
     datacore = args.worldcode / "datacore_data"
     if not datacore.is_dir():
@@ -837,7 +922,8 @@ def main():
         for entry in calibration["sensors"]["camera"]
     }
     channels = [left_channel] if args.monocular else [left_channel, right_channel]
-    for channel in channels:
+    upper = UPPER[args.pair] if args.trinocular else None
+    for channel in channels + ([upper] if upper else []):
         if channel not in cameras:
             raise SystemExit(f"Calibration has no camera {channel}")
 
@@ -891,7 +977,71 @@ def main():
 
     timestamps = [int(left_frames[i]["frame_timestamps_ns"]) for i in indices]
 
+    sentinel_report = rig_report = None
+    original_calibration = calibration
+    engine = None
+    if args.rig_state or args.online_rig_state:
+        import rig_calibration
+        if args.online_rig_state:
+            import online_rig
+            identity = rig_calibration.reference(calibration, args.pair)
+            try:
+                config = rig_options.resolve(args, args.online_rig_state)
+            except ValueError as exc:
+                parser.error(str(exc))
+            engine = online_rig.open_stream(identity, args.rs_time_offset_ms,
+                                            args.rs_row_delay_fullres_us, args.sentinel_root,
+                                            args.online_rig_state, config)
+            rig = engine.state
+        else:
+            rig = rig_calibration.read(args.rig_state)
+        working = rig_calibration.for_session(rig, calibration, args.pair, args.worldcode.name,
+                                              timestamps[0], args.rs_row_delay_fullres_us)
+        online = rig["schema"] in ("tiger-online-rig-v1", "tiger-online-rig-v2")
+        if working is not None or online:
+            if args.rs_time_offset_ms is not None and not np.isclose(
+                    args.rs_time_offset_ms, rig["offset_ms"], rtol=0., atol=1.e-9):
+                parser.error("--rs-time-offset-ms differs from the full-rig calibration")
+            args.rs_time_offset_ms = rig["offset_ms"]
+        action = "KEEP_OFFLINE"
+        if working is not None:
+            calibration = working
+            cameras = {c["name"]: c["calibration"] for c in working["sensors"]["camera"]}
+            action = "ONLINE_RIG" if online else "FULL_RIG"
+        rig_report = dict(action=action, state=rig)
+        print(f"[rig] {action} {args.pair}")
+    if args.rs_time_offset_ms is None:
+        args.rs_time_offset_ms = -17.1
+    if args.sentinel_state:
+        if args.monocular:
+            parser.error("--sentinel-state requires a stereo reference pair")
+        import sentinel_consensus
+        state = sentinel_consensus.read(args.sentinel_state)
+        q = sentinel_consensus.for_session(state, calibration, (left_channel, right_channel),
+                                            args.worldcode.name, timestamps[0])
+        if q is not None:
+            # Replace the absolute right-to-left orientation only in the working chain.
+            # The original YAML, lever arm, cam0, upper camera and mocap stay fixed.
+            right = cameras[right_channel]
+            cameras[right_channel] = dict(right, Ext=dict(right["Ext"], Rotation=q))
+        action = "ROTATION_ONLY" if q is not None else "KEEP_OFFLINE"
+        sentinel_report = dict(action=action, state=state)
+        print(f"[sentinel] {action} {right_channel} -> {left_channel}")
+
+    if upper:
+        if (cameras[upper].get("ParentName") != left_channel or
+                cameras[upper]["ImageSize"] != left_size):
+            raise ValueError("Upper camera must be calibrated relative to its own wrist cam0")
+        upper_video = pick_video(datacore, upper, width)
+        if upper_video["width"] < width or upper_video["height"] < height:
+            raise ValueError("Upper camera video smaller than requested resolution")
+        matches = upper_pairs(timestamps, upper_video["frames"])
+        if len(matches) < 3:
+            raise ValueError("Need at least three synchronized upper frames")
+
     args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "sentinel_applied.json").unlink(missing_ok=True)
+    (args.out / "rig_applied.json").unlink(missing_ok=True)
     frame_count = len(indices)
     left_dir = args.out / "left"
     right_dir = args.out / "right"
@@ -1005,6 +1155,8 @@ def main():
 
     rolling = build_imu(args, args.worldcode, calibration, cameras, body_name,
                         args.pair) if body_name == imu_name else None
+    if upper and rolling is None:
+        raise ValueError("Trinocular WorldCode VI requires the matching wrist IMU and extrinsics")
     if args.imu_correction and rolling is None:
         raise SystemExit(f"Cannot apply IMU correction without a calibrated {imu_name} record")
     if rolling is not None:
@@ -1017,13 +1169,25 @@ def main():
             yaml.safe_dump(stereo, stream, sort_keys=False)
     if not args.calib_yaml:
         with open(args.out / "calibration_official.yaml", "w") as stream:
-            yaml.safe_dump(calibration, stream, sort_keys=False)
+            yaml.safe_dump(original_calibration, stream, sort_keys=False)
 
     write_mav0(args.out, stereo, timestamps, args.gt_tum, args,
                body_from_cam0, rolling,
                right_timestamps=None if args.monocular else [
                    int(right_frames[j]["frame_timestamps_ns"]) for j in right_indices])
 
+    if upper:
+        camera = camera_entry(upper)
+        camera["T_body_from_cam"] = relative_transform(frames, upper, body_name)
+        write_upper(args, upper, upper_video, matches, timestamps, camera,
+                    stereo.get("rolling_shutter"))
+        print("[cam2] Enable with --aux-camera 2 in the WorldCode VI profile")
+    if rig_report is not None:
+        rig_calibration.atomic_save(args.out / "rig_applied.json", rig_report)
+    if engine is not None:
+        online_rig.run_recording(engine, args.worldcode, timestamps[-1])
+    if sentinel_report is not None:
+        sentinel_consensus.atomic_save(args.out / "sentinel_applied.json", sentinel_report)
     print(f"[calib] body={body_name} baseline {baseline * 1000:.1f} mm, "
           f"image {width}x{height}")
     print(f"[done] dataset ready: {args.out}")

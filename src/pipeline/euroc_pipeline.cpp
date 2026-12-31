@@ -12,6 +12,7 @@
 
 #include "tiger_vslam/async_loop_session.h"
 #include "../frontend/vi_motion_support.h"
+#include "../frontend/auxiliary_tracker.h"
 #include "../map/vi_map_session.h"
 #include "tiger_vslam/bundle_worker.h"
 #include "tiger_vslam/cross_keyframe_landmarks.h"
@@ -139,6 +140,10 @@ static void ProcessStereo(const StereoSequence& source,
     }
   }
   const StereoSequence& reader = corrected ? *corrected : input;
+  std::filesystem::remove(output / "auxiliary_tracks.csv");
+  std::unique_ptr<AuxiliaryTracker> auxiliary;
+  if (!config.auxiliary_cameras.empty())
+    auxiliary = std::make_unique<AuxiliaryTracker>(reader, config, dataset, output, gyro);
   std::unique_ptr<prior::Session> prior_session;
   if (!config.vi_map.empty()) {
     prior_session = std::make_unique<prior::Session>(reader, config, output, hooks.offline_imu);
@@ -990,6 +995,8 @@ static void ProcessStereo(const StereoSequence& source,
       if (hooks.tracking) hooks.tracking(result);
       throw;
     }
+    if (auxiliary && tracked.failure == FrameTrackingFailure::kNone)
+      auxiliary->Observe(images, tracked.tracking.frame);
     if (id > 0) {
       if (diagnostics_log) diagnostics_log->Record(tracked.tracking);
       write_budget(tracked.tracking);

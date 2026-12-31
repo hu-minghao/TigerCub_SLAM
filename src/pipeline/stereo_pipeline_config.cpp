@@ -120,6 +120,7 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
           key == "multiview_gyro_rotation_sigma_rad" ||
           key == "multiview_gyro_response_sigma" ||
           key == "multiview_right_yaw_sigma_rad" ||
+          key == "multiview_camera_rotation_sigma_rad" ||
           key == "estimate_extrinsic_rotation" ||
           key == "estimate_extrinsic_translation" || key == "time_offset" ||
           key == "time_offset_prior_sigma" || key == "calibration_update_hz" ||
@@ -314,6 +315,8 @@ StereoConfig LoadBackendConfig(const std::filesystem::path& path,
         number("multiview_gyro_rotation_sigma_rad", requested.multiview_gyro_rotation_sigma_rad);
     requested.multiview_gyro_response_sigma =
         number("multiview_gyro_response_sigma", requested.multiview_gyro_response_sigma);
+    requested.multiview_camera_rotation_sigma_rad =
+        number("multiview_camera_rotation_sigma_rad", requested.multiview_camera_rotation_sigma_rad);
     requested.multiview_right_yaw_sigma_rad =
         number("multiview_right_yaw_sigma_rad", requested.multiview_right_yaw_sigma_rad);
     requested.camera_imu_offset_s =
@@ -387,6 +390,19 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
     if (!config.online_vislam || config.loop_model == LoopModel::kOff)
       throw std::invalid_argument("--compare-loop-models requires enabled VI loops");
     config.record_online_odometry = true;
+  }
+  if (!config.auxiliary_cameras.empty()) {
+    std::unordered_set<int> ids;
+    for (int id : config.auxiliary_cameras)
+      if (id < 2 || !ids.insert(id).second)
+        throw std::invalid_argument("Expected unique --aux-camera IDs starting at 2");
+    if (config.monocular || !config.multiview_odometry ||
+        config.image_mode != StereoImageMode::kRawModel || config.online_calibration ||
+        !config.map_input.empty() || !config.long_term_map_input.empty())
+      throw std::invalid_argument(
+          "Auxiliary tracks require raw stereo multiview VI with fixed calibration and fresh input");
+  } else if (config.auxiliary_mode != AuxiliaryMode::kCombined) {
+    throw std::invalid_argument("--aux-mode requires --aux-camera");
   }
   if (config.async_history && !config.multiview_odometry)
     throw std::invalid_argument("async_history requires multiview_odometry");
@@ -476,6 +492,14 @@ StereoConfig ValidateStereoPipelineConfig(const StereoConfig& requested) {
   const double response = config.multiview_gyro_response_sigma;
   if (!std::isfinite(response) || response < 0. || response > .01)
     throw std::invalid_argument("Invalid multiview_gyro_response_sigma");
+  const double camera_sigma = config.multiview_camera_rotation_sigma_rad;
+  if (!std::isfinite(camera_sigma) || camera_sigma < 0. || camera_sigma > .01 ||
+      (camera_sigma > 0. && (config.monocular || !config.multiview_odometry ||
+                             config.image_mode != StereoImageMode::kRawModel ||
+                             config.online_calibration)))
+    throw std::invalid_argument(
+        "multiview_camera_rotation_sigma_rad requires raw stereo multiview VI, "
+        "fixed camera-IMU calibration and a prior in [0,0.01] rad");
   const double yaw = config.multiview_right_yaw_sigma_rad;
   if (!std::isfinite(yaw) || yaw < 0. || yaw > .001 ||
       (yaw > 0. && (!config.online_vislam || config.monocular ||

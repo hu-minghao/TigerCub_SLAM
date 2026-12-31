@@ -68,7 +68,21 @@ const PixelRotation& PixelRotationFor(const double* pose) {
 // nonlinear iteration. The state and point are in metric gravity coordinates.
 class Pixel final : public ceres::CostFunction {
  public:
-  Pixel(const WindowGeometry& geometry, const Observation& obs, const RigState* rig)
+  // A single physical sensor reuses the 2-D raw projection and the same
+  // analytic body-pose Jacobian as a primary monocular observation.
+  Pixel(const std::shared_ptr<const StereoModelContext>& camera, cv::Point2f pixel,
+        double sigma, bool rotate = false)
+      : model_(camera), pixel_(pixel), weight_(1. / sigma), scale_(1.) {
+    if (!camera || !camera->monocular() || !std::isfinite(sigma) || sigma <= 0.)
+      throw std::invalid_argument("Invalid auxiliary pixel model");
+    const auto& ext = camera->bodyFromLeft();
+    camera_from_body_ = Inverse({ext.topLeftCorner<3, 3>(), ext.topRightCorner<3, 1>()});
+    set_num_residuals(2);
+    *mutable_parameter_block_sizes() = {6, 3};
+    if (rotate) mutable_parameter_block_sizes()->push_back(3);
+  }
+  Pixel(const WindowGeometry& geometry, const Observation& obs, const RigState* rig,
+        bool rotate = false)
       : camera_from_body_(Inverse(geometry.body_from_camera)),
         scale_(geometry.scale) {
     const auto& factory = *geometry.factory;
@@ -76,6 +90,20 @@ class Pixel final : public ceres::CostFunction {
     // pose block and its identity rotation. Keep the complete factory cost
     // for correlated or non-unit measurement noise.
     const bool raw = factory.kind() == StereoFactorKind::kModelPixel;
+    if (rotate) {
+      if (rig || !raw || !factory.geometry() || obs.right < 0. ||
+          !factory.ValidMeasurement(obs))
+        throw std::invalid_argument("Expected raw stereo pixels for camera rotation");
+      model_ = factory.geometry()->workingModel();
+      noise_ = factory.noise();
+      pixel_ = obs.pixel;
+      weight_ = obs.weight;
+      right_ = obs.right;
+      right_y_ = obs.right_y;
+      set_num_residuals(4);
+      *mutable_parameter_block_sizes() = {6, 3, 3};
+      return;
+    }
     if (factory.geometry() && factory.noise()->Whitening(false).isIdentity(0.) &&
         (obs.right < 0 || (raw ? factory.noise()->Whitening(true).isIdentity(0.)
                               : factory.noise()->config().right.sigma_u == 1.))) {
@@ -119,7 +147,11 @@ class Pixel final : public ceres::CostFunction {
       pc = camera_from_body_.Transform(b) / scale_;
     }
     double data[12];
-    if (model_) {
+    if (parameter_block_sizes().size() == 3) {
+      if (!ProjectRotated(pc, p[2], residual, jac ? data : nullptr,
+                          jac ? jac[2] : nullptr))
+        return false;
+    } else if (model_) {
       if (right_ < 0) {
         if (!Project<2, true>(pc, residual, jac ? data : nullptr)) return false;
       } else if (!Project<4, true>(pc, residual, jac ? data : nullptr)) {
@@ -178,6 +210,55 @@ class Pixel final : public ceres::CostFunction {
   }
 
  private:
+  // R_BCi = R_BCi_nominal * Exp(angle), with the optical centre fixed
+  // in B. Rotate the complete nominal camera point, including its translation.
+  bool ProjectRotated(const Vector3& pc, const double* angle, double* residual,
+                      double* data, double* angle_jac) const {
+    using J = Eigen::Matrix<double, 2, 3, Eigen::RowMajor>;
+    const auto& rig = model_->rig();
+    const bool stereo = right_ >= 0.;
+    Eigen::Matrix<double, 2, 3> projection;
+    Eigen::Vector2d pixel;
+    Vector3 nominal = pc;
+    Eigen::Matrix2d weight = weight_ * Eigen::Matrix2d::Identity();
+    if (stereo) {
+      if (!(data ? rig.left().ProjectWithJacobian(pc, pixel, projection)
+                 : rig.left().project(pc, pixel)))
+        return false;
+      weight = weight_ * noise_->Whitening(false);
+      Eigen::Map<Eigen::Vector2d> left(residual);
+      left = weight * (pixel - Eigen::Vector2d(pixel_.x, pixel_.y));
+      if (data) Eigen::Map<J>(data, 2, 3) = weight * projection;
+      if (angle_jac) Eigen::Map<J>(angle_jac, 2, 3).setZero();
+      nominal = rig.rotation() * pc + rig.translation();
+      weight = weight_ * noise_->Whitening(true);
+    }
+    const auto& camera = stereo ? rig.right() : rig.left();
+    const Matrix3 corrected = Rotation(angle).transpose();
+    const Vector3 q = corrected * nominal;
+    if (!(data ? camera.ProjectWithJacobian(q, pixel, projection)
+               : camera.project(q, pixel)))
+      return false;
+    const int offset = stereo ? 2 : 0;
+    const Eigen::Vector2d measured = stereo ? Eigen::Vector2d(right_, right_y_)
+                                           : Eigen::Vector2d(pixel_.x, pixel_.y);
+    Eigen::Map<Eigen::Vector2d> r(residual + offset);
+    r = weight * (pixel - measured);
+    if (!Eigen::Map<Eigen::VectorXd>(residual, num_residuals()).allFinite())
+      return false;
+    if (!data) return true;
+    const J d = weight * projection;
+    Eigen::Map<J> dx(data + 3 * offset);
+    dx = d * corrected;
+    if (stereo) dx = (dx * rig.rotation()).eval();
+    if (angle_jac) {
+      Eigen::Map<J> da(angle_jac + 3 * offset);
+      da = d * Hat(q) * Right(Eigen::Map<const Vector3>(angle));
+      if (!da.allFinite()) return false;
+    }
+    return Eigen::Map<RowMatrix>(data, num_residuals(), 3).allFinite();
+  }
+
   template <int N, bool Raw = false>
   bool Project(const Vector3& point, double* residual, double* data) const {
     Eigen::Matrix<double, N, 3> j;
@@ -200,6 +281,7 @@ class Pixel final : public ceres::CostFunction {
 
   std::unique_ptr<ceres::CostFunction> projection_;
   std::shared_ptr<const StereoModelContext> model_;
+  std::shared_ptr<const ObservationNoise> noise_;
   Camera camera_;
   cv::Point2f pixel_;
   double weight_ = 1., right_ = -1., right_y_ = -1.;
@@ -358,6 +440,20 @@ Matrix3 RightInverse(const Vector3& a) {
 ceres::CostFunction* PixelCost(const WindowGeometry& geometry,
                                const Observation& obs, const RigState* rig) {
   return new Pixel(geometry, obs, rig);
+}
+ceres::CostFunction* AuxiliaryPixelCost(
+    const std::shared_ptr<const StereoModelContext>& camera,
+    cv::Point2f pixel, double sigma) {
+  return new Pixel(camera, pixel, sigma);
+}
+ceres::CostFunction* RotatingStereoCost(const WindowGeometry& geometry,
+                                        const Observation& obs) {
+  return new Pixel(geometry, obs, nullptr, true);
+}
+ceres::CostFunction* RotatingAuxiliaryCost(
+    const std::shared_ptr<const StereoModelContext>& camera,
+    cv::Point2f pixel, double sigma) {
+  return new Pixel(camera, pixel, sigma, true);
 }
 ceres::CostFunction* PriorCost(const WindowPrior& prior) {
   return new PriorChunk(prior, 0, prior.root.rows());

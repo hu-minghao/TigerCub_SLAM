@@ -34,6 +34,8 @@ std::vector<ImuSample> ReadGyro(const std::filesystem::path& csv) {
   return samples;
 }
 
+}  // namespace
+
 // Reject incomplete or stale pairing metadata. Never infer right timing by
 // row index after timestamp subsampling or after a missing camera frame.
 void ReadCaptureTimes(const std::filesystem::path& path,
@@ -58,7 +60,6 @@ void ReadCaptureTimes(const std::filesystem::path& path,
     if (!spec.right_capture_ns.count(stamp))
       throw std::invalid_argument("Missing camera pair in " + path.string());
 }
-}  // namespace
 
 RollingShutterSpec ReadRollingShutterSpec(const StereoSequence& source,
                                           const std::filesystem::path& dataset,

@@ -14,6 +14,7 @@
 #include "tiger_vslam/stereo_factor_factory.h"
 #include "tiger_vslam/stereo_pipeline_config.h"
 #include "tiger_vslam/vislam_observability.h"
+#include "auxiliary_landmarks.h"
 #include "vislam_batch.h"
 #include "vislam_factors.h"
 #include "vislam_gyro_response.h"
@@ -58,7 +59,7 @@ struct TrackSupport {
 
 size_t Screen(const ViewProjection& camera, Frames& frames,
               const Points& points, double scale, double gate,
-              double yaw = 0.) {
+              double yaw = 0., const Matrix3* corrected_from_right = nullptr) {
   std::vector<TrackSupport> support(points.size());
   for (auto& f : frames) {
     auto& obs = f.observations;
@@ -67,7 +68,7 @@ size_t Screen(const ViewProjection& camera, Frames& frames,
             obs.begin(), obs.end(),
             [&](const auto& o) {
               const auto& x = points.at(o.point).position;
-              if (!camera.Visible(f.pose.Transform(x), o, scale, gate, yaw))
+              if (!camera.Visible(f.pose.Transform(x), o, scale, gate, yaw, corrected_from_right))
                 return true;
               auto& track = support[o.point];
               const Vector3 ray = (x - f.pose.Center()).normalized();
@@ -373,6 +374,10 @@ class Batch {
 
   double RightYaw() const { return right_yaw_.angle; }
 
+  const Matrix3* CorrectedFromRight() const {
+    return camera_rotations_.count(1) ? &corrected_from_right_ : nullptr;
+  }
+
   void SetLoops(const Frames& views, const std::vector<StereoPoseGraphEdge>& loops) {
     const auto index = [&](int id) {
       auto it = std::lower_bound(views.begin(), views.end(), id,
@@ -445,8 +450,21 @@ class Batch {
     visual.body_from_camera = cal_.body_from_camera;
     visual.scale = cal_.scale;
     visual.factory = &factory_;
+    std::vector<AuxiliaryLandmark> auxiliary;
+    CameraRotations rotations;
     ceres::Problem problem;
-    size_t pixels = 0;
+    const double camera_sigma = config_.multiview_camera_rotation_sigma_rad;
+    double* right_rotation = nullptr;
+    if (camera_sigma > 0.) {
+      CameraRotationSupport support;
+      for (size_t i = 0; i < views.size(); ++i)
+        for (const auto& obs : views[i].observations)
+          if (obs.right >= 0.)
+            support.Observe(obs.point, i, {obs.right, obs.right_y});
+      right_rotation = AddCameraRotation(problem, rotations, camera_rotations_, 1,
+                                          camera_sigma, support);
+    }
+    size_t pixels = 0, auxiliary_pixels = 0, shared_pixels = 0, shared_points = 0;
     // The loss is immutable and owned once by Ceres, even when shared by
     // many factors. Keep non-unit depth information on its own factors.
     ceres::LossFunction* unit = nullptr;
@@ -525,7 +543,10 @@ class Batch {
         used[obs.point] = true;
         obs.weight /= sigma;
         auto* loss = huber(point.depth_information);
-        if (right_yaw_.Active() && obs.right >= 0.)
+        if (right_rotation && obs.right >= 0.)
+          problem.AddResidualBlock(RotatingStereoCost(visual, obs), loss, s,
+                                   x.data(), right_rotation);
+        else if (right_yaw_.Active() && obs.right >= 0.)
           problem.AddResidualBlock(RightYawPixelCost(visual, obs), loss, s,
                                    x.data(), &right_yaw_.angle);
         else
@@ -550,6 +571,45 @@ class Batch {
           problem.AddResidualBlock(
               ArchivedPixelCost(visual, o, hit.position, hit.whitening),
               huber(1.f), s);
+        }
+      }
+    }
+    if (!config_.auxiliary_cameras.empty()) {
+      std::vector<CameraPose> world_from_body;
+      world_from_body.reserve(states.size());
+      for (const auto& s : states) world_from_body.push_back({s.Rotation(), s.Position()});
+      auxiliary = BuildAuxiliaryLandmarks(views, world_from_body, metric,
+                                           camera_rotations_);
+      if (config_.auxiliary_mode == AuxiliaryMode::kShared)
+        auxiliary.erase(std::remove_if(auxiliary.begin(), auxiliary.end(),
+                            [](const auto& p) { return p.primary < 0; }), auxiliary.end());
+      if (camera_sigma > 0.) {
+        std::map<int, CameraRotationSupport> support;
+        for (const auto& point : auxiliary) {
+          if (point.primary < 0) continue;
+          for (const auto& sample : point.samples)
+            support[point.camera_id].Observe(point.primary, sample.slot, sample.pixel);
+        }
+        for (const auto& [id, matches] : support)
+          AddCameraRotation(problem, rotations, camera_rotations_, id, camera_sigma, matches);
+      }
+      for (auto& point : auxiliary) {
+        const auto rotation = rotations.find(point.camera_id);
+        const bool shared = point.primary >= 0;
+        auto& x = shared ? metric.at(point.primary) : point.position;
+        if (shared) ++shared_points;
+        for (const auto& sample : point.samples) {
+          auto* pose = states.at(sample.slot).pose.data();
+          // LK measurements lack primary subpixel patch refinement.
+          const double noise = std::max(.75, sigma);
+          if (rotation != rotations.end())
+            problem.AddResidualBlock(RotatingAuxiliaryCost(point.model, sample.pixel, noise),
+                                     huber(1.f), pose, x.data(), rotation->second.data());
+          else
+            problem.AddResidualBlock(AuxiliaryPixelCost(point.model, sample.pixel, noise),
+                                     huber(1.f), pose, x.data());
+          ++auxiliary_pixels;
+          if (shared) ++shared_pixels;
         }
       }
     }
@@ -600,6 +660,8 @@ class Batch {
     order.reset(new ceres::ParameterBlockOrdering());
     for (size_t j = 0; j < metric.size(); ++j)
       if (used[j]) order->AddElementToGroup(metric[j].data(), 0);
+    for (auto& point : auxiliary)
+      if (point.primary < 0) order->AddElementToGroup(point.position.data(), 0);
     for (auto& state : states) {
       order->AddElementToGroup(state.pose.data(), 1);
       order->AddElementToGroup(state.pose.data() + 6, 1);
@@ -610,6 +672,8 @@ class Batch {
     if (rotation_trial_.Active())
       order->AddElementToGroup(rotation_trial_.angle.data(), 1);
     if (right_yaw_.Active()) order->AddElementToGroup(&right_yaw_.angle, 1);
+    for (auto& entry : rotations)
+      order->AddElementToGroup(entry.second.data(), 1);
     options.initial_trust_region_radius = 1.e5;
     options.max_num_iterations = iterations;
     options.function_tolerance = 1.e-7;
@@ -619,6 +683,9 @@ class Batch {
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
     if (profile_) {
+      profile_->auxiliary_pixels = auxiliary_pixels;
+      profile_->shared_pixels = shared_pixels;
+      profile_->shared_points = shared_points;
       profile_->road_points = road.count;
       profile_->road_height = road.height;
       profile_->ceres_ms += 1000. * summary.total_time_in_seconds;
@@ -635,7 +702,11 @@ class Batch {
          << stats.refound << ',' << stats.revisit_support << ','
          << stats.wide_pairs << ',' << stats.wide_verified << ','
          << stats.wide_confirmed << ',' << stats.wide_linked << ','
-         << road.count << ',' << road.height << '\n';
+         << road.count << ',' << road.height;
+    if (!config_.auxiliary_cameras.empty())
+      log_ << ',' << auxiliary_pixels << ',' << shared_pixels << ',' << shared_points;
+    WriteCameraRotations(log_, config_, &rotations);
+    log_ << '\n';
     if (!intervals_)
       std::cout << "Multiview VI " << stage << " " << states.size()
                 << " states, " << pixels << " pixels. " << summary.BriefReport()
@@ -643,6 +714,13 @@ class Batch {
     if (!summary.IsSolutionUsable() && intervals_) return false;
     if (!summary.IsSolutionUsable())
       throw std::runtime_error("Multiview VI failed at " + std::string(stage));
+    // A gyro-axis probe is a throwaway solve. Do not publish its angles.
+    if (camera_sigma > 0. && !rotation_trial_.Active()) {
+      camera_rotations_ = rotations;
+      if (right_rotation)
+        corrected_from_right_ = RotationIncrement(rotations.at(1)).transpose();
+      if (profile_) profile_->camera_rotations = rotations;
+    }
     for (size_t i = 0; i < views.size(); ++i)
       views[i].pose = CameraFromState(states[i], cal_);
     for (size_t j = 0; j < points.size(); ++j)
@@ -663,6 +741,8 @@ class Batch {
   GyroRotationFit rotation_trial_;
   Matrix3 history_response_ = Matrix3::Identity();
   RightYawFit right_yaw_;
+  CameraRotations camera_rotations_;
+  Matrix3 corrected_from_right_ = Matrix3::Identity();
   const Check& check_;
   const std::vector<StationaryWindow>& stationary_;
   std::ostream& log_;
@@ -808,11 +888,12 @@ HistoryFit FitHistory(const StereoSequence& reader, const StereoConfig& config,
                    options.first ? 14 : warm ? warm_steps : 4, {}))
     return fit;
   if (options.polish &&
-      Screen(ViewProjection(reader), views, points, 1., 1.3) > 0 &&
+      Screen(ViewProjection(reader), views, points, 1., 1.3, 0.,
+             batch.CorrectedFromRight()) > 0 &&
       !batch.Solve("inlier", views, points, seed, .5 * config.visual_sigma, warm ? 1 : 3,
                    {}))
     return fit;
-  Screen(ViewProjection(reader), views, points, 1., 2.5);
+  Screen(ViewProjection(reader), views, points, 1., 2.5, 0., batch.CorrectedFromRight());
   fit.supported = views.back().observations.size();
   fit.usable = fit.supported >= 10;
   if (fit.usable && options.gyro_rotation_sigma > 0.)
@@ -844,14 +925,18 @@ Solution SolveMultiviewBatch(const StereoSequence& reader,
   log << "stage,states,pixels,candidate_pairs,verified_pairs,linked,aligned,"
          "alignment_rejected,initial_cost,final_cost,accepted_steps,rejected_"
          "steps,solve_s,searches,refound,revisit_support,wide_pairs,wide_"
-         "verified,wide_confirmed,wide_linked,road_points,road_height_m\n"
+         "verified,wide_confirmed,wide_linked,road_points,road_height_m";
+  if (!config.auxiliary_cameras.empty())
+    log << ",auxiliary_pixels,shared_pixels,shared_points";
+  WriteCameraRotations(log, config);
+  log << '\n'
       << std::setprecision(16);
   Batch batch(reader, config, cal, imu, checkpoint, stationary, log);
   batch.Initialize(views, optimized, seed, selection.connected);
   batch.SetLoops(views, loops);
   const auto screen = [&](double gate) {
     if (!Screen(ViewProjection(reader), views, optimized, cal.scale, gate,
-                batch.RightYaw()))
+                batch.RightYaw(), batch.CorrectedFromRight()))
       throw std::runtime_error("No supported multiview landmarks");
   };
   const int iterations = config.global_iterations;

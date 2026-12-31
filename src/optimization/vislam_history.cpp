@@ -362,7 +362,11 @@ struct MetricHistory::Impl {
            "pending_m,motion_scale,scale_proposal,scale_source,depth_age_s,"
            "joint_age_s,worker_dropped,solve_frame,worker_ms,tracking_mode,"
            "tracking_inliers,tracking_points,trial_rx,trial_ry,trial_rz,proposal_frame,pair_inliers,gyro_applied,"
-           "attitude_innovation_rad,attitude_correction_rad\n"
+           "attitude_innovation_rad,attitude_correction_rad";
+    if (!config.auxiliary_cameras.empty())
+      log << ",auxiliary_pixels,shared_pixels,shared_points";
+    WriteCameraRotations(log, config);
+    log << '\n'
         << std::setprecision(16);
   }
 
@@ -1309,6 +1313,10 @@ void MetricHistory::Observe(const StereoFrame& frame, const State& state,
   h.log << ',' << (h.correction ? h.correction->frame : -1)
         << ',' << tracking.pair_inliers << ','
         << h.gyro_calibration.ActiveAt(frame.timestamp, h.config.async_history)
-        << ',' << angle << ',' << applied_angle << '\n';
+        << ',' << angle << ',' << applied_angle;
+  if (!h.config.auxiliary_cameras.empty())
+    h.log << ',' << h.fit.auxiliary_pixels << ',' << h.fit.shared_pixels << ',' << h.fit.shared_points;
+  WriteCameraRotations(h.log, h.config, &h.fit.camera_rotations);
+  h.log << '\n';
 }
 }  // namespace keyframe::inertial

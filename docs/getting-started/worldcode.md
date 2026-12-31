@@ -6,6 +6,16 @@ KB4 鱼眼输入，并在纯视觉和 VISLAM 模式下运行。示例使用 `ISu
 
 查看[单目启动、前端耗时与 VINS-Mono 对照](mono-vio-startup.md)，了解首次米制位姿、初始化前看和实时时钟的统计方式。文中路径示例按本机目录组织，请从仓库根目录运行并替换数据路径。
 
+手腕三目可在准备时加 `--trinocular`，回放时加 `--aux-camera 2`。参见[上视跟踪、跨相机匹配与四组对照](../design/isuit-multicamera.md)。此功能限于原始图像的双目多视图 VI 配置。
+
+如需按录制累积相机间旋转并在独立数据上复核，参见[Calib Sentinel 适配](../design/isuit-sentinel.md)。默认沿用原始外参。
+
+如果需要一起标定三路相机到手腕 IMU 的外参、主双目和上视基线，可使用[三目全外参标定工具](../design/isuit-full-rig.md)。可锁定主目到 IMU 的外参及主双目长度，见[逐相机验证与六段动捕实测](../benchmarks/isuit-locked-baseline.md)。按录制标定通过后可用 `--rig-state` 更新工作副本。
+
+需要逐窗检测运动、连续复验和按分量发布时，见[滚动中值、独立尺度检查和分量更新](../design/isuit-rolling-rig.md)。标定入口使用 `--online`，准备新地图并继续标定可使用 `--online-rig-state`。默认关闭。
+
+若主双目基线可信，副目旋转偏差已经影响初始化，可另建状态试用 [`--stereo-recovery`](../design/isuit-stereo-recovery.md)。该模式可在定位尚未启动时标定，只允许更新副目旋转。启用前可先查看[旋转误差扫描与动捕对照](../benchmarks/isuit-stereo-recovery.md)。下载[单文件 HTML 报告](../benchmarks/isuit-stereo-recovery.html)后，在浏览器中打开即可离线切换试验组、查看每段误差和导出 CSV。
+
 ## 1. 数据与相机对
 
 worldcode 的 `datacore_data/` 每路相机一般有 `<channel>.mp4`、`<channel>_960.mp4`、

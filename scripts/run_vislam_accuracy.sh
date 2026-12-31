@@ -34,6 +34,8 @@ usage() {
   echo "--ba-window N  设置短窗的关键帧容量，至少 2。最近普通帧单独保留，历史图容量不变。"
   echo "--offline-imu  无界面加速回放，历史图默认同步，适合复现计算结果。"
   echo "--no-realtime-priority  使用程序的非实时特征数和跟踪预算，适合离线排查弱跟踪。"
+  echo "--rig-rotation-sigma-deg DEG  原始双目和辅助相机在多视图 VI 中估计相对于 cam0 的小旋转。0 关闭。"
+  echo "--aux-camera ID  增加 mav0/camID 时序跟踪和跨相机关联，可重复。--aux-mode combined|temporal|shared 选择全部、仅时序或仅共享点。"
   echo "--worldcode  使用 config/vislam-worldcode-fisheye*.yaml（TARS worldcode 鱼眼）。"
   echo "--rolling-shutter / --no-rolling-shutter  开关逐行校正，WorldCode 单双目默认开启。"
   echo "--rs-row-delay-us US / --rs-time-offset-ms MS  覆盖当前图像分辨率的行延时和中心行时间偏移。"
@@ -103,7 +105,7 @@ while [[ ${1:-} == --* ]]; do
         off|fix|raw) sensor_args+=(--gnss "$2"); shift ;;
         *) usage >&2; exit 2 ;;
       esac ;;
-    --gnss-dir|--gnss-map)
+    --aux-mode|--aux-camera|--rig-rotation-sigma-deg|--gnss-dir|--gnss-map)
       if [[ -z ${2:-} || $2 == --* ]]; then usage >&2; exit 2; fi
       sensor_args+=("$1" "$2"); shift ;;
     --gui) gui=true ;;

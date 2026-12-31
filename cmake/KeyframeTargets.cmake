@@ -115,6 +115,7 @@ add_library(tiger_vslam_stereo STATIC
   src/frontend/stereo_temporal_cycle.cpp
   src/io/raw_stereo_input.cpp
   src/frontend/raw_stereo_frontend.cpp
+  src/frontend/auxiliary_tracker.cpp
   src/frontend/exposure_temporal_flow.cpp
   src/frontend/stereo_frontend.cpp
   src/io/map_export.cpp
@@ -203,6 +204,8 @@ add_library(tiger_vslam_stereo STATIC
   src/optimization/inertial_initializer.cpp
   src/optimization/stereo_inertial.cpp
   src/optimization/vislam_multiview.cpp
+  src/optimization/auxiliary_landmarks.cpp
+  src/optimization/vislam_camera_rotation.cpp
   src/optimization/vislam_startup_scale.cpp
   src/optimization/vislam_startup_recovery.cpp
   src/optimization/vislam_projection.cpp

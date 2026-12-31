@@ -66,6 +66,7 @@ struct GroundVelocity {
   double sigma;
   std::shared_ptr<const inertial::GroundPath> path = {};
 };
+struct AuxiliaryFrame;
 struct StereoFrame {
   int id = 0;
   int64_t timestamp = 0;
@@ -77,6 +78,8 @@ struct StereoFrame {
   std::string status = "tracking";
   bool local_ba_retired = false;
   std::optional<GroundVelocity> ground_velocity;
+  // Independent, immutable image tracks. Never counted as primary stereo inliers.
+  std::shared_ptr<const AuxiliaryFrame> auxiliary = {};
 };
 // A tracked but not-yet-triangulated feature candidate. Track ids persist
 // across frames; the local mapping backend promotes them once it has enough
@@ -102,6 +105,7 @@ struct ImuNoiseScale {
 };
 enum class LoopModel { kAuto, kOff, kSim3, kSE3, kGravity4DoF };
 enum class GnssMode { kOff, kFix, kRaw };
+enum class AuxiliaryMode { kCombined, kTemporal, kShared };
 
 // In calibrated IMU axes, metres from the IMU origin to a rolling axle.
 // This is deliberately independent of both camera and GNSS extrinsics.
@@ -142,6 +146,8 @@ struct StereoConfig {
   bool temporal_orb_check = false;
   int temporal_orb_max_hamming = kDefaultTemporalOrbHamming;
   bool multiview_triangulation = false;
+  std::vector<int> auxiliary_cameras = {};
+  AuxiliaryMode auxiliary_mode = AuxiliaryMode::kCombined;
   bool photometric_stereo = false;
   bool photometric_bundle = false;
   std::optional<LoopModel> loop_model;
@@ -283,6 +289,8 @@ struct StereoConfig {
   double multiview_gyro_rotation_sigma_rad = 0.;
   double multiview_gyro_response_sigma = 0.;  // Zero disables batch calibration.
   double multiview_right_yaw_sigma_rad = 0.;  // Rectified right camera only.
+  // Per-camera rotation about each optical centre. Zero keeps the raw rig fixed.
+  double multiview_camera_rotation_sigma_rad = 0.;
   // Monocular VI scale/gravity acceptance: the projected acceleration
   // sensitivity (metres) must exceed both the floor and this multiple of the
   // acceleration residual. Relax for low-excitation sequences (e.g. TARS

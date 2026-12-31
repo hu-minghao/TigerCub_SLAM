@@ -25,6 +25,16 @@ ceres::CostFunction* MotionCost(const Preintegration& delta, const ImuNoise& noi
 ceres::CostFunction* StoppedCost();
 ceres::CostFunction* PixelCost(const WindowGeometry& geometry,
                                const Observation& obs, const RigState* rig = nullptr);
+ceres::CostFunction* AuxiliaryPixelCost(
+    const std::shared_ptr<const StereoModelContext>& camera,
+    cv::Point2f pixel, double sigma);
+// The third block is a camera-local angle-axis vector. For raw stereo
+// only the right projection changes. A single auxiliary view rotates alone.
+ceres::CostFunction* RotatingStereoCost(const WindowGeometry& geometry,
+                                        const Observation& observation);
+ceres::CostFunction* RotatingAuxiliaryCost(
+    const std::shared_ptr<const StereoModelContext>& camera,
+    cv::Point2f pixel, double sigma);
 struct TrackRows {
   WindowTrack* track;
   // One slot per live observation. Latest-only mono leaves historical

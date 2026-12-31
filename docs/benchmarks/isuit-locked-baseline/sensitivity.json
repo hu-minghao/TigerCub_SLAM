@@ -1,0 +1,967 @@
+{
+  "left": {
+    "length": {
+      "0.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length1": 0,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        }
+      ],
+      "0.5": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length1": 0,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        }
+      ],
+      "1.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length1": 0,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        }
+      ],
+      "2.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length1": 0,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        }
+      ],
+      "5.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length1": 0,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        }
+      ]
+    },
+    "full_edges": {
+      "0.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 2,
+            "original_edge1": 2,
+            "original_edge2": 2,
+            "original_length2": 1
+          },
+          "usable": 2,
+          "reasons": [
+            "original_length2"
+          ]
+        },
+        {
+          "passed": true,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 2,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": []
+        }
+      ],
+      "0.5": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 1,
+            "original_edge1": 2,
+            "original_edge2": 2,
+            "original_length2": 1
+          },
+          "usable": 2,
+          "reasons": [
+            "original_edge0",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 1,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge0"
+          ]
+        }
+      ],
+      "1.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 2,
+            "original_edge2": 2,
+            "original_length2": 1
+          },
+          "usable": 2,
+          "reasons": [
+            "original_edge0",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 0,
+            "original_edge1": 3,
+            "original_edge2": 1,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge0",
+            "original_edge2"
+          ]
+        }
+      ],
+      "2.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 2,
+            "original_edge2": 0,
+            "original_length2": 1
+          },
+          "usable": 2,
+          "reasons": [
+            "original_edge0",
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 0,
+            "original_edge1": 3,
+            "original_edge2": 1,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge0",
+            "original_edge2"
+          ]
+        }
+      ],
+      "5.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 2,
+            "original_edge2": 0,
+            "original_length2": 1
+          },
+          "usable": 2,
+          "reasons": [
+            "original_edge0",
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge0": 0,
+            "original_edge1": 3,
+            "original_edge2": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge0",
+            "original_edge2"
+          ]
+        }
+      ]
+    },
+    "primary": {
+      "0.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 4,
+            "original_edge1": 4,
+            "original_edge2": 3,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_length2"
+          ]
+        },
+        {
+          "passed": true,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": []
+        }
+      ],
+      "0.5": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 4,
+            "original_edge1": 4,
+            "original_edge2": 2,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": true,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": []
+        }
+      ],
+      "1.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 4,
+            "original_edge1": 4,
+            "original_edge2": 2,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 3,
+            "original_edge2": 1,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge2"
+          ]
+        }
+      ],
+      "2.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 4,
+            "original_edge1": 4,
+            "original_edge2": 0,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 3,
+            "original_edge2": 1,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge2"
+          ]
+        }
+      ],
+      "5.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 4,
+            "original_edge1": 4,
+            "original_edge2": 0,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 3,
+            "original_edge2": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge2"
+          ]
+        }
+      ]
+    }
+  },
+  "right": {
+    "length": {
+      "0.0": [
+        {
+          "passed": true,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 2,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 2,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": []
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 1,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 3,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "reference",
+            "original_length2"
+          ]
+        }
+      ],
+      "0.5": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 2,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 1,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 1,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 3,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "reference",
+            "original_length2"
+          ]
+        }
+      ],
+      "1.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 2,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 1,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 1,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "reference",
+            "original_length1",
+            "original_length2"
+          ]
+        }
+      ],
+      "2.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 2,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 1,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 1,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "reference",
+            "original_length1",
+            "original_length2"
+          ]
+        }
+      ],
+      "5.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 2,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 2
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length1"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 1,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length1": 0,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "reference",
+            "original_length1",
+            "original_length2"
+          ]
+        }
+      ]
+    },
+    "full_edges": {
+      "0.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 2,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 3,
+            "original_edge1": 3,
+            "original_edge2": 4,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_length2"
+          ]
+        }
+      ],
+      "0.5": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 1,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge0",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 3,
+            "original_edge2": 4,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_edge0",
+            "original_length2"
+          ]
+        }
+      ],
+      "1.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge0",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_edge0",
+            "original_edge2",
+            "original_length2"
+          ]
+        }
+      ],
+      "2.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 2,
+            "original_edge2": 1,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge0",
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 3,
+            "original_edge2": 1,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_edge0",
+            "original_edge2",
+            "original_length2"
+          ]
+        }
+      ],
+      "5.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 2,
+            "original_edge2": 0,
+            "original_length2": 1
+          },
+          "usable": 3,
+          "reasons": [
+            "original_edge0",
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge0": 0,
+            "original_edge1": 2,
+            "original_edge2": 1,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_edge0",
+            "original_edge1",
+            "original_edge2",
+            "original_length2"
+          ]
+        }
+      ]
+    },
+    "primary": {
+      "0.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 4,
+            "original_edge2": 4,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge1": 3,
+            "original_edge2": 4,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_length2"
+          ]
+        }
+      ],
+      "0.5": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 4,
+            "original_edge2": 3,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge1": 3,
+            "original_edge2": 3,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_length2"
+          ]
+        }
+      ],
+      "1.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 4,
+            "original_edge2": 2,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_edge2",
+            "original_length2"
+          ]
+        }
+      ],
+      "2.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 3,
+            "original_edge2": 2,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge1": 3,
+            "original_edge2": 1,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_edge2",
+            "original_length2"
+          ]
+        }
+      ],
+      "5.0": [
+        {
+          "passed": false,
+          "votes": {
+            "reference": 3,
+            "original_edge1": 3,
+            "original_edge2": 0,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "original_edge2",
+            "original_length2"
+          ]
+        },
+        {
+          "passed": false,
+          "votes": {
+            "reference": 2,
+            "original_edge1": 2,
+            "original_edge2": 1,
+            "original_length2": 2
+          },
+          "usable": 4,
+          "reasons": [
+            "reference",
+            "original_edge1",
+            "original_edge2",
+            "original_length2"
+          ]
+        }
+      ]
+    }
+  }
+}

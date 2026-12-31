@@ -259,7 +259,45 @@ def test_prepared_pair_can_be_moved():
             assert (target / "mav0" / cam / "data/000000.png").read_bytes() == folder.encode()
 
 
+def test_sparse_upper_camera():
+    stamps = [10_000_000, 40_000_000, 70_000_000, 100_000_000]
+    upper = [{"frame_timestamps_ns": t} for t in (39_700_000, 70_100_000, 100_000_000)]
+    pairs = wc.upper_pairs(stamps, upper)
+    assert pairs == [(1, 0), (2, 1), (3, 2)]
+    assert wc.upper_pairs([1, 2], [{"frame_timestamps_ns": 1}]) == [(0, 0)]
+    try:
+        wc.upper_pairs(stamps, upper[::-1])
+        raise AssertionError("unordered captures accepted")
+    except ValueError:
+        pass
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        video = root / "upper.mp4"
+        video.touch()
+        args = SimpleNamespace(out=root, keep_frames=False, no_mask=True, temporary_frames=False)
+        source = dict(path=video, frames=upper, width=8, height=6)
+        camera = dict(resolution=[8, 6], intrinsics=[2., 2., 4., 3.],
+                      distortion=[0.] * 4, T_body_from_cam=np.eye(4))
+
+        def decode(_, path, vf, count, temporary):
+            path.mkdir()
+            for k in range(count):
+                (path / f"{k:06d}.png").write_bytes(bytes([k]))
+
+        with mock.patch.object(wc, "decode_video", side_effect=decode) as decoder:
+            for reuse in (False, True):
+                args.keep_frames = reuse
+                wc.write_upper(args, "upper", source, pairs, stamps, camera, None)
+            assert decoder.call_count == 1
+        cam = root / "mav0/cam2"
+        assert (cam / "data.csv").read_text().splitlines()[1] == "40000000,000001.png"
+        assert (cam / "capture.csv").read_text().splitlines()[1] == "40000000,39700000"
+        assert (cam / "data/000001.png").read_bytes() == b"\x00"
+        assert not (cam / "data/000000.png").exists()
+
+
 def main():
+    test_sparse_upper_camera()
     test_left_video_decoder_input()
     test_distinct_exposure_times()
     test_protect_existing_images()

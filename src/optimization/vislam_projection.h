@@ -32,7 +32,8 @@ class ViewProjection {
                      Eigen::Matrix<double, 2, 3>& jacobian) const;
   bool StereoMatch(cv::Point2f left, cv::Point2f right, double tolerance) const;
   bool Visible(const Vector3& point, const Observation& observation,
-               double scale, double gate, double right_yaw = 0.) const;
+               double scale, double gate, double right_yaw = 0.,
+               const Matrix3* corrected_from_right = nullptr) const;
 
   // Differential transfer of a left-image patch onto the left or right
   // sensor. A singular or invisible projection returns a zero warp.

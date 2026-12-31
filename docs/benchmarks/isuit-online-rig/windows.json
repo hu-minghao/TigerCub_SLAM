@@ -1,0 +1,442 @@
+{
+  "all-left": {
+    "recordings": 15,
+    "seen": 171,
+    "counts": {
+      "skip": 83,
+      "fit": 58,
+      "freeze": 6,
+      "check": 24
+    },
+    "version": 0,
+    "skipped": {
+      "insufficient temporal parallax": 15,
+      "iteration limit": 15,
+      "weak_rotation": 13,
+      "excessive_motion": 26,
+      "insufficient upper-camera parallax": 3,
+      "large_bias": 5,
+      "weak_acceleration": 5,
+      "too few triangulated primary points": 1
+    },
+    "motion_rejects": 44,
+    "components": {
+      "1.rotation": {
+        "estimated": 7,
+        "stable": 4,
+        "attempts": 4,
+        "tests": 17,
+        "pass_count": 14,
+        "rejected": {
+          "sensor_regression": 1,
+          "insufficient_gain": 2
+        },
+        "failed_solves": 1,
+        "max_streak": 2
+      },
+      "1.direction": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "1.length": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.rotation": {
+        "estimated": 7,
+        "stable": 4,
+        "attempts": 4,
+        "tests": 16,
+        "pass_count": 0,
+        "rejected": {
+          "insufficient_gain": 16
+        },
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.direction": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.length": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      }
+    }
+  },
+  "default-left": {
+    "recordings": 15,
+    "seen": 171,
+    "counts": {
+      "skip": 80,
+      "fit": 66,
+      "freeze": 6,
+      "check": 19
+    },
+    "version": 0,
+    "skipped": {
+      "insufficient temporal parallax": 15,
+      "iteration limit": 14,
+      "weak_rotation": 13,
+      "excessive_motion": 26,
+      "insufficient upper-camera parallax": 3,
+      "large_bias": 3,
+      "weak_acceleration": 5,
+      "too few triangulated primary points": 1
+    },
+    "motion_rejects": 44,
+    "components": {
+      "1.rotation": {
+        "estimated": 20,
+        "stable": 6,
+        "attempts": 6,
+        "tests": 19,
+        "pass_count": 15,
+        "rejected": {
+          "insufficient_gain": 4
+        },
+        "failed_solves": 0,
+        "max_streak": 2
+      },
+      "1.direction": {
+        "estimated": 20,
+        "stable": 1,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "1.length": {
+        "estimated": 20,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.rotation": {
+        "estimated": 20,
+        "stable": 6,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.direction": {
+        "estimated": 20,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.length": {
+        "estimated": 20,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      }
+    }
+  },
+  "all-right": {
+    "recordings": 15,
+    "seen": 172,
+    "counts": {
+      "skip": 72,
+      "fit": 61,
+      "freeze": 6,
+      "check": 33
+    },
+    "version": 0,
+    "skipped": {
+      "too few triangulated primary points": 14,
+      "weak_rotation": 21,
+      "insufficient temporal parallax": 9,
+      "small_motion": 8,
+      "iteration limit": 13,
+      "weak_acceleration": 3,
+      "large_bias": 1,
+      "single_axis": 2,
+      "excessive_motion": 1
+    },
+    "motion_rejects": 27,
+    "components": {
+      "1.rotation": {
+        "estimated": 7,
+        "stable": 5,
+        "attempts": 5,
+        "tests": 27,
+        "pass_count": 14,
+        "rejected": {
+          "insufficient_gain": 11,
+          "sensor_regression": 2
+        },
+        "failed_solves": 1,
+        "max_streak": 2
+      },
+      "1.direction": {
+        "estimated": 7,
+        "stable": 3,
+        "attempts": 3,
+        "tests": 16,
+        "pass_count": 0,
+        "rejected": {
+          "insufficient_gain": 16
+        },
+        "failed_solves": 1,
+        "max_streak": 0
+      },
+      "1.length": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.rotation": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.direction": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.length": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      }
+    }
+  },
+  "default-right": {
+    "recordings": 15,
+    "seen": 172,
+    "counts": {
+      "skip": 72,
+      "fit": 61,
+      "freeze": 6,
+      "check": 33
+    },
+    "version": 0,
+    "skipped": {
+      "too few triangulated primary points": 14,
+      "weak_rotation": 21,
+      "insufficient temporal parallax": 9,
+      "small_motion": 8,
+      "iteration limit": 13,
+      "weak_acceleration": 3,
+      "large_bias": 1,
+      "single_axis": 2,
+      "excessive_motion": 1
+    },
+    "motion_rejects": 27,
+    "components": {
+      "1.rotation": {
+        "estimated": 7,
+        "stable": 6,
+        "attempts": 6,
+        "tests": 32,
+        "pass_count": 16,
+        "rejected": {
+          "insufficient_gain": 14,
+          "sensor_regression": 2
+        },
+        "failed_solves": 1,
+        "max_streak": 2
+      },
+      "1.direction": {
+        "estimated": 7,
+        "stable": 3,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "1.length": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.rotation": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.direction": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.length": {
+        "estimated": 7,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      }
+    }
+  },
+  "injected": {
+    "recordings": 11,
+    "seen": 126,
+    "counts": {
+      "skip": 54,
+      "fit": 43,
+      "freeze": 5,
+      "check": 23,
+      "update": 1
+    },
+    "version": 1,
+    "skipped": {
+      "too few triangulated primary points": 8,
+      "weak_rotation": 16,
+      "insufficient temporal parallax": 8,
+      "small_motion": 6,
+      "iteration limit": 11,
+      "weak_acceleration": 3,
+      "large_bias": 1,
+      "single_axis": 1
+    },
+    "motion_rejects": 20,
+    "components": {
+      "1.rotation": {
+        "estimated": 6,
+        "stable": 5,
+        "attempts": 5,
+        "tests": 23,
+        "pass_count": 15,
+        "rejected": {
+          "sensor_regression": 8
+        },
+        "failed_solves": 1,
+        "max_streak": 3
+      },
+      "1.direction": {
+        "estimated": 6,
+        "stable": 1,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "1.length": {
+        "estimated": 6,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.rotation": {
+        "estimated": 6,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.direction": {
+        "estimated": 6,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      },
+      "2.length": {
+        "estimated": 6,
+        "stable": 0,
+        "attempts": 0,
+        "tests": 0,
+        "pass_count": 0,
+        "rejected": {},
+        "failed_solves": 0,
+        "max_streak": 0
+      }
+    }
+  }
+}

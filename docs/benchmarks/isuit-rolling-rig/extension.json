@@ -1,0 +1,218 @@
+{
+  "checked75-left": [
+    {
+      "time": "15-31-04",
+      "windows": 5,
+      "before": 82,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "check": 3,
+        "skip": 1,
+        "fit": 1
+      },
+      "first_history": 24,
+      "last_history": 24,
+      "updates": []
+    },
+    {
+      "time": "15-31-45",
+      "windows": 5,
+      "before": 87,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "freeze": 2,
+        "check": 2,
+        "skip": 1
+      },
+      "first_history": 24,
+      "last_history": 24,
+      "updates": []
+    },
+    {
+      "time": "15-32-33",
+      "windows": 6,
+      "before": 92,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "skip": 2,
+        "check": 4
+      },
+      "first_history": 24,
+      "last_history": 24,
+      "updates": []
+    },
+    {
+      "time": "16-50-40",
+      "windows": 5,
+      "before": 98,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "fit": 4,
+        "skip": 1
+      },
+      "first_history": 1,
+      "last_history": 4,
+      "updates": []
+    },
+    {
+      "time": "18-02-15",
+      "windows": 5,
+      "before": 103,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "skip": 3,
+        "fit": 2
+      },
+      "first_history": 0,
+      "last_history": 2,
+      "updates": []
+    }
+  ],
+  "checked75-right": [
+    {
+      "time": "15-31-04",
+      "windows": 5,
+      "before": 83,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "check": 4,
+        "freeze": 1
+      },
+      "first_history": 24,
+      "last_history": 24,
+      "updates": []
+    },
+    {
+      "time": "15-31-45",
+      "windows": 5,
+      "before": 88,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "check": 5
+      },
+      "first_history": 24,
+      "last_history": 24,
+      "updates": []
+    },
+    {
+      "time": "15-32-33",
+      "windows": 6,
+      "before": 93,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "check": 3,
+        "skip": 2,
+        "freeze": 1
+      },
+      "first_history": 24,
+      "last_history": 24,
+      "updates": []
+    },
+    {
+      "time": "16-50-40",
+      "windows": 5,
+      "before": 99,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "fit": 4,
+        "skip": 1
+      },
+      "first_history": 1,
+      "last_history": 4,
+      "updates": []
+    },
+    {
+      "time": "18-02-15",
+      "windows": 5,
+      "before": 104,
+      "version_before": 0,
+      "version_after": 0,
+      "counts": {
+        "fit": 3,
+        "skip": 2
+      },
+      "first_history": 1,
+      "last_history": 3,
+      "updates": []
+    }
+  ],
+  "pauseBias75-right": [
+    {
+      "time": "15-31-04",
+      "windows": 5,
+      "before": 83,
+      "version_before": 1,
+      "version_after": 1,
+      "counts": {
+        "fit": 5
+      },
+      "first_history": 18,
+      "last_history": 22,
+      "updates": []
+    },
+    {
+      "time": "15-31-45",
+      "windows": 5,
+      "before": 88,
+      "version_before": 1,
+      "version_after": 1,
+      "counts": {
+        "fit": 5
+      },
+      "first_history": 23,
+      "last_history": 24,
+      "updates": []
+    },
+    {
+      "time": "15-32-33",
+      "windows": 6,
+      "before": 93,
+      "version_before": 1,
+      "version_after": 1,
+      "counts": {
+        "fit": 4,
+        "skip": 2
+      },
+      "first_history": 24,
+      "last_history": 24,
+      "updates": []
+    },
+    {
+      "time": "16-50-40",
+      "windows": 5,
+      "before": 99,
+      "version_before": 1,
+      "version_after": 1,
+      "counts": {
+        "fit": 4,
+        "skip": 1
+      },
+      "first_history": 1,
+      "last_history": 4,
+      "updates": []
+    },
+    {
+      "time": "18-02-15",
+      "windows": 5,
+      "before": 104,
+      "version_before": 1,
+      "version_after": 1,
+      "counts": {
+        "fit": 3,
+        "skip": 2
+      },
+      "first_history": 1,
+      "last_history": 3,
+      "updates": []
+    }
+  ]
+}

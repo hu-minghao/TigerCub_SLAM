@@ -1,0 +1,77 @@
+{
+  "source": "worldcode_ISuit-V3-01350F61_2026-10-28-15-23-14_0_vlta_reorg_sample_1-0",
+  "group": "left",
+  "method": "shared",
+  "status": "CANDIDATE",
+  "selection": {
+    "action": "ROTATION_ONLY",
+    "pose": {
+      "right_to_left": {
+        "rotation_wxyz": [
+          0.999838759610895,
+          -0.0017217609146801408,
+          0.01727442662017032,
+          0.004591786585218082
+        ],
+        "translation_m": [
+          0.0471610228,
+          1.77260971e-05,
+          0.00204044386
+        ]
+      },
+      "left_to_right": {
+        "rotation_wxyz": [
+          0.999838759610895,
+          0.0017217609146801408,
+          -0.01727442662017032,
+          -0.004591786585218082
+        ],
+        "translation_m": [
+          -0.04706053363562676,
+          0.0004248184740269966,
+          -0.003667628674854907
+        ]
+      },
+      "baseline_m": 0.04720514587311907
+    },
+    "frame": "right_to_left",
+    "updates": {
+      "Rotation": [
+        0.999838759610895,
+        -0.0017217609146801408,
+        0.01727442662017032,
+        0.004591786585218082
+      ]
+    },
+    "update_rotation": true,
+    "update_translation_direction": false,
+    "update_baseline_length": false,
+    "correction": {
+      "rotation_deg": 0.3585028710438375,
+      "translation_m": 0.0
+    }
+  },
+  "metric_status": "REJECTED",
+  "reasons": [
+    "IMPLAUSIBLE_BASELINE"
+  ],
+  "candidate_baseline_mm": 53.240635359930664,
+  "marginal_sigma_mm": 0.8009591606418708,
+  "reference_baseline_mm": 47.205145873119065,
+  "length": {
+    "level": "BLOCKED",
+    "score": null,
+    "eligible": false,
+    "counts": null,
+    "reason_codes": [
+      "IMPLAUSIBLE_BASELINE"
+    ],
+    "reason_details": [
+      {
+        "code": "IMPLAUSIBLE_BASELINE",
+        "category": "HOLDOUT",
+        "message": "在线标定基线异常（双目基线长度超出设备允许范围）"
+      }
+    ]
+  }
+}

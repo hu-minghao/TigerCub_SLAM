@@ -7,6 +7,7 @@
 #include "tiger_vslam/vislam_calibration.h"
 #include "tiger_vslam/metric_loop.h"
 #include "tiger_vslam/sim3.h"
+#include "vislam_camera_rotation.h"
 #include "vislam_gyro_response.h"
 #include "vislam_reobservation.h"
 #include "vislam_refit.h"
@@ -176,6 +177,8 @@ struct HistoryFitOptions {
   std::optional<double> entry_speed = std::nullopt;
 };
 struct HistoryFit {
+  CameraRotations camera_rotations;
+  size_t auxiliary_pixels = 0, shared_pixels = 0, shared_points = 0;
   size_t road_points = 0;
   double road_height = 0.;
   size_t pixels = 0;

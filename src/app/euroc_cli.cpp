@@ -91,7 +91,7 @@ int RunEuroc(int argc, char** argv) {
   bool mode_explicit = false, auto_mode = false;
   bool autoplay = false, offline_imu = false, exit_on_finish = false;
   bool check_config = false;
-  std::optional<double> offset_override;
+  std::optional<double> offset_override, rig_rotation_sigma;
   bool live_preview = false;
   bool monocular = false;
   LogLevel log_level = LogLevel::kInfo;
@@ -162,7 +162,8 @@ int RunEuroc(int argc, char** argv) {
              "--anchor-tracking --lk-orb-check --no-lk-orb-check --lk-orb-threshold BITS "
              "--multiview --model-multiview --photometric-stereo "
              "--photometric-ba "
-             "--stereo-cycle --local-map "
+             "--stereo-cycle --local-map --aux-camera ID [--aux-mode combined|temporal|shared] "
+             "--rig-rotation-sigma-deg DEG "
              "--cross-keyframe-landmarks --no-cross-keyframe-landmarks "
              "--stereo-depth-filter --no-stereo-depth-filter "
              "--weak-depth-rescue --no-weak-depth-rescue "
@@ -434,7 +435,24 @@ int RunEuroc(int argc, char** argv) {
     else if (arg == "--long-term-cache-mb")
       config.long_term_cache_bytes =
           static_cast<size_t>(std::stod(value()) * 1024 * 1024);
-    else if (arg == "--stereo-cycle")
+    else if (arg == "--rig-rotation-sigma-deg") {
+      const auto degrees = value();
+      size_t end = 0;
+      rig_rotation_sigma = std::stod(degrees, &end) * (std::acos(-1.) / 180.);
+      if (end != degrees.size())
+        throw std::invalid_argument("Invalid --rig-rotation-sigma-deg");
+    } else if (arg == "--aux-camera") {
+      const std::string id = value();
+      size_t end = 0;
+      config.auxiliary_cameras.push_back(std::stoi(id, &end));
+      if (end != id.size()) throw std::invalid_argument("Invalid auxiliary camera ID");
+    } else if (arg == "--aux-mode") {
+      const auto mode = value();
+      if (mode == "combined") config.auxiliary_mode = AuxiliaryMode::kCombined;
+      else if (mode == "temporal") config.auxiliary_mode = AuxiliaryMode::kTemporal;
+      else if (mode == "shared") config.auxiliary_mode = AuxiliaryMode::kShared;
+      else throw std::invalid_argument("Invalid --aux-mode");
+    } else if (arg == "--stereo-cycle")
       config.stereo_temporal_cycle = true;
     else if (arg == "--stereo-depth-filter" || arg == "--no-stereo-depth-filter")
       config.stereo_depth_filter = arg == "--stereo-depth-filter";
@@ -600,6 +618,8 @@ int RunEuroc(int argc, char** argv) {
   }
   const bool fixed_offset = !config.estimate_time_offset;
   if (backend_config) config = LoadBackendConfig(*backend_config, config);
+  if (rig_rotation_sigma)
+    config.multiview_camera_rotation_sigma_rad = *rig_rotation_sigma;
   if (calibrate_camera_imu) {
     config.online_calibration = true;
     config.estimate_time_offset = !fixed_offset;
@@ -714,6 +734,7 @@ int RunEuroc(int argc, char** argv) {
               << " gnss_joint_viba=" << (config.gnss_joint_viba ? "true" : "false")
               << " accel_noise_scale=" << config.imu_noise_scale
               << " estimate_lever_arm=" << (receiver.estimate_lever_arm ? "true" : "false")
+              << " multiview_camera_rotation_sigma_rad=" << config.multiview_camera_rotation_sigma_rad
               << " online_calibration=" << (config.online_calibration ? "true" : "false")
               << " estimate_extrinsic_rotation=" << (config.EstimateRotation() ? "true" : "false")
               << " estimate_extrinsic_translation=" << (config.EstimateTranslation() ? "true" : "false")
